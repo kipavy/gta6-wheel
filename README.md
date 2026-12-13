@@ -53,10 +53,13 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 - `gta6_wheel.ini`, created on first start and **re-read while you play** (save, applied within half a second).
   Invalid values fall back to defaults with a warning in the log.
 - **Probe mode** logs every axis and button, to set up any wheel without code.
-- `gta6_wheel.log`: car link, car found, gears, wheel found/lost…
+- **Kerosene**: works alongside (checked in game). Kerosene re-hooks XInput every ~10 s and calls through the mod's
+  hook; the mod leaves it in place while its own hook is still called, and puts itself back (at most once per 5 s)
+  only if it stops being called.
+- `gta6_wheel.log`: car link, car found, gears (and `gear count now N` if the car's gear count or allowed range changes; a gear above the highest allowed is held in the highest allowed, logged once per request), wheel found/lost…
 - **Fake wheel mode**: a pad + keyboard stand in for a wheel, for testing without one (gear-mode key: `fake_mode_key`,
   Insert by default). Gears on the top-row keys or the **numpad** (NumLock on): 1-6, 0 neutral, 9 reverse; the
-  H-pattern drives as an automatic until you press one. While driving, the pad is **passed through** to the game:
+  H-pattern drives as an automatic until you press one (after the test pilot: neutral, as it left the car). While driving, the pad is **passed through** to the game:
   left stick X steers, triggers are the pedals, LB is the clutch; everything else (left stick Y, right stick,
   d-pad, buttons) works as usual (camera, minigames).
 
@@ -110,15 +113,15 @@ logs one line per step in `gta6_wheel.log`:
 | step | drives | passes when |
 |---|---|---|
 | a | 1st, throttle 0.5 until 20 km/h | gear 1 shown at 20 km/h |
-| b | 2nd, throttle 0.5 for 2 s (or until 35 km/h) | gear 2 shown |
-| c | brake 1.0 to a stop; 1.5 s window from under 2 km/h (the handbrake holds, R13) | never below -0.5 km/h (no reverse), under 2 km/h throughout, stopped (< 0.5 km/h) and not speeding up at the end |
+| b | 2nd, throttle 0.5 for 2 s (or until 35 km/h) | gear 2 shown; `SKIP` (neither pass nor fail) when the car allows fewer than 2 forward gears |
+| c | brake 1.0 to a stop; 1.5 s window from under 2 km/h (the handbrake holds, R13) | never below -1 km/h (no reverse; it may rock back a little on the handbrake), under 2 km/h throughout, stopped (< 0.5 km/h) and not speeding up at the end |
 | d | neutral, then throttle 1.0 for 1 s from when N shows | revs rise (+300 rpm or +15%), under 2 km/h |
 | e | 1st at a standstill (downshift test skipped) | gear 1 shown, under 2 km/h |
 | f | reverse, throttle 0.4 until -5 km/h | gear R shown, no gear change once R is shown (no R/1 flapping) |
 | g | brake 1.0 to a stop; 1 s window as in c | never above +1 km/h (no forward lurch), stopped at the end |
 | h | neutral 0.5 s, then control back to you | gear N shown |
 
-`autotest: step <x> PASS|FAIL (<measured>)` per step, then `autotest: summary n/8 PASS`. The test stops at once
+`autotest: step <x> PASS|FAIL (<measured>)` per step, then `autotest: summary n/8 PASS` (`n/7 PASS (skipped: b)` when b is skipped). The test stops at once
 (every input released, normal control back) when you touch anything (a pad button, stick or trigger, the wheel, a
 pedal, the wheel turned over 0.02 of the range after the first 300 ms, any key or mouse button, the trigger key
 again), leave the seat, the gearbox link changes, the window loses

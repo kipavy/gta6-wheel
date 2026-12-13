@@ -252,7 +252,7 @@ fn stop_verdict(step: usize, t: &Track, now: u64, kmh: f32, hold_ms: u64) -> Opt
     // Under 2 km/h all through the window, truly stopped at its end, and not speeding up.
     let calm = t.win_max_abs < START_KMH && end < TRUE_STOP_KMH && end <= t.slow_kmh.abs() + 0.1;
     let (bound, extreme) = if step == 2 {
-        (t.min_kmh >= -0.5, format!("lowest {:+.2} km/h", t.min_kmh))
+        (t.min_kmh >= -1.0, format!("lowest {:+.2} km/h", t.min_kmh))
     } else {
         (t.max_kmh <= 1.0, format!("highest {:+.2} km/h", t.max_kmh))
     };
@@ -371,7 +371,7 @@ impl Pilot {
             Some(v) if !v.driver => Some(format!("not driving a car (passenger of a {:?})", v.kind)),
             Some(v) if v.kind != VehicleKind::Car => Some(format!("not driving a car ({:?})", v.kind)),
             Some(_) if (s.gear.is_none() || s.identity.0 == 0) && s.waiting => {
-                Some("drive a few metres first (the car's gearbox has not run since you got in)".to_owned())
+                Some("the car's gearbox has not run since you got in: drive a few metres, then stop".to_owned())
             }
             Some(_) if s.gear.is_none() || s.identity.0 == 0 => {
                 Some("the car's gearbox is not taken over (electric car, or not found yet)".to_owned())
@@ -474,7 +474,7 @@ impl Pilot {
                 run.failed.push(name(run.step));
             }
             run.step += 1;
-            if let Some(n) = s.forward_gears.filter(|&n| run.step == 99 && n < 2) /* RED stub */ {
+            if let Some(n) = s.forward_gears.filter(|&n| run.step == 1 && n < 2) {
                 // 2nd does not exist in this box (run 7): nothing to test, nothing to fail.
                 lines.push(format!("autotest: step b SKIP (only {n} forward gear(s))"));
                 run.skipped.push(name(run.step));

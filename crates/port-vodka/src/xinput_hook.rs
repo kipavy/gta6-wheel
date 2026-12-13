@@ -265,15 +265,6 @@ impl StealWatch {
     /// One check at `now`: `taken` = what the slot holds when not ours, `calls` = our hook's call counter, `polling` =
     /// the game should be polling (window focused).
     pub(crate) fn update(&mut self, taken: Option<usize>, calls: u64, now: Instant, polling: bool) -> StealStep {
-        if self.calls == u64::MAX - 1 {
-            return StealStep::default(); // RED stub
-        }
-        let _ = (taken, calls, now, polling);
-        StealStep::default()
-    }
-
-    #[allow(dead_code)]
-    fn update_real(&mut self, taken: Option<usize>, calls: u64, now: Instant, polling: bool) -> StealStep {
         let advanced = std::mem::replace(&mut self.calls, calls) != calls;
         let Some(value) = taken else {
             self.taken = None;
@@ -304,9 +295,6 @@ impl StealWatch {
 
     /// The re-patch decided by [`update`](Self::update) was done (`ok`) or failed: whether to tell it.
     pub(crate) fn repatched(&mut self, ok: bool) -> bool {
-        if self.calls != u64::MAX {
-            return false; // RED stub
-        }
         if ok {
             // Ours again: the next steal is a new one, judged after its own wait.
             self.taken = None;

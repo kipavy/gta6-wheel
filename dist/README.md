@@ -83,7 +83,7 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 
 Faux volant : la manette est transmise au jeu (stick gauche X = direction, gâchettes = pédales, LB = embrayage) ; les
 vitesses se passent au clavier, touches du haut ou pavé numérique (verrouillage numérique actif) : 1 à 6, 0 point mort,
-9 marche arrière ; Page Haut / Page Bas font office de palettes. Le mode levier en H se conduit comme un automatique tant qu'aucune touche n'est pressée.
+9 marche arrière ; Page Haut / Page Bas font office de palettes. Le mode levier en H se conduit comme un automatique tant qu'aucune touche n'est pressée (après le pilote de test : point mort, comme il laisse la voiture).
 
 ## Limites connues (phase 1)
 
@@ -95,7 +95,7 @@ vitesses se passent au clavier, touches du haut ou pavé numérique (verrouillag
 - Si le lien exact véhicule → boîte échoue (autre version du jeu), la boîte n'est reconnue qu'après un instant de gaz
   partiel.
 - Pas de menu en jeu.
-- Compatibilité Kerosene : attendue, **pas encore vérifiée en jeu**.
+- Compatibilité Kerosene : **vérifiée en jeu** (Kerosene repose son crochet XInput toutes les ~10 s et passe par celui du mod ; le mod le laisse faire tant que son propre crochet est encore appelé).
 
 ## Crédits et licence
 
@@ -189,7 +189,7 @@ To start, only touch `probe`; everything else has defaults.
 
 Fake wheel: the pad is passed through to the game (left stick X steers, triggers are the pedals, LB is the clutch);
 gears are keyboard keys, top row or numpad (NumLock on): 1 to 6, 0 neutral, 9 reverse. The H-pattern mode drives as an
-automatic until you press a gear key. Page Up / Page Down act as the paddles.
+automatic until you press a gear key (after the test pilot: neutral, as it leaves the car). Page Up / Page Down act as the paddles.
 
 ## Known limits (phase 1)
 
@@ -200,7 +200,7 @@ automatic until you press a gear key. Page Up / Page Down act as the paddles.
 - If the exact vehicle → gearbox link fails (another game build), the gearbox is recognised only after a moment of part
   throttle.
 - No in-game menu.
-- Kerosene compatibility: expected, **not yet verified in game**.
+- Kerosene compatibility: **checked in game** (Kerosene re-hooks XInput every ~10 s and calls through the mod's hook; the mod leaves it in place while its own hook is still called).
 
 ## Credits and license
 

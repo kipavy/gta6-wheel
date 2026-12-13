@@ -190,7 +190,7 @@ impl FakeWheel {
     /// (any key stops the test), so the H-gate is in neutral (`Hold(0)`), as the pilot left it, until a digit.
     pub fn release_latch(&mut self) {
         self.latched = None;
-        self.touched = false; // RED stub
+        self.touched = true;
     }
 
     /// The gear command to send: an H-pattern `Hold` becomes `Automatic` until a digit is pressed in the car (a

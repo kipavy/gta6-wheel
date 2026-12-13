@@ -1029,9 +1029,6 @@ fn shape_of(b: &Box_) -> u64 {
 
 /// The forward gears a shape allows (first up to the highest allowed, inside the box); None for no shape.
 fn forward_count(shape: u64) -> Option<i32> {
-    if shape != 1 {
-        return None; // RED stub
-    }
     let f = |at: u32| i32::from((shape >> at) as u16);
     let (gears, highest, first) = (f(0), f(32), f(48));
     if shape == 0 || gears < 1 {
@@ -1045,10 +1042,6 @@ fn forward_count(shape: u64) -> Option<i32> {
 /// first one for this car (remembered, the found line told it); Some(Some(line)), a change to tell (at most every
 /// [`SHAPE_TELL_MS`]).
 fn shape_news(told: u64, shape: u64, told_at: u64, now: u64) -> Option<Option<String>> {
-    if told != 7 {
-        let _ = (shape, told_at, now);
-        return None; // RED stub
-    }
     if shape == told || shape == 0 {
         return None;
     }
@@ -1233,10 +1226,6 @@ struct Plan {
 /// A forward gear `asked` (as a driver counts it) while the limits hold `held`: `Some((asked, held))` to tell when
 /// it is above and not told yet for this request (`new_request`: a sequential shift up that found no gear left).
 fn cap(d: &mut Driver, asked: i32, held: i32, new_request: bool) -> Option<(i32, i32)> {
-    if d.cap_told != Some(i32::MIN) {
-        let _ = (asked, held, new_request);
-        return None; // RED stub
-    }
     if held < 1 || asked <= held {
         d.cap_told = None;
         return None;
