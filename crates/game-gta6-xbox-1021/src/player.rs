@@ -355,14 +355,10 @@ fn veh_has_tag(m: &Mem, base: u64, veh_handle: u32, tag_hash: u32) -> Option<boo
         return Some(false);
     }
     let max_bits = (limit as u32).min(4096);
-    let mut bit = None;
-    for i in 0..count {
-        if m.u32(hashes + u64::from(i) * 4)? == tag_hash {
-            bit = Some(i);
-            break;
-        }
-    }
-    let Some(bit) = bit else { return Some(false) };
+    // The whole hash table in one read (at most 32 KB), not one read per entry.
+    let table = (m.0)(hashes, count as usize * 4)?;
+    let found = table.chunks_exact(4).position(|h| u32::from_le_bytes([h[0], h[1], h[2], h[3]]) == tag_hash);
+    let Some(bit) = found.and_then(|i| u32::try_from(i).ok()) else { return Some(false) };
     if bit >= max_bits {
         return Some(false);
     }
@@ -620,6 +616,30 @@ mod tests {
         w.u32(SEAT_COMP + 0x40 + 0x44, 0x0002_0001);
         w.u32(0x7100_0000 + 4, 0);
         assert_eq!(w.walk(), car(false, VehicleKind::Car));
+    }
+
+    #[test]
+    fn a_wheelchair_counts_as_a_passenger() {
+        let mut w = World::driving(0);
+        // Vehicle component 0x0d of vehicle 7 (slot 0), the tag manager with three hashes, the wheelchair third.
+        w.u32(BASE + VEH_COMP_STRIDE, 0x20);
+        w.u64(BASE + VEH_COMP_MAP, 0x8000_0000);
+        w.u64(BASE + VEH_COMP_POOLS, 0x8100_0000);
+        w.u16(0x8000_0000 + (7 * 0x20 + VEH_COMP_TAGS) * 2, 0);
+        w.u64(0x8100_0000 + VEH_COMP_TAGS * 16, 0x8200_0000);
+        w.u64(0x8100_0000 + VEH_COMP_TAGS * 16 + 8, 0x1000);
+        w.u64(BASE + VEH_TAG_MGR, 0x8300_0000);
+        w.u64(0x8300_0000 + 0x10, 0x8400_0000);
+        w.u32(0x8300_0000 + 0x3c, 64);
+        w.u32(0x8400_0000 + 0x14, 3);
+        w.u64(0x8400_0000 + 0x18, 0x8500_0000);
+        for (i, h) in [0x111, 0x222, VEH_TAG_WHEELCHAIR].into_iter().enumerate() {
+            w.u32(0x8500_0000 + i as u64 * 4, h);
+        }
+        w.u32(0x8200_0000 + VEH_TAGS_BITSET_OFF, 0);
+        assert_eq!(w.walk(), car(true, VehicleKind::Car), "tag bit clear: the driver");
+        w.u32(0x8200_0000 + VEH_TAGS_BITSET_OFF, 1 << 2);
+        assert_eq!(w.walk(), car(false, VehicleKind::Car), "wheelchair tag set");
     }
 
     #[test]

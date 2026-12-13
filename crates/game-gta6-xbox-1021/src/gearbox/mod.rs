@@ -215,7 +215,8 @@ impl Driver {
 /// evidence (a released trigger and a shut throttle, a full trigger and a full throttle: parked and AI cars
 /// agree with those) never acquires. Once acquired the player keeps a score: strong +3, weak +1, a
 /// disagreement -4; it is dropped below [`KEEP_MIN`], so a moment where every car looks alike (a red light)
-/// changes nothing.
+/// changes nothing. Never acquired while another gearbox updated in the last [`RIVAL_MS`] is on a strong streak
+/// too (an AI car at the same part throttle): the ambiguity waits until one of them diverges.
 struct Finder {
     /// The vehicle the candidates belong to (0: none).
     vehicle: u64,
@@ -261,6 +262,8 @@ const KEEP_MIN: u32 = 10;
 const KEEP_MAX: u32 = 80;
 /// Candidates not updated for this long are forgotten (ms).
 const CANDIDATE_MS: u64 = 2000;
+/// Another gearbox with a strong streak, updated within this long (ms), makes the acquisition ambiguous.
+const RIVAL_MS: u64 = 100;
 
 static FINDER: Mutex<Finder> = Mutex::new(Finder::new());
 
@@ -343,7 +346,13 @@ impl Finder {
             }
             return Verdict { player: self.player == gearbox, acquired: false };
         }
-        if self.player == 0 && c.strong >= STRONG_UPDATES && now.saturating_sub(c.since) >= STRONG_SPAN_MS {
+        let ready = c.strong >= STRONG_UPDATES && now.saturating_sub(c.since) >= STRONG_SPAN_MS;
+        // Ambiguous while another gearbox updated lately also tracks the trigger (an AI car at the same part
+        // throttle): wait until only one does.
+        let rival = self.candidates.iter().any(|o| {
+            o.gearbox != gearbox && o.strong > 0 && now.saturating_sub(o.seen) < RIVAL_MS
+        });
+        if self.player == 0 && ready && !rival {
             self.player = gearbox;
             self.score = KEEP_START;
             return Verdict { player: true, acquired: true };
@@ -788,10 +797,8 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     if !verdict.player {
         return;
     }
-    let found = verdict.acquired
-        || PLAYER.swap(gb, Relaxed) != gb
-        || now.saturating_sub(PLAYER_SEEN.load(Relaxed)) >= LOST_MS;
-    PLAYER.store(gb, Relaxed);
+    let previous = PLAYER.swap(gb, Relaxed);
+    let found = verdict.acquired || previous != gb || now.saturating_sub(PLAYER_SEEN.load(Relaxed)) >= LOST_MS;
     PLAYER_VEHICLE.store(vehicle, Relaxed);
     let fresh = !PRESENT.swap(true, Relaxed);
     PLAYER_SEEN.store(now, Relaxed);
@@ -1081,6 +1088,34 @@ mod tests {
         let got = strong(&mut f, 0x1000, 13, 186);
         assert!(got.iter().all(|v| !v.player), "streak restarted at 186 ms: {got:?}");
         assert!(f.see(CAR, 0x1000, 0.47, 0.5, false, 186 + 13 * STEP).acquired);
+    }
+
+    #[test]
+    fn two_gearboxes_tracking_the_trigger_wait_until_one_diverges() {
+        let mut f = finder();
+        let (me, ai) = (0x1000, 0x2000);
+        // Both follow the part-pressed trigger for half a second: ambiguous, nobody is acquired.
+        for i in 0..30 {
+            let t = i * STEP;
+            assert_eq!(f.see(CAR, me, 0.47, 0.5, false, t), Verdict::default());
+            assert_eq!(f.see(CAR, ai, 0.52, 0.5, false, t), Verdict::default());
+        }
+        // The AI car's throttle goes elsewhere: the one still tracking is acquired at its next update.
+        let t = 30 * STEP;
+        assert!(!see(&mut f, ai, 0.9, 0.5, false, t));
+        assert_eq!(f.see(CAR, me, 0.47, 0.5, false, t), Verdict { player: true, acquired: true });
+        assert!(!see(&mut f, ai, 0.5, 0.5, false, t + STEP), "the AI car never takes over");
+        assert!(see(&mut f, me, 0.47, 0.5, false, t + STEP));
+
+        // A rival that stops being updated (gone) stops blocking after 100 ms.
+        let mut f = finder();
+        for i in 0..20 {
+            f.see(CAR, me, 0.47, 0.5, false, i * STEP);
+            f.see(CAR, ai, 0.47, 0.5, false, i * STEP);
+        }
+        let last = 19 * STEP;
+        assert!(!see(&mut f, me, 0.47, 0.5, false, last + 96), "rival seen 96 ms ago");
+        assert!(f.see(CAR, me, 0.47, 0.5, false, last + 112).acquired, "rival gone for 112 ms");
     }
 
     #[test]

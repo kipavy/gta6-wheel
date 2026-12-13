@@ -182,12 +182,8 @@ pub fn run(dir: &Path) {
                 }
                 let command = if user.fake_wheel { fake.gear_command(out.command) } else { out.command };
                 game::set_driver(input.brake, input.gas, command, out.clutch_disengaged);
-                if user.fake_wheel && !in_car {
-                    // On foot the real pad reaches the game untouched; the virtual one stays neutral.
-                    PadOut::default()
-                } else {
-                    to_pad(&input, &s, in_car, out.consumed)
-                }
+                // Not driving (both modes): a neutral virtual pad, the real pad and keyboard reach the game untouched.
+                to_pad(&input, &s, in_car, out.consumed)
             }
             None => {
                 game::set_driver(0.0, 0.0, GearCommand::Automatic, false);

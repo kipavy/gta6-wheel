@@ -6,6 +6,7 @@
 //! then says, once, whether our hook is still called.
 
 use std::cell::Cell;
+use std::thread::LocalKey;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -51,8 +52,8 @@ type GetFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 type SetFn = unsafe extern "system" fn(u32, *mut Vibration) -> u32;
 
 /// The `XInputGetState` / `XInputSetState` import slots and what our hooks chain to.
-static GET: Hook = Hook::new();
-static SET: Hook = Hook::new();
+static GET: Hook = Hook::new(&GET_DEPTH);
+static SET: Hook = Hook::new(&SET_DEPTH);
 /// Re-patches of one slot after another module took it, per session.
 pub(crate) const MAX_REPATCH: usize = 5;
 /// Calls into our `XInputGetState` hook.
@@ -113,6 +114,9 @@ impl Packet {
 /// into our hook from inside it; that nested call (counted per thread, [`enter`]) goes to the original of the
 /// level below, so the chain never loops.
 pub(crate) struct Hook {
+    /// How deep this thread is in this hook (or, for `XInputGetState`, in [`real_state`]): one counter per hook,
+    /// so a `XInputSetState` call made inside a chained `XInputGetState` is not taken for a nested call.
+    depth: &'static LocalKey<Cell<usize>>,
     /// The import slot's address (0: not hooked).
     slot: AtomicUsize,
     /// `origs[0]` what the slot held when first patched, `origs[n]` what it held at the n-th re-patch.
@@ -144,8 +148,9 @@ pub(crate) enum Steal {
 }
 
 impl Hook {
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(depth: &'static LocalKey<Cell<usize>>) -> Self {
         Hook {
+            depth,
             slot: AtomicUsize::new(0),
             origs: [const { AtomicUsize::new(0) }; MAX_REPATCH + 1],
             level: AtomicUsize::new(0),
@@ -189,6 +194,11 @@ impl Hook {
             self.origs[n].store(p, SeqCst);
             self.level.store(n, SeqCst);
         }) {
+            // Put back by someone else between the read and the swap: nothing was patched or saved.
+            Ok(target) if target == ours => {
+                self.attempts.fetch_sub(1, SeqCst);
+                Steal::Ours
+            }
             Ok(target) => Steal::Repatched { n, target },
             Err(e) => Steal::Failed(e),
         }
@@ -197,29 +207,30 @@ impl Hook {
     fn stolen(&self) -> bool {
         self.stolen.load(SeqCst)
     }
+
+    /// Enters this hook on this thread: the depth before (0: the outermost call).
+    fn enter(&self) -> usize {
+        self.depth
+            .try_with(|d| {
+                let v = d.get();
+                d.set(v.saturating_add(1));
+                v
+            })
+            .unwrap_or(MAX_DEPTH)
+    }
+
+    fn leave(&self) {
+        let _ = self.depth.try_with(|d| d.set(d.get().saturating_sub(1)));
+    }
 }
 
 thread_local! {
-    /// How deep this thread is in our XInput hooks (or [`real_state`]).
-    static DEPTH: Cell<usize> = const { Cell::new(0) };
+    static GET_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static SET_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Calls deeper than this in our own hooks are refused (a chain that loops anyway).
 const MAX_DEPTH: usize = MAX_REPATCH + 2;
-
-/// Enters one of our hooks on this thread: the depth before (0: the outermost call).
-fn enter() -> usize {
-    DEPTH.try_with(|d| {
-        let v = d.get();
-        d.set(v.saturating_add(1));
-        v
-    })
-    .unwrap_or(MAX_DEPTH)
-}
-
-fn leave() {
-    let _ = DEPTH.try_with(|d| d.set(d.get().saturating_sub(1)));
-}
 
 /// What the call counter says about a hook that re-patched our import slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,7 +316,7 @@ fn slot_atomic(a: &AtomicU32) -> Option<u32> {
 /// The original `XInputGetState` for `slot` (bypassing our hook): `None` when not connected or not hooked.
 pub fn real_state(slot: u32) -> Option<XInputState> {
     // Counted as a call into our hook: a chained module calling back into ours goes on down the chain.
-    let depth = enter();
+    let depth = GET.enter();
     let f = if depth < MAX_DEPTH { GET.orig(depth) } else { 0 };
     let r = if f == 0 {
         None
@@ -316,12 +327,12 @@ pub fn real_state(slot: u32) -> Option<XInputState> {
         let r = unsafe { core::mem::transmute::<usize, GetFn>(f)(slot, &mut st) };
         (r == ERROR_SUCCESS).then_some(st)
     };
-    leave();
+    GET.leave();
     r
 }
 
 unsafe extern "system" fn get_state(slot: u32, out: *mut XInputState) -> u32 {
-    let depth = enter();
+    let depth = GET.enter();
     let r = if depth == 0 {
         // SAFETY: the caller's arguments, as XInputGetState gets them.
         unsafe { get_state_outer(slot, out) }
@@ -335,7 +346,7 @@ unsafe extern "system" fn get_state(slot: u32, out: *mut XInputState) -> u32 {
     } else {
         ERROR_DEVICE_NOT_CONNECTED
     };
-    leave();
+    GET.leave();
     r
 }
 
@@ -366,7 +377,7 @@ unsafe fn get_state_outer(slot: u32, out: *mut XInputState) -> u32 {
 }
 
 unsafe extern "system" fn set_state(slot: u32, vib: *mut Vibration) -> u32 {
-    let depth = enter();
+    let depth = SET.enter();
     let r = if depth == 0 {
         // SAFETY: the caller's arguments, as XInputSetState gets them.
         unsafe { set_state_outer(slot, vib) }
@@ -379,7 +390,7 @@ unsafe extern "system" fn set_state(slot: u32, vib: *mut Vibration) -> u32 {
     } else {
         ERROR_DEVICE_NOT_CONNECTED
     };
-    leave();
+    SET.leave();
     r
 }
 
@@ -605,7 +616,10 @@ mod tests {
         // A heap cell standing in for the import slot.
         let cell = Box::new(AtomicUsize::new(REAL));
         let slot = &*cell as *const AtomicUsize as usize;
-        let hook = Hook::new();
+        thread_local! {
+            static D: Cell<usize> = const { Cell::new(0) };
+        }
+        let hook = Hook::new(&D);
         assert_eq!(hook.check(OURS), Steal::Ours, "not hooked yet");
         assert_eq!(hook.install(slot, OURS), Ok(REAL));
         assert_eq!((cell.load(SeqCst), hook.orig(0)), (OURS, REAL));
@@ -632,15 +646,39 @@ mod tests {
     }
 
     #[test]
-    fn nested_calls_count_depth_per_thread() {
-        assert_eq!(enter(), 0);
-        assert_eq!(enter(), 1);
-        leave();
-        leave();
-        assert_eq!(enter(), 0);
-        leave();
-        leave();
-        assert_eq!(enter(), 0, "never below zero");
-        leave();
+    fn nested_calls_count_depth_per_thread_and_per_hook() {
+        thread_local! {
+            static A: Cell<usize> = const { Cell::new(0) };
+            static B: Cell<usize> = const { Cell::new(0) };
+        }
+        let (get, set) = (Hook::new(&A), Hook::new(&B));
+        assert_eq!(get.enter(), 0);
+        assert_eq!(set.enter(), 0, "a SetState call inside a GetState call is an outermost call");
+        assert_eq!(get.enter(), 1);
+        get.leave();
+        set.leave();
+        get.leave();
+        assert_eq!(get.enter(), 0);
+        get.leave();
+        get.leave();
+        assert_eq!(get.enter(), 0, "never below zero");
+        get.leave();
+    }
+
+    #[test]
+    fn a_slot_put_back_before_the_swap_saves_nothing() {
+        thread_local! {
+            static D: Cell<usize> = const { Cell::new(0) };
+        }
+        const OURS: usize = 0x5000;
+        let cell = Box::new(AtomicUsize::new(0x1000));
+        let slot = &*cell as *const AtomicUsize as usize;
+        let hook = Hook::new(&D);
+        assert_eq!(hook.install(slot, OURS), Ok(0x1000));
+        // Already ours when patch_slot re-reads it: no new original (it would chain to itself), no attempt used.
+        assert_eq!(iat::patch_slot(slot, OURS, &|_| panic!("nothing to save")), Ok(OURS));
+        cell.store(0x2000, SeqCst);
+        assert_eq!(hook.check(OURS), Steal::Repatched { n: 1, target: 0x2000 });
+        assert_eq!(hook.orig(0), 0x2000);
     }
 }

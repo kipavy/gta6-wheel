@@ -97,17 +97,18 @@ fn stick(input: &WheelInput, s: &Settings) -> i16 {
     (st.signum() * mapped * 32767.0).round().clamp(-32767.0, 32767.0) as i16
 }
 
-/// `consumed` = buttons the shifter owns; they are never forwarded.
+/// `consumed` = buttons the shifter owns; they are never forwarded. Not driving (`in_car` false): a neutral pad
+/// (no steering, no buttons, no triggers), so on foot the wheel sends nothing.
 pub fn to_pad(input: &WheelInput, s: &Settings, in_car: bool, consumed: u128) -> PadOut {
+    if !in_car {
+        return PadOut::default();
+    }
     let mut pad = PadOut {
         buttons: 0,
         lt: to_byte(input.brake),
         rt: to_byte(input.gas),
         lx: 0,
     };
-    if !in_car {
-        return pad;
-    }
     pad.lx = stick(input, s);
     for &(n, bit) in &s.buttons {
         let Some(mask) = n.checked_sub(1).and_then(|i| 1u128.checked_shl(u32::from(i))) else {
@@ -209,7 +210,7 @@ mod tests {
         i.buttons = 1;
         i.pov = Some(0);
         let p = to_pad(&i, &s, false, 0);
-        assert_eq!((p.lx, p.buttons, p.rt), (0, 0, 255));
+        assert_eq!(p, PadOut::default(), "on foot the wheel sends nothing, pedals included");
         assert_ne!(to_pad(&i, &s, true, 0).buttons, 0);
     }
 

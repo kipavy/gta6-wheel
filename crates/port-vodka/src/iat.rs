@@ -142,7 +142,8 @@ pub(crate) fn writable(current: PAGE_PROTECTION_FLAGS) -> PAGE_PROTECTION_FLAGS 
 }
 
 /// Points the import slot at `slot` (from [`find`]) at `new`. `save_prev` is given the pointer the slot holds
-/// before it is swapped (so a hook can chain from its first call); returns that pointer.
+/// before it is swapped (so a hook can chain from its first call); returns that pointer. If the slot already
+/// holds `new`, nothing is saved or swapped and `new` is returned.
 pub fn patch_slot(slot: usize, new: usize, save_prev: &dyn Fn(usize)) -> Result<usize, String> {
     let mut info: MEMORY_BASIC_INFORMATION = unsafe_zeroed_mbi();
     // SAFETY: plain query of our own address space; `info` is a valid out buffer of the size given.
@@ -162,6 +163,11 @@ pub fn patch_slot(slot: usize, new: usize, save_prev: &dyn Fn(usize)) -> Result<
     let mut result = Err(format!("import slot at {slot:#x} kept changing while patching"));
     for _ in 0..8 {
         let cur = cell.load(SeqCst);
+        if cur == new {
+            // Already pointing there: nothing to save or swap.
+            result = Ok(cur);
+            break;
+        }
         save_prev(cur);
         if cell.compare_exchange(cur, new, SeqCst, SeqCst).is_ok() {
             result = Ok(cur);

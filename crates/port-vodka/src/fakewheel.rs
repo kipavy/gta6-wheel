@@ -19,8 +19,8 @@
 //! | 18    | Page Down                     | paddle down                  |
 //! | 19    | `fake_mode_key` (Insert)      | mode combo                   |
 //!
-//! Key `0` releases the latched position (neutral). Digits count only while the player drives a car
-//! ([`FakeWheel::set_in_car`]); until the first one after getting in, the H-pattern drives as an automatic
+//! Key `0` releases the latched position (neutral). Digits and the mode key count only while the player drives
+//! a car ([`FakeWheel::set_in_car`]); until the first digit after getting in, the H-pattern drives as an automatic
 //! ([`FakeWheel::gear_command`]). The pad's d-pad becomes the hat. Keys are only read
 //! while the game window is focused.
 
@@ -209,7 +209,8 @@ impl FakeWheel {
             _ => 0,
         };
         for (vk, n) in [(VK_PRIOR, BTN_PADDLE_UP), (VK_NEXT, BTN_PADDLE_DOWN), (i32::from(mode_key), BTN_MODE)] {
-            if key_down(vk) {
+            // The mode key, like the digits, only while driving (on foot it is free for other mods).
+            if key_down(vk) && (n != BTN_MODE || self.in_car) {
                 buttons |= bit(n);
             }
         }
@@ -267,6 +268,8 @@ mod tests {
     fn the_mode_key_is_the_setting_not_f11() {
         let mut f = FakeWheel::new();
         let pad = PadOut::default();
+        assert_eq!(f.compose(pad, INSERT, &|vk| vk == 0x2D).buttons & bit(BTN_MODE), 0, "not on foot");
+        f.set_in_car(true);
         let f11 = f.compose(pad, INSERT, &|vk| vk == 0x7A);
         assert_eq!(f11.buttons & bit(BTN_MODE), 0, "F11 is Kerosene's noclip key");
         assert_ne!(f.compose(pad, INSERT, &|vk| vk == 0x2D).buttons & bit(BTN_MODE), 0);
