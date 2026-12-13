@@ -218,7 +218,7 @@ pub fn run(dir: &Path) {
         // The acquired gearbox's state (only while driving that car).
         let car = game::player_car();
         let play_ms = play.tick(
-            in_car && car.is_none() && focused && game::in_play(),
+            in_car && car.is_none() && focused && game::game_in_play(),
             started.elapsed().as_millis() as u64,
         );
         // Driving with no gearbox acquired yet: why, every 3 s (stops once acquired).

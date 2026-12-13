@@ -493,7 +493,7 @@ pub(crate) fn wheel_vehicle_and_handle() -> (u64, u32) {
 }
 
 /// Whether the game is in play (not paused, not in its frontend), as the seat walk last saw it. Cheap.
-pub fn in_play() -> bool {
+pub fn game_in_play() -> bool {
     IN_PLAY.load(Acquire)
 }
 
