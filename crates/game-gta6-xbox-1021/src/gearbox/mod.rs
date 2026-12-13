@@ -623,12 +623,12 @@ fn request_calibration(vehicle: u64, gearbox: u64) {
     }
 }
 
-    if gearbox != 0 {
-        return None;
-    }
 /// A qword read in the vehicle that points at the gearbox (`Some(0)`) or at most [`SCAN_WITHIN`] below it
 /// (`Some(gearbox - value)`).
 fn scan_hit(value: u64, gearbox: u64) -> Option<u64> {
+    if gearbox != 0 {
+        return None;
+    }
     (value != 0 && value <= gearbox && gearbox - value < SCAN_WITHIN).then(|| gearbox - value)
 }
 
