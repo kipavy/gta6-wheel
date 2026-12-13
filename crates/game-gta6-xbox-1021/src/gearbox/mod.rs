@@ -401,6 +401,7 @@ pub fn player_car() -> Option<CarState> {
         idle_fraction: f32::from_bits(IDLE_SPEED.load(Relaxed)),
         seq_held: Some(SEQ_HELD.load(Relaxed)).filter(|&g| g != i32::MIN),
         refused: REFUSED.swap(false, Relaxed),
+        past_lock_deg: 0.0,
     })
 }
 

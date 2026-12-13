@@ -30,6 +30,16 @@ pub struct Settings {
     pub steer_lock_deg: f32,
     pub anti_deadzone: f32,
     pub center_deadband_deg: f32,
+    /// Per-vehicle lock: wheel degrees (lock to lock) per degree of the game's steering lock; 0 = off (phase 1).
+    pub steer_ratio: f32,
+    /// The ratio for vehicles of `heavy_kg` and more (used once vehicle mass is read).
+    pub steer_ratio_heavy: f32,
+    /// The mass (kg) from which `steer_ratio_heavy` applies (used once vehicle mass is read).
+    pub heavy_kg: f32,
+    /// The steering lock (degrees) used when the game's reading is out of range.
+    pub steer_lock_default_deg: f32,
+    /// 1: the game's speed-sensitive steering reduction stays stock; 0: removed for the player's car (not active yet).
+    pub speed_steer_reduction: bool,
     pub axis_steer: AxisMap,
     pub axis_gas: AxisMap,
     pub axis_brake: AxisMap,
@@ -78,6 +88,11 @@ fn builtin() -> Settings {
         steer_lock_deg: 225.0,
         anti_deadzone: 0.20,
         center_deadband_deg: 0.5,
+        steer_ratio: 15.0,
+        steer_ratio_heavy: 22.0,
+        heavy_kg: 3500.0,
+        steer_lock_default_deg: 40.0,
+        speed_steer_reduction: true,
         axis_steer: am(Axis::X),
         axis_gas: am(Axis::Y),
         axis_brake: am(Axis::Rz),
@@ -568,6 +583,28 @@ mod tests {
         assert!(!s.research);
         assert_eq!(w.len(), 1);
         assert!(Settings::DEFAULT_INI.contains("\nresearch = 0\n"), "documented in the default ini");
+    }
+
+    #[test]
+    fn per_vehicle_lock_keys_parse_with_ranges() {
+        let d = Settings::default();
+        assert_eq!((d.steer_ratio, d.steer_ratio_heavy, d.heavy_kg, d.steer_lock_default_deg), (15.0, 22.0, 3500.0, 40.0));
+        assert!(d.speed_steer_reduction, "the game's speed reduction stays stock by default");
+        let (s, w) = Settings::parse(
+            "steer_ratio = 18\nsteer_ratio_heavy = 25\nheavy_kg = 5000\nsteer_lock_default_deg = 35\nspeed_steer_reduction = 0",
+        );
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!((s.steer_ratio, s.steer_ratio_heavy, s.heavy_kg, s.steer_lock_default_deg), (18.0, 25.0, 5000.0, 35.0));
+        assert!(!s.speed_steer_reduction);
+        assert_eq!(Settings::parse("steer_ratio = 0").0.steer_ratio, 0.0, "0 turns the per-vehicle lock off");
+        let (s, w) = Settings::parse(
+            "steer_ratio = 41\nsteer_ratio_heavy = 0\nheavy_kg = 100\nsteer_lock_default_deg = 90\nspeed_steer_reduction = x",
+        );
+        assert_eq!(w.len(), 5, "{w:?}");
+        assert_eq!(s, Settings::default());
+        for key in ["steer_ratio = 15", "steer_ratio_heavy = 22", "heavy_kg = 3500", "steer_lock_default_deg = 40", "speed_steer_reduction = 1"] {
+            assert!(Settings::DEFAULT_INI.contains(&format!("\n{key}\n")), "{key} documented in the default ini");
+        }
     }
 
     #[test]

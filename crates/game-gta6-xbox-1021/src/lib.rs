@@ -8,6 +8,7 @@ pub mod gearbox;
 pub mod image;
 pub mod player;
 mod research;
+mod vehicle;
 
 #[cfg(windows)]
 pub use gearbox::install;
@@ -16,3 +17,4 @@ pub use gearbox::{
 };
 pub use player::{game_in_play, player_vehicle, vehicle_motion, PlayerVehicle, VehicleKind};
 pub use research::set_research;
+pub use vehicle::player_steer_lock;

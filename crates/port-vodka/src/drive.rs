@@ -3,7 +3,7 @@
 
 use wheel_core::pedals;
 use wheel_core::settings::Settings;
-use wheel_core::shaping::to_pad;
+use wheel_core::shaping::{to_pad, VehicleSteer};
 use wheel_core::types::{CarState, GearCommand, GearMode, PadOut, ShifterOut, WheelInput};
 
 use crate::fakewheel;
@@ -37,6 +37,8 @@ pub(crate) struct Driving<'a> {
     pub matrix: Option<(f32, f32)>,
     /// R13: the handbrake held last tick (hysteresis).
     pub handbrake_held: bool,
+    /// The vehicle's steering lock and ratio (real wheel, lock known); None: the phase-1 mapping.
+    pub steer: Option<VehicleSteer>,
     /// Fake-wheel mode: the real pad (hidden from the game while driving), passed through.
     pub fake_real: Option<PadOut>,
 }
@@ -193,7 +195,7 @@ mod tests {
         let s = Settings::default();
         let i = input(gas, brake);
         let out = shifter(mode, command);
-        drive_pad(&Driving { input: &i, s: &s, out: &out, command, in_car: true, car, matrix, handbrake_held: false, fake_real: None })
+        drive_pad(&Driving { input: &i, s: &s, out: &out, command, in_car: true, car, matrix, handbrake_held: false, steer: None, fake_real: None })
     }
 
     #[test]
@@ -239,6 +241,7 @@ mod tests {
             car: None,
             matrix: None,
             handbrake_held: false,
+            steer: None,
             fake_real: None,
         });
         assert_eq!((d.pad, d.routing), (PadOut::default(), None));
@@ -351,6 +354,7 @@ mod tests {
             car: car(1),
             matrix: Some((0.0, 0.0)),
             handbrake_held: false,
+            steer: None,
             fake_real: None,
         });
         assert!(!on_foot.handbrake && on_foot.pad.buttons & XI_RB == 0);
@@ -365,6 +369,7 @@ mod tests {
             car: car(1),
             matrix: Some((0.0, 0.0)),
             handbrake_held: false,
+            steer: None,
             fake_real: Some(real),
         });
         assert_eq!(fake.pad.buttons, XI_A | XI_RB);
@@ -379,6 +384,7 @@ mod tests {
             car: car(1),
             matrix: Some((0.0, 0.0)),
             handbrake_held: false,
+            steer: None,
             fake_real: Some(PadOut { buttons: XI_RB, ..PadOut::default() }),
         });
         assert_eq!((fake.handbrake, fake.pad.buttons), (false, XI_RB));
@@ -399,6 +405,7 @@ mod tests {
                 car: car(1),
                 matrix: Some((v, 0.0)),
                 handbrake_held: held,
+                steer: None,
                 fake_real: None,
             })
             .handbrake
@@ -446,6 +453,40 @@ mod tests {
     }
 
     #[test]
+    fn the_vehicle_lock_steers_the_real_wheel_and_never_the_fake_one() {
+        let s = Settings::default();
+        let mut i = input(0.0, 0.0);
+        // 131.25 of 450 deg on a 35-deg, ratio-15 car: half lock.
+        i.steer = 131.25 / 450.0;
+        let out = shifter(GearMode::HPattern, GearCommand::Hold(1));
+        let tick = |steer: Option<VehicleSteer>, fake_real: Option<PadOut>| {
+            drive_pad(&Driving {
+                input: &i,
+                s: &s,
+                out: &out,
+                command: GearCommand::Hold(1),
+                in_car: true,
+                car: car(1),
+                matrix: Some((0.0, 0.0)),
+                handbrake_held: false,
+                steer,
+                fake_real,
+            })
+            .pad
+            .lx
+        };
+        let v = Some(VehicleSteer { lock_deg: 35.0, ratio: 15.0 });
+        let half = 0.2 + 0.8 * 0.5;
+        assert!((f32::from(tick(v, None)) - half * 32767.0).abs() < 2.0, "real wheel: per-vehicle lock");
+        // Phase 1 (steer_lock_deg 225): 131.25 deg is past half of it.
+        let phase1 = tick(None, None);
+        assert_ne!(phase1, tick(v, None));
+        // Fake wheel: the real pad's stick, whatever the lock.
+        let real = PadOut { lx: -1234, ..PadOut::default() };
+        assert_eq!(tick(v, Some(real)), -1234);
+    }
+
+    #[test]
     fn sequential_routes_by_the_held_gear() {
         // Shifted down to R: the game still shows 1, the throttle already backs up.
         let mut c = car(1);
@@ -471,6 +512,7 @@ mod tests {
             car: car(1),
             matrix: Some((0.0, 0.0)),
             handbrake_held: false,
+            steer: None,
             fake_real: Some(real),
         });
         // Routed (reverse: the throttle on LT), then passed through: LB cleared, the other sticks kept.

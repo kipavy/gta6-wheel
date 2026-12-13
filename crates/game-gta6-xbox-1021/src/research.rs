@@ -26,13 +26,13 @@ pub(crate) fn on() -> bool {
 }
 
 /// In S: D (the per-model steering/handling block), the wheel count (i32) and list, steering and desired steering.
-const SIM_D: u64 = 0x48;
+pub(crate) const SIM_D: u64 = 0x48;
 const SIM_WHEEL_COUNT: u64 = 0x74;
 const SIM_WHEELS: u64 = 0x2f8;
 const SIM_STEER: u64 = 0x2e30 + 0x1b8;
 const SIM_DESIRED: u64 = 0x2e30 + 0x1bc;
 /// In D: the steering lock (f32, radians expected), smoothing rates and a per-wheel steer parameter, flags (u32).
-const D_LOCK: u64 = 0x08;
+pub(crate) const D_LOCK: u64 = 0x08;
 const D_EXTRA: [u64; 3] = [0x14, 0x1c, 0x2c];
 const D_FLAGS: u64 = 0x208;
 /// In O: the wheel count (u32). In H: the gear count (u16).

@@ -399,7 +399,7 @@ mod tests {
         let out = Shifter::new(GearMode::HPattern).update(&input, &s);
         assert_eq!(out.command, GearCommand::Hold(2));
         assert!(out.clutch_disengaged);
-        let p = to_pad(&input, &s, true, out.consumed);
+        let p = to_pad(&input, &s, true, out.consumed, None);
         assert_eq!((p.lx, p.rt, p.buttons), (32767, 255, XI_A));
     }
 

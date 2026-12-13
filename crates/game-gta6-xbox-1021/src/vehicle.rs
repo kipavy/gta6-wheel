@@ -1,0 +1,161 @@
+//! Per-vehicle data for the vehicle the wheel drives: the steering lock, `f32` at D+0x08 with D = `*(S+0x48)`
+//! (`.superpowers/sdd/2026-12-13-wheel-mod-phase1/research-phase15.md` §1). Read once per vehicle on the seat
+//! poller's thread through guarded reads, published with the vehicle's handle so a reader never pairs it with
+//! another vehicle. Reads only: nothing is written to the game.
+
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+use crate::player::{ptr_ok, Mem};
+use crate::research::{D_LOCK, SIM_D};
+
+/// The raw steering lock of the drivetrain sim `sim` (already walked and checked by the link): D = `*(sim+0x48)`
+/// (a checked pointer), then the `f32` at D+0x08. Its unit and range are judged by the wheel code
+/// (`wheel_core::shaping::game_lock_deg`). Err: why it could not be read.
+pub(crate) fn read_lock(m: &Mem, sim: u64) -> Result<f32, String> {
+    let _ = (m, sim);
+    Err("not implemented".to_owned())
+}
+
+/// The published word: the handle (high 32 bits) and the raw lock's bits (low 32); 0 with no reading.
+pub(crate) fn pack_lock(handle: u32, raw: Option<f32>) -> u64 {
+    let _ = (handle, raw);
+    0
+}
+
+/// The raw lock in `word` if it was read for the vehicle of `handle`.
+pub(crate) fn unpack_lock(word: u64, handle: u32) -> Option<f32> {
+    let _ = (word, handle);
+    None
+}
+
+/// The steering lock's state on the poller, for the vehicle the wheel drives.
+#[derive(Debug, Default)]
+pub(crate) struct LockTrack {
+    veh: u64,
+    handle: u32,
+    raw: Option<f32>,
+    told_miss: bool,
+}
+
+impl LockTrack {
+    /// One poll: `veh`/`handle` the vehicle the wheel drives (0: none), `sim` its drivetrain sim as the link walked
+    /// it this poll (0: none). Read once per vehicle (tried again each poll until it reads). Returns the word to
+    /// publish and a line to log (a miss, once per vehicle).
+    pub(crate) fn feed(&mut self, m: &Mem, veh: u64, handle: u32, sim: u64) -> (u64, Option<String>) {
+        let _ = (m, veh, handle, sim, self.veh, self.handle, self.raw, self.told_miss);
+        (0, None)
+    }
+}
+
+/// The player's vehicle's steering lock, as [`pack_lock`] packs it.
+static PLAYER_LOCK: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn publish_lock(word: u64) {
+    PLAYER_LOCK.store(word, SeqCst);
+}
+
+/// The raw steering lock (D+0x08, unjudged) of the vehicle the wheel drives, `None` while it is not read (no link
+/// yet, an unreadable chain, on foot). Cheap: callable from any thread.
+pub fn player_steer_lock() -> Option<f32> {
+    let (veh, handle) = crate::player::wheel_vehicle_and_handle();
+    if veh == 0 {
+        return None;
+    }
+    unpack_lock(PLAYER_LOCK.load(SeqCst), handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// Sparse fake memory: any byte not written is unreadable.
+    #[derive(Default)]
+    struct Fake(BTreeMap<u64, u8>);
+
+    impl Fake {
+        fn put(&mut self, at: u64, bytes: &[u8]) {
+            for (i, b) in bytes.iter().enumerate() {
+                self.0.insert(at + i as u64, *b);
+            }
+        }
+        fn read(&self, at: u64, len: usize) -> Option<Vec<u8>> {
+            (0..len as u64).map(|i| self.0.get(&(at + i)).copied()).collect()
+        }
+    }
+
+    const SIM: u64 = 0x2_0000_1000;
+    const D: u64 = 0x2_0000_8000;
+    const VEH: u64 = 0x3_0000_0000;
+    const HANDLE: u32 = 0x0004_1234;
+
+    fn car(lock: f32) -> Fake {
+        let mut f = Fake::default();
+        f.put(SIM + 0x48, &D.to_le_bytes());
+        f.put(D + 0x08, &lock.to_le_bytes());
+        f
+    }
+
+    #[test]
+    fn the_lock_is_d_plus_8_through_s_plus_0x48() {
+        let f = car(0.6981);
+        let read = |at, len| f.read(at, len);
+        assert_eq!(read_lock(&Mem(&read), SIM), Ok(0.6981));
+        // A bad D pointer, an unreadable D or lock: not read.
+        let mut bad = Fake::default();
+        bad.put(SIM + 0x48, &0x10u64.to_le_bytes());
+        let read = |at, len| bad.read(at, len);
+        assert!(read_lock(&Mem(&read), SIM).is_err());
+        let empty = Fake::default();
+        let read = |at, len| empty.read(at, len);
+        assert!(read_lock(&Mem(&read), SIM).is_err());
+        let mut no_lock = Fake::default();
+        no_lock.put(SIM + 0x48, &D.to_le_bytes());
+        let read = |at, len| no_lock.read(at, len);
+        assert!(read_lock(&Mem(&read), SIM).is_err());
+        assert!(read_lock(&Mem(&read), 0).is_err(), "no sim");
+    }
+
+    #[test]
+    fn the_word_carries_the_vehicle() {
+        assert_eq!(pack_lock(HANDLE, None), 0);
+        let w = pack_lock(HANDLE, Some(0.5));
+        assert_ne!(w, 0);
+        assert_eq!(unpack_lock(w, HANDLE), Some(0.5));
+        assert_eq!(unpack_lock(w, HANDLE + 1), None, "another vehicle: not its lock");
+        assert_eq!(unpack_lock(0, HANDLE), None);
+        assert_eq!(unpack_lock(pack_lock(HANDLE, Some(0.0)), HANDLE), Some(0.0), "a zero reading is still a reading");
+        assert!(unpack_lock(pack_lock(HANDLE, Some(f32::NAN)), HANDLE).is_some_and(f32::is_nan));
+    }
+
+    #[test]
+    fn read_once_per_vehicle_and_tried_again_until_it_reads() {
+        let mut t = LockTrack::default();
+        let empty = Fake::default();
+        let read = |at, len| empty.read(at, len);
+        // On foot, or no link yet: nothing.
+        assert_eq!(t.feed(&Mem(&read), 0, 0, 0), (0, None));
+        assert_eq!(t.feed(&Mem(&read), VEH, HANDLE, 0), (0, None));
+        // Unreadable: one line, then quiet, tried again.
+        let (w, line) = t.feed(&Mem(&read), VEH, HANDLE, SIM);
+        assert_eq!(w, 0);
+        assert!(line.is_some_and(|l| l.contains("steering lock")));
+        assert_eq!(t.feed(&Mem(&read), VEH, HANDLE, SIM), (0, None));
+        let f = car(0.6981);
+        let read = |at, len| f.read(at, len);
+        let (w, _) = t.feed(&Mem(&read), VEH, HANDLE, SIM);
+        assert_eq!(unpack_lock(w, HANDLE), Some(0.6981));
+        // Read: kept for this vehicle, even with the link lost (sim 0) or the memory changed.
+        let other = car(0.3);
+        let read2 = |at, len| other.read(at, len);
+        assert_eq!(t.feed(&Mem(&read2), VEH, HANDLE, 0).0, w);
+        assert_eq!(t.feed(&Mem(&read2), VEH, HANDLE, SIM).0, w);
+        // Another vehicle (same address, new handle): read again.
+        let (w2, _) = t.feed(&Mem(&read2), VEH, HANDLE + 0x10_0000, SIM);
+        assert_eq!(unpack_lock(w2, HANDLE + 0x10_0000), Some(0.3));
+        // Out of the car: nothing.
+        assert_eq!(t.feed(&Mem(&read), 0, 0, 0).0, 0);
+    }
+}

@@ -905,6 +905,7 @@ mod tests {
                 car: Some(car),
                 matrix: Some((self.v, self.a)),
                 handbrake_held: self.hb,
+                steer: None,
                 fake_real: None,
             });
             let lt = f32::from(d.pad.lt) / 255.0;

@@ -353,6 +353,7 @@ pub fn run(dir: &Path) {
                     matrix,
                     // The pilot passes no real pad through (it is untouched anyway, or the test stops).
                     handbrake_held,
+                    steer: None,
                     fake_real: user
                         .fake_wheel
                         .then(|| if pilot_controls.is_some() { PadOut::default() } else { fake.real() }),

@@ -45,6 +45,11 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
     }
 }
 
+/// End stop: past the game's full lock the spring gains up to [`END_STOP_COEFF`], reached [`END_STOP_DEG`] wheel
+/// degrees past it.
+pub const END_STOP_DEG: f32 = 30.0;
+pub const END_STOP_COEFF: i32 = 6000;
+
 /// The shortest time (ms) between two updates of one effect (about 50 Hz): a value that keeps changing (the spring
 /// following the speed) must not send SetParameters at the gearbox's update rate.
 pub const MIN_UPDATE_MS: u64 = 20;
@@ -217,6 +222,32 @@ mod tests {
         let c = CarState { refused: true, ..CarState::default() };
         let e = compute(Some(&c), (0, 0), &s);
         assert_eq!((e.shake_magnitude, e.shake_period_us), (6000, 25000));
+    }
+
+    #[test]
+    fn the_spring_stiffens_past_the_lock() {
+        let mut s = d();
+        s.ffb = true;
+        s.spring = 30;
+        s.spring_speed = 40;
+        let past = |deg: f32| CarState { past_lock_deg: deg, ..car(0.0) };
+        assert_eq!(compute(Some(&past(0.0)), (0, 0), &s).spring_coeff, 3000, "inside the lock: unchanged");
+        // Proportional to how far past, up to END_STOP_DEG.
+        let half = compute(Some(&past(END_STOP_DEG / 2.0)), (0, 0), &s).spring_coeff;
+        assert_eq!(half, 3000 + END_STOP_COEFF / 2);
+        assert_eq!(compute(Some(&past(END_STOP_DEG)), (0, 0), &s).spring_coeff, (3000 + END_STOP_COEFF).min(10_000));
+        assert_eq!(
+            compute(Some(&past(END_STOP_DEG * 5.0)), (0, 0), &s).spring_coeff,
+            compute(Some(&past(END_STOP_DEG)), (0, 0), &s).spring_coeff,
+            "capped"
+        );
+        assert_eq!(compute(Some(&past(f32::NAN)), (0, 0), &s).spring_coeff, 3000);
+        assert_eq!(compute(Some(&past(-5.0)), (0, 0), &s).spring_coeff, 3000);
+        s.spring = 100;
+        assert_eq!(compute(Some(&past(END_STOP_DEG)), (0, 0), &s).spring_coeff, 10_000, "never over the device maximum");
+        // In steps of 100, like the rest of the spring.
+        s.spring = 30;
+        assert_eq!(compute(Some(&past(1.234)), (0, 0), &s).spring_coeff % 100, 0);
     }
 
     #[test]

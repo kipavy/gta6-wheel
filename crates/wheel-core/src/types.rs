@@ -81,6 +81,9 @@ pub struct CarState {
     pub seq_held: Option<i32>,
     /// The game refused a gear change this tick.
     pub refused: bool,
+    /// Real wheel with a known steering lock: how far (wheel degrees) the wheel is past the game's full lock (the
+    /// FFB end stop); 0 otherwise.
+    pub past_lock_deg: f32,
 }
 
 /// Force-feedback effect parameters, DirectInput units (0..=10000).
