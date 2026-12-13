@@ -3,7 +3,7 @@
 
 use wheel_core::pedals;
 use wheel_core::settings::Settings;
-use wheel_core::shaping::{full_lock_rotation_deg, to_pad, LockUnit, VehicleSteer};
+use wheel_core::shaping::{full_lock_wheel_deg, to_pad, LockUnit, VehicleSteer};
 use wheel_core::types::{CarState, GearCommand, GearMode, PadOut, ShifterOut, WheelInput};
 
 use crate::fakewheel;
@@ -145,12 +145,10 @@ impl LockNews {
             LockUnit::Degrees => format!("{raw:.2} deg"),
             LockUnit::Default => format!("{raw} out of range, steer_lock_default_deg"),
         };
-        let rot = full_lock_rotation_deg(v.lock_deg, v.ratio, wheel_range);
+        let side = full_lock_wheel_deg(v.lock_deg, v.ratio, wheel_range);
         out.push(format!(
-            "steering lock: {:.1} deg ({how}); full lock at {rot:.0} wheel deg lock to lock ({:.0} each side, ratio {})",
-            v.lock_deg,
-            rot / 2.0,
-            v.ratio
+            "steering lock: {:.1} deg ({how}); full lock at +-{side:.0} wheel deg (ratio {}, wheel {wheel_range:.0} deg)",
+            v.lock_deg, v.ratio
         ));
         out
     }
@@ -499,8 +497,8 @@ mod tests {
     fn the_vehicle_lock_steers_the_real_wheel_and_never_the_fake_one() {
         let s = Settings::default();
         let mut i = input(0.0, 0.0);
-        // 131.25 of 450 deg on a 35-deg, ratio-15 car: half lock.
-        i.steer = 131.25 / 450.0;
+        // 187.5 of 450 deg on a 25-deg, ratio-15 car (375 deg each side): half lock.
+        i.steer = 187.5 / 450.0;
         let out = shifter(GearMode::HPattern, GearCommand::Hold(1));
         let tick = |steer: Option<VehicleSteer>, fake_real: Option<PadOut>| {
             drive_pad(&Driving {
@@ -518,10 +516,10 @@ mod tests {
             .pad
             .lx
         };
-        let v = Some(VehicleSteer { lock_deg: 35.0, ratio: 15.0 });
+        let v = Some(VehicleSteer { lock_deg: 25.0, ratio: 15.0 });
         let half = 0.2 + 0.8 * 0.5;
         assert!((f32::from(tick(v, None)) - half * 32767.0).abs() < 2.0, "real wheel: per-vehicle lock");
-        // Phase 1 (steer_lock_deg 225): 131.25 deg is past half of it.
+        // Phase 1 (steer_lock_deg 225): 187.5 deg is well past half of it.
         let phase1 = tick(None, None);
         assert_ne!(phase1, tick(v, None));
         // Fake wheel: the phase-1 mapping of its stick, whatever the lock.
@@ -537,7 +535,7 @@ mod tests {
         assert!(n.update(None, 900.0).is_empty());
         let l = n.update(Some((0.6981, v, LockUnit::Radians)), 900.0);
         assert_eq!(l.len(), 1);
-        assert!(l[0].contains("40.0 deg") && l[0].contains("600 wheel deg"), "{l:?}");
+        assert!(l[0].contains("40.0 deg") && l[0].contains("+-450 wheel deg"), "{l:?}");
         assert!(n.update(Some((0.6981, v, LockUnit::Radians)), 900.0).is_empty(), "unchanged: quiet");
         let l = n.update(Some((35.0, VehicleSteer { lock_deg: 35.0, ratio: 15.0 }, LockUnit::Degrees)), 900.0);
         assert_eq!(l.len(), 2, "{l:?}");

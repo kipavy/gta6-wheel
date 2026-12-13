@@ -133,23 +133,24 @@ pub fn vehicle_steer(raw_lock: Option<f32>, mass_kg: Option<f32>, s: &Settings) 
     Some((VehicleSteer { lock_deg, ratio: steer_ratio(mass_kg, s) }, unit))
 }
 
-/// The wheel rotation (degrees, lock to lock) that gives the game's full lock: `lock_deg × ratio`, at least 180
-/// and at most `wheel_range` (then the full lock comes at the wheel's own stop).
-pub fn full_lock_rotation_deg(lock_deg: f32, ratio: f32, wheel_range: f32) -> f32 {
-    let hi = if wheel_range.is_finite() { wheel_range.max(180.0) } else { 180.0 };
+/// The wheel rotation from the centre (degrees, each side, as in real cars) that gives the game's full lock:
+/// `lock_deg × ratio`, at least 90 and at most half of `wheel_range` (then the full lock comes at the wheel's own
+/// stop).
+pub fn full_lock_wheel_deg(lock_deg: f32, ratio: f32, wheel_range: f32) -> f32 {
+    let hi = if wheel_range.is_finite() { (wheel_range / 2.0).max(90.0) } else { 90.0 };
     let want = lock_deg * ratio;
     // NaN or infinite: the wheel's whole range.
     if want.is_finite() {
-        want.clamp(180.0, hi)
+        want.clamp(90.0, hi)
     } else {
         hi
     }
 }
 
-/// The steering (-1..1) for the wheel at `wheel_deg` from the centre: linear up to the game's full lock (half of
-/// [`full_lock_rotation_deg`] each side), saturated past it; no dead zone.
+/// The steering (-1..1) for the wheel at `wheel_deg` from the centre: linear up to the game's full lock
+/// ([`full_lock_wheel_deg`] each side), saturated past it; no dead zone.
 pub fn steer_from_wheel(wheel_deg: f32, lock_deg: f32, ratio: f32, wheel_range: f32) -> f32 {
-    let half = full_lock_rotation_deg(lock_deg, ratio, wheel_range) / 2.0;
+    let half = full_lock_wheel_deg(lock_deg, ratio, wheel_range);
     let v = wheel_deg / half;
     if v.is_nan() {
         0.0
@@ -160,7 +161,7 @@ pub fn steer_from_wheel(wheel_deg: f32, lock_deg: f32, ratio: f32, wheel_range: 
 
 /// How far (degrees, >= 0) the wheel at `wheel_deg` is past the game's full lock.
 pub fn past_lock_deg(wheel_deg: f32, steer: VehicleSteer, wheel_range: f32) -> f32 {
-    let half = full_lock_rotation_deg(steer.lock_deg, steer.ratio, wheel_range) / 2.0;
+    let half = full_lock_wheel_deg(steer.lock_deg, steer.ratio, wheel_range);
     let past = wheel_deg.abs() - half;
     if past > 0.0 {
         past
@@ -182,7 +183,7 @@ fn stick(input: &WheelInput, s: &Settings, steer: Option<VehicleSteer>) -> i16 {
         return 0;
     }
     let st = match steer {
-        // Per vehicle: the game's full lock at lock x ratio wheel degrees (lock to lock).
+        // Per vehicle: the game's full lock at lock x ratio wheel degrees each side.
         Some(v) => steer_from_wheel(angle, v.lock_deg, v.ratio, s.wheel_range_deg),
         // Phase 1: full stick at steer_lock_deg.
         None => {
@@ -360,38 +361,40 @@ mod tests {
 
     #[test]
     fn small_car_reaches_full_lock_at_lock_times_ratio() {
-        // 35 deg x 15 = 525 deg lock to lock: full lock at 262.5 deg each side.
-        assert!(close(full_lock_rotation_deg(35.0, 15.0, 900.0), 525.0));
-        assert!(close(steer_from_wheel(131.25, 35.0, 15.0, 900.0), 0.5));
-        assert!(close(steer_from_wheel(-131.25, 35.0, 15.0, 900.0), -0.5));
-        assert!(close(steer_from_wheel(262.5, 35.0, 15.0, 900.0), 1.0));
-        assert!(close(steer_from_wheel(400.0, 35.0, 15.0, 900.0), 1.0), "saturates past the lock");
-        assert!(close(steer_from_wheel(-450.0, 35.0, 15.0, 900.0), -1.0));
-        assert!(close(steer_from_wheel(1.0, 35.0, 15.0, 900.0), 1.0 / 262.5), "no dead zone");
-        assert_eq!(steer_from_wheel(0.0, 35.0, 15.0, 900.0), 0.0);
+        // A small-lock sports car: 25 deg x 15 = 375 deg each side, inside the 900-deg wheel.
+        assert!(close(full_lock_wheel_deg(25.0, 15.0, 900.0), 375.0));
+        assert!(close(steer_from_wheel(187.5, 25.0, 15.0, 900.0), 0.5));
+        assert!(close(steer_from_wheel(-187.5, 25.0, 15.0, 900.0), -0.5));
+        assert!(close(steer_from_wheel(375.0, 25.0, 15.0, 900.0), 1.0));
+        assert!(close(steer_from_wheel(420.0, 25.0, 15.0, 900.0), 1.0), "saturates past the lock");
+        assert!(close(steer_from_wheel(-450.0, 25.0, 15.0, 900.0), -1.0));
+        assert!(close(steer_from_wheel(1.0, 25.0, 15.0, 900.0), 1.0 / 375.0), "no dead zone");
+        assert_eq!(steer_from_wheel(0.0, 25.0, 15.0, 900.0), 0.0);
+        // A typical car: 40 x 15 = 600 > 450: full lock at the 900-deg wheel's stop.
+        assert!(close(full_lock_wheel_deg(40.0, 15.0, 900.0), 450.0));
     }
 
     #[test]
     fn bus_needs_the_whole_wheel() {
-        // 50 deg x 22 = 1100 deg: more than the wheel has, so the full lock is at the wheel's stop (450 deg).
-        assert!(close(full_lock_rotation_deg(50.0, 22.0, 900.0), 900.0));
+        // 50 deg x 22 = 1100 deg each side: more than the wheel has, so the full lock is at its stop (450 deg).
+        assert!(close(full_lock_wheel_deg(50.0, 22.0, 900.0), 450.0));
         assert!(close(steer_from_wheel(225.0, 50.0, 22.0, 900.0), 0.5));
         assert!(close(steer_from_wheel(450.0, 50.0, 22.0, 900.0), 1.0));
     }
 
     #[test]
     fn a_wheel_range_smaller_than_needed_puts_full_lock_at_its_stop() {
-        // 40 x 15 = 600 > 540: full lock at 270 deg, the 540-deg wheel's stop.
-        assert!(close(full_lock_rotation_deg(40.0, 15.0, 540.0), 540.0));
+        // 40 x 15 = 600 > 270: full lock at 270 deg, the 540-deg wheel's stop.
+        assert!(close(full_lock_wheel_deg(40.0, 15.0, 540.0), 270.0));
         assert!(close(steer_from_wheel(270.0, 40.0, 15.0, 540.0), 1.0));
         assert!(close(steer_from_wheel(135.0, 40.0, 15.0, 540.0), 0.5));
     }
 
     #[test]
     fn a_tiny_lock_still_takes_half_a_turn() {
-        // 10 x 15 = 150 < 180: at least 180 deg lock to lock (90 each side).
-        assert!(close(full_lock_rotation_deg(10.0, 15.0, 900.0), 180.0));
-        assert!(close(steer_from_wheel(45.0, 10.0, 15.0, 900.0), 0.5));
+        // 5 x 15 = 75 < 90: at least 90 deg each side.
+        assert!(close(full_lock_wheel_deg(5.0, 15.0, 900.0), 90.0));
+        assert!(close(steer_from_wheel(45.0, 5.0, 15.0, 900.0), 0.5));
     }
 
     #[test]
@@ -453,11 +456,11 @@ mod tests {
     #[test]
     fn per_vehicle_lock_drives_the_stick_with_anti_deadzone() {
         let s = settings();
-        let v = VehicleSteer { lock_deg: 35.0, ratio: 15.0 };
-        // 131.25 of 450 deg: half lock -> 0.2 + 0.8 * 0.5.
-        let lx = f32::from(to_pad(&input(131.25 / 450.0, 0.0), &s, true, 0, Some(v)).lx);
+        let v = VehicleSteer { lock_deg: 25.0, ratio: 15.0 };
+        // 187.5 of 450 deg on a 375-deg-each-side car: half lock -> 0.2 + 0.8 * 0.5.
+        let lx = f32::from(to_pad(&input(187.5 / 450.0, 0.0), &s, true, 0, Some(v)).lx);
         assert!((lx - 0.6 * 32767.0).abs() < 2.0, "lx = {lx}");
-        assert_eq!(to_pad(&input(300.0 / 450.0, 0.0), &s, true, 0, Some(v)).lx, 32767, "saturated past the lock");
+        assert_eq!(to_pad(&input(400.0 / 450.0, 0.0), &s, true, 0, Some(v)).lx, 32767, "saturated past the lock");
         assert_eq!(to_pad(&input(-1.0, 0.0), &s, true, 0, Some(v)).lx, -32767);
         assert_eq!(to_pad(&input(0.3 / 450.0, 0.0), &s, true, 0, Some(v)).lx, 0, "centre noise still hidden");
         assert_eq!(to_pad(&input(0.3, 0.0), &s, false, 0, Some(v)), PadOut::default(), "on foot: nothing");
@@ -465,10 +468,12 @@ mod tests {
 
     #[test]
     fn past_the_lock_in_degrees() {
-        let v = VehicleSteer { lock_deg: 35.0, ratio: 15.0 };
+        let v = VehicleSteer { lock_deg: 25.0, ratio: 15.0 };
         assert_eq!(past_lock_deg(200.0, v, 900.0), 0.0);
-        assert!(close(past_lock_deg(292.5, v, 900.0), 30.0));
-        assert!(close(past_lock_deg(-282.5, v, 900.0), 20.0));
+        assert!(close(past_lock_deg(405.0, v, 900.0), 30.0));
+        assert!(close(past_lock_deg(-395.0, v, 900.0), 20.0));
+        // Full lock at the wheel's stop: never past.
+        assert_eq!(past_lock_deg(450.0, VehicleSteer { lock_deg: 40.0, ratio: 15.0 }, 900.0), 0.0);
         assert_eq!(past_lock_deg(f32::NAN, v, 900.0), 0.0);
     }
 }

@@ -30,7 +30,7 @@ pub struct Settings {
     pub steer_lock_deg: f32,
     pub anti_deadzone: f32,
     pub center_deadband_deg: f32,
-    /// Per-vehicle lock: wheel degrees (lock to lock) per degree of the game's steering lock; 0 = off (phase 1).
+    /// Per-vehicle lock: wheel degrees (each side) per degree of the game's steering lock; 0 = off (phase 1).
     pub steer_ratio: f32,
     /// The ratio for vehicles of `heavy_kg` and more (used once vehicle mass is read).
     pub steer_ratio_heavy: f32,
@@ -332,8 +332,8 @@ steer_lock_deg = 225
 anti_deadzone = 0.20
 # 0..5 : wheel degrees around the centre that send no steering (hides encoder noise)
 center_deadband_deg = 0.5
-# Per-vehicle steering lock (real wheel): the game's full lock comes at (vehicle lock x steer_ratio) wheel degrees,
-# lock to lock, at least 180 and at most wheel_range_deg; past it the wheel saturates and the force feedback
+# Per-vehicle steering lock (real wheel): the game's full lock comes at (vehicle lock x steer_ratio) wheel degrees
+# each side, as in real cars, at least 90 and at most half of wheel_range_deg; past it the wheel saturates and the force feedback
 # stiffens (end stop). 0..40, 0 = off (steer_lock_deg for every vehicle, as before). Until the vehicle's lock is
 # read, steer_lock_deg applies.
 steer_ratio = 15
