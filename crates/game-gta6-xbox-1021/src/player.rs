@@ -475,6 +475,26 @@ pub fn player_vehicle() -> Option<PlayerVehicle> {
     unpack(a, PUBLISHED_EXTRA.load(Acquire))
 }
 
+/// The current seating: changes with every published seat change (getting out and back in is a new seating). The
+/// publish sequence, rounded down to the last complete publish.
+pub(crate) fn seating() -> u64 {
+    PUBLISH_SEQ.load(SeqCst) & !1
+}
+
+/// Tests: publishes a vehicle as the poller does.
+#[cfg(test)]
+pub(crate) fn test_publish(v: Option<PlayerVehicle>) {
+    PLAYER_GEARBOX.store(0, SeqCst);
+    publish(v);
+}
+
+/// Tests: publishes a link as the poller does.
+#[cfg(test)]
+pub(crate) fn test_link(gearbox: u64, handling: u64) {
+    PLAYER_HANDLING.store(handling, SeqCst);
+    PLAYER_GEARBOX.store(gearbox, SeqCst);
+}
+
 /// The pointer of the vehicle the wheel drives (the player drives a car or a quad), or 0. One atomic load: for
 /// the gearbox hook.
 pub(crate) fn wheel_vehicle() -> u64 {
@@ -814,8 +834,8 @@ pub(crate) struct LinkTrack {
     told: u64,
     told_none: bool,
     told_lost: bool,
-    /// The link kept for this vehicle: gearbox, its handling pointer, gearless.
-    kept: Option<(u64, u64, bool)>,
+    /// The link kept for this vehicle: gearbox, its handling pointer, gearless, its component 0x32.
+    kept: Option<(u64, u64, bool, u64)>,
     /// The gearbox whose "kept while the walk fails" line was told.
     told_kept: u64,
     /// The published gearbox's handling pointer (0 with none).
@@ -869,12 +889,18 @@ impl LinkTrack {
                         )
                     })
                 };
-                self.kept = Some((d.gearbox, d.handling, d.electric));
+                self.kept = Some((d.gearbox, d.handling, d.electric, d.comp));
                 self.handling = d.handling;
                 (d.gearbox, d.electric, line)
             }
             Err(miss) => {
-                if let Some((gearbox, handling, electric)) = self.kept {
+                // Kept only through the drivetrain-pointer hop (S null or unreadable): any other miss (another
+                // handle, another owner, another vtable, a bad gearbox) says the chain itself changed: dropped.
+                let s_hop = |comp: u64| miss == LinkMiss::Sim(0) || miss == LinkMiss::Unreadable(comp + DT_SIM);
+                if self.kept.is_some_and(|k| !s_hop(k.3)) {
+                    self.kept = None;
+                }
+                if let Some((gearbox, handling, electric, _)) = self.kept {
                     let now = handling_of(gearbox);
                     if now == Some(handling) {
                         // Kept: the same gearbox, its handling unchanged (told once per gearbox).
@@ -2229,5 +2255,34 @@ mod tests {
         t.feed(VEH, VEH_HANDLE, || dt(GB, true), |_| None);
         let (g, e, _) = t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), same);
         assert_eq!((g, e), (GB, true));
+    }
+
+    #[test]
+    fn only_a_cleared_drivetrain_pointer_keeps_the_link() {
+        let same = |_| Some(GB_HANDLING_PTR);
+        // S unreadable at its hop (component 0x32 + 0xc0): kept like a null S.
+        let mut t = LinkTrack::default();
+        t.feed(VEH, VEH_HANDLE, || dt(GB, false), |_| None);
+        let (g, _, line) = t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Unreadable(DT_COMP + DT_SIM)), same);
+        assert_eq!(g, GB);
+        assert!(line.is_some_and(|l| l.contains("keeping gearbox")));
+        // Any other miss: the chain changed, dropped at once (the handling is not even read), never kept again.
+        let others = [
+            LinkMiss::Stale(VEH_HANDLE + 0x2_0000),
+            LinkMiss::Owner(0x1234),
+            LinkMiss::Vtable(0x5678),
+            LinkMiss::Gearbox(0),
+            LinkMiss::Gears(40, 1),
+            LinkMiss::Sim(0x7fff_ffff_0000_0000),
+            LinkMiss::Unreadable(SIM + SIM_GEARBOX),
+        ];
+        for miss in others {
+            let mut t = LinkTrack::default();
+            t.feed(VEH, VEH_HANDLE, || dt(GB, false), |_| None);
+            let (g, _, line) = t.feed(VEH, VEH_HANDLE, || Err(miss), |_| panic!("not read for {miss:?}"));
+            assert_eq!((g, t.handling), (0, 0), "{miss:?}");
+            assert!(line.is_some_and(|l| l.starts_with("link: lost for this vehicle")), "{miss:?}");
+            assert_eq!(t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), |_| panic!("dropped")), (0, false, None));
+        }
     }
 }

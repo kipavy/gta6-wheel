@@ -206,7 +206,8 @@ impl Lost {
 
 /// Whether the acquired gearbox (`gearbox`, acquired in `car_vehicle`, last updated at `seen`) is the player's car
 /// at `now` while the player drives `vehicle` (0: not driving a car or quad); `linked`: it is the vehicle's exact
-/// link (kept by the poller for this vehicle and handle, its handling checked). Ok(true): asleep — a linked
+/// link, claimed in this seating ([`may_sleep`]; kept by the poller for this vehicle and handle, its handling
+/// checked). Ok(true): asleep — a linked
 /// gearbox not updated for [`LOST_MS`] (run 6: a stopped car's gearbox stops updating until it moves again) stays
 /// the player's car. Only without the link (the throttle finder) does the 1 s rule lose it.
 fn presence(vehicle: u64, car_vehicle: u64, gearbox: u64, seen: u64, now: u64, linked: bool) -> Result<bool, Lost> {
@@ -273,6 +274,26 @@ impl Nap {
 static NAP: Mutex<Nap> = Mutex::new(Nap::new());
 /// The player's (linked) car is asleep: the hook's cheap check before it locks [`NAP`].
 static ASLEEP: AtomicBool = AtomicBool::new(false);
+/// The seating ([`crate::player::seating`]) in which the player's gearbox was last claimed (`u64::MAX`: never).
+static CLAIM_SEATING: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether the acquired `gearbox` may be asleep (a parked car, see [`presence`]) while the player drives `vehicle`
+/// with the exact link `link`: it is that link, and it was claimed (updated and controlled) in this seating
+/// (`claimed` == `seating`). Getting back into a parked car is a new seating: its old state is not reported until
+/// its gearbox runs again.
+fn may_sleep(vehicle: u64, link: u64, gearbox: u64, claimed: u64, seating: u64) -> bool {
+    vehicle != 0 && gearbox != 0 && link == gearbox && claimed == seating
+}
+
+/// The player drives a car whose exact link (with a gearbox) is known but whose gearbox has not run (been
+/// claimed) since getting in: a parked car, taken over as soon as it moves. For the test pilot's refusal.
+pub fn gearbox_waiting() -> bool {
+    let vehicle = crate::player::wheel_vehicle();
+    let link = if vehicle != 0 { crate::player::player_gearbox() } else { 0 };
+    link != 0
+        && !crate::player::link_electric()
+        && !may_sleep(vehicle, link, PLAYER.load(Relaxed), CLAIM_SEATING.load(Relaxed), crate::player::seating())
+}
 
 /// Whether a claimed update makes `gearbox` newly the player's car (`car found`, the driver's state reset):
 /// acquired, confirmed, another gearbox, or (the finder's path only) back after [`LOST_MS`]. The exact link's
@@ -307,6 +328,7 @@ fn claim(verdict: &Verdict, gearbox: u64, vehicle: u64, now: u64) -> Option<Clai
     PLAYER_VEHICLE.store(vehicle, Relaxed);
     let fresh = !PRESENT.swap(true, Relaxed);
     PLAYER_SEEN.store(now, Relaxed);
+    CLAIM_SEATING.store(crate::player::seating(), Relaxed);
     Some(Claim { found, resumed, previous, fresh })
 }
 
@@ -339,7 +361,8 @@ pub fn player_car() -> Option<CarState> {
     // The vehicle first, then the link (the poller clears the link before it publishes another vehicle).
     let vehicle = crate::player::wheel_vehicle();
     let gearbox = PLAYER.load(Relaxed);
-    let linked = vehicle != 0 && gearbox != 0 && crate::player::player_gearbox() == gearbox;
+    let link = crate::player::player_gearbox();
+    let linked = may_sleep(vehicle, link, gearbox, CLAIM_SEATING.load(Relaxed), crate::player::seating());
     let present = presence(vehicle, PLAYER_VEHICLE.load(Relaxed), gearbox, PLAYER_SEEN.load(Relaxed), now, linked);
     let asleep = match present {
         Err(lost) => {
@@ -1740,13 +1763,15 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     // The estimate, the plan and the hold watch: safe to run several times per frame (run 6: the player's gearbox
     // updates ~126/s, ~4 per frame within 4 ms; see `per_update`).
     let out = {
+        // Under the driver's lock: an overlapping update of this gearbox (a prediction sim on another thread) loads
+        // and stores the estimate only after this one is done with it.
+        let mut d = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut watch = HOLD_WATCH.lock().unwrap_or_else(PoisonError::into_inner);
         let mut memo = SpeedMemo {
             speed: f32::from_bits(SPEED.load(Relaxed)),
             at: SPEED_AT.load(Relaxed),
             idle: f32::from_bits(IDLE_SPEED.load(Relaxed)),
         };
-        let mut d = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut watch = HOLD_WATCH.lock().unwrap_or_else(PoisonError::into_inner);
         let out = per_update(&b, ratios, idle, redline, revs_now, now, &mut d, &mut memo, &mut watch);
         SPEED.store(memo.speed.to_bits(), Relaxed);
         SPEED_AT.store(memo.at, Relaxed);
@@ -3026,5 +3051,60 @@ mod tests {
         for (f, (a, b)) in one.3.iter().zip(&four.3).enumerate() {
             assert!((a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-6, "frame {f}: estimate {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn only_a_gearbox_claimed_in_this_seating_may_sleep() {
+        const G: u64 = 0x5000;
+        assert!(may_sleep(CAR, G, G, 4, 4));
+        assert!(!may_sleep(CAR, G, G, 4, 6), "claimed before getting out and back in");
+        assert!(!may_sleep(CAR, 0, G, 4, 4), "no link: the finder's 1 s rule");
+        assert!(!may_sleep(CAR, G + 8, G, 4, 4), "the link is another gearbox");
+        assert!(!may_sleep(0, G, G, 4, 4), "not driving");
+        assert!(!may_sleep(CAR, G, 0, 4, 4), "nothing acquired");
+    }
+
+    #[test]
+    fn back_in_a_parked_car_its_old_state_waits_for_an_update() {
+        use crate::player::{test_link, test_publish, PlayerVehicle, VehicleKind};
+        const G: u64 = 0x5000;
+        let veh = PlayerVehicle { ptr: CAR as usize, handle: H, driver: true, kind: VehicleKind::Car };
+        let link = Verdict { player: true, commanded: true, how: How::Link, ..Verdict::default() };
+        while ms() < 1100 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let clear = || {
+            test_publish(None);
+            test_link(0, 0);
+            PLAYER.store(0, Relaxed);
+            PLAYER_VEHICLE.store(0, Relaxed);
+            PRESENT.store(false, Relaxed);
+            ASLEEP.store(false, SeqCst);
+            NAP.lock().unwrap_or_else(PoisonError::into_inner).reset();
+        };
+        clear();
+        test_publish(Some(veh));
+        test_link(G, HD);
+        let t0 = ms();
+        assert!(claim(&link, G, CAR, t0).is_some_and(|c| c.found && c.fresh));
+        assert!(player_car().is_some(), "updated just now");
+        // Stopped in it: asleep, still the player's car at speed 0.
+        PLAYER_SEEN.store(t0.saturating_sub(1500), Relaxed);
+        let parked = player_car().expect("parked: still the player's car");
+        assert_eq!(parked.speed_fraction, 0.0);
+        assert!(ASLEEP.load(SeqCst) && !gearbox_waiting());
+        // Out, then back in (a new seating), the gearbox still asleep: nothing reported, not parked, waiting.
+        test_publish(None);
+        assert!(player_car().is_none());
+        test_publish(Some(veh));
+        test_link(G, HD);
+        assert!(player_car().is_none(), "its old gear and revs are not reported");
+        assert!(!ASLEEP.load(SeqCst), "no car parked line");
+        assert!(gearbox_waiting());
+        // It runs again: claimed (found afresh), the player's car.
+        assert!(claim(&link, G, CAR, ms()).is_some_and(|c| c.fresh));
+        assert!(player_car().is_some());
+        assert!(!gearbox_waiting());
+        clear();
     }
 }

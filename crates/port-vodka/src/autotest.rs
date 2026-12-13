@@ -76,6 +76,8 @@ pub(crate) struct Sample {
     pub rpm: f32,
     /// The acquired gearbox and the exact link's gearbox (0: none).
     pub identity: (u64, u64),
+    /// The car's exact link is known but its gearbox has not run since the player got in (a parked car).
+    pub waiting: bool,
     /// The vehicle the player drives (seated driver), if any.
     pub vehicle: Option<usize>,
     pub focused: bool,
@@ -363,6 +365,9 @@ impl Pilot {
             None => Some("not driving a car (on foot)".to_owned()),
             Some(v) if !v.driver => Some(format!("not driving a car (passenger of a {:?})", v.kind)),
             Some(v) if v.kind != VehicleKind::Car => Some(format!("not driving a car ({:?})", v.kind)),
+            Some(_) if (s.gear.is_none() || s.identity.0 == 0) && s.waiting => {
+                Some("drive a few metres first (the car's gearbox has not run since you got in)".to_owned())
+            }
             Some(_) if s.gear.is_none() || s.identity.0 == 0 => {
                 Some("the car's gearbox is not taken over (electric car, or not found yet)".to_owned())
             }
@@ -755,6 +760,7 @@ mod tests {
             gear: Some(gear),
             rpm,
             identity: (GB, GB),
+            waiting: false,
             vehicle: Some(VEH),
             focused: true,
         }
@@ -1285,6 +1291,9 @@ mod tests {
         refused(None, Sample { gear: None, identity: (0, 0), vehicle: None, ..s }, None, None, "(on foot)");
         refused(car(), Sample { gear: None, ..s }, wheel(0.0), None, "not taken over");
         refused(car(), Sample { identity: (0, 0), ..s }, wheel(0.0), None, "not taken over");
+        // Back in a parked car whose gearbox has not run since: drive first (it is taken over as soon as it moves).
+        let parked = Sample { gear: None, identity: (0, GB), waiting: true, ..s };
+        refused(car(), parked, wheel(0.0), None, "drive a few metres first (the car's gearbox has not run since you got in)");
         refused(car(), s, None, None, "no wheel input");
         refused(car(), Sample { speed_kmh: None, ..s }, wheel(0.0), None, "no speed reading");
         refused(car(), Sample { trusted: false, ..s }, wheel(0.0), None, "matrix speed is not trusted");

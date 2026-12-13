@@ -270,6 +270,7 @@ pub fn run(dir: &Path) {
                 gear: car.map(|c| c.gear),
                 rpm: car.map_or(0.0, |c| c.rpm),
                 identity: game::gearbox_identity(),
+                waiting: game::gearbox_waiting(),
                 vehicle: seat.filter(|v| v.driver).map(|v| v.ptr),
                 focused,
             };
