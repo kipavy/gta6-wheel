@@ -54,6 +54,30 @@ pub(crate) struct DriveOut {
     pub routing: Option<SpeedSource>,
 }
 
+/// A value's changes for the log, at most one line per `every_ms`: a change back within that time is never told
+/// (run 5: the pedal source line flapped many times a second).
+pub(crate) struct Throttled<T> {
+    logged: T,
+    at: Option<u64>,
+    every_ms: u64,
+}
+
+impl<T: Copy + PartialEq> Throttled<T> {
+    pub(crate) fn new(initial: T, every_ms: u64) -> Self {
+        Throttled { logged: initial, at: None, every_ms }
+    }
+
+    /// The value at `now_ms`: `Some` when it differs from the last told and the time has passed.
+    pub(crate) fn update(&mut self, v: T, now_ms: u64) -> Option<T> {
+        if v == self.logged || self.at.is_some_and(|at| now_ms.saturating_sub(at) < self.every_ms) {
+            return None;
+        }
+        self.logged = v;
+        self.at = Some(now_ms);
+        Some(v)
+    }
+}
+
 /// One tick.
 pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
     let (gas, brake) = (d.input.gas, d.input.brake);
@@ -238,6 +262,20 @@ mod tests {
                 assert_eq!(d.finder_rt, 0.3, "the finder sees the throttle pedal");
             }
         }
+    }
+
+    #[test]
+    fn the_routing_line_is_told_at_most_once_a_second() {
+        let mut t = Throttled::new(None, 1000);
+        assert_eq!(t.update(None, 0), None);
+        assert_eq!(t.update(Some(SpeedSource::Matrix), 10), Some(Some(SpeedSource::Matrix)));
+        // Flapping within the second: nothing; back to the told value: nothing.
+        assert_eq!(t.update(Some(SpeedSource::Gearbox), 20), None);
+        assert_eq!(t.update(Some(SpeedSource::Matrix), 30), None);
+        assert_eq!(t.update(Some(SpeedSource::Gearbox), 500), None);
+        // Still different after the second: told.
+        assert_eq!(t.update(Some(SpeedSource::Gearbox), 1010), Some(Some(SpeedSource::Gearbox)));
+        assert_eq!(t.update(Some(SpeedSource::Gearbox), 3000), None);
     }
 
     #[test]

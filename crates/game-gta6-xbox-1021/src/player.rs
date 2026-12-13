@@ -19,7 +19,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Release, Ordering::SeqCst};
 
 const UI_FRONTEND_ACTIVE: u64 = 0x0984_8c01;
 const USER_PAUSE: u64 = 0x0abb_e2e0;
@@ -426,6 +426,10 @@ impl<T: Copy + PartialEq> Debounce<T> {
 static PUBLISHED: AtomicU64 = AtomicU64::new(0);
 /// The handle (low 32 bits) and an `Other` kind's raw type (high 32 bits).
 static PUBLISHED_EXTRA: AtomicU64 = AtomicU64::new(0);
+/// Bumped before and after each publish (odd while writing), so the pair is read consistently.
+static PUBLISH_SEQ: AtomicU64 = AtomicU64::new(0);
+/// When (ms) the published vehicle last changed.
+static SEATED_AT: AtomicU64 = AtomicU64::new(0);
 
 const PRESENT: u64 = 1 << 63;
 const DRIVER: u64 = 1 << 56;
@@ -456,8 +460,12 @@ fn unpack(a: u64, b: u64) -> Option<PlayerVehicle> {
 
 fn publish(v: Option<PlayerVehicle>) {
     let (a, b) = pack(v);
-    PUBLISHED_EXTRA.store(b, Release);
-    PUBLISHED.store(a, Release);
+    // Odd while writing: a reader of the pair tries again.
+    PUBLISH_SEQ.fetch_add(1, SeqCst);
+    PUBLISHED_EXTRA.store(b, SeqCst);
+    PUBLISHED.store(a, SeqCst);
+    PUBLISH_SEQ.fetch_add(1, SeqCst);
+    SEATED_AT.store(ms(), Release);
 }
 
 /// The vehicle the player is seated in, as last published by the poller (`None` on foot, before the image is
@@ -473,10 +481,23 @@ pub(crate) fn wheel_vehicle() -> u64 {
     wheel_ptr(PUBLISHED.load(Acquire))
 }
 
-/// The ECS handle of the vehicle the player sits in (as last published; with [`wheel_vehicle`] it tells a vehicle
-/// from a later one at the same address). One atomic load.
-pub(crate) fn wheel_vehicle_handle() -> u32 {
-    PUBLISHED_EXTRA.load(Acquire) as u32
+/// The vehicle the wheel drives ([`wheel_vehicle`]) and its ECS handle, as one consistent pair (the handle tells a
+/// vehicle from a later one at the same address): read under the publish sequence, at most 3 tries.
+pub(crate) fn wheel_vehicle_and_handle() -> (u64, u32) {
+    let mut pair = (0, 0);
+    for _ in 0..3 {
+        let s1 = PUBLISH_SEQ.load(SeqCst);
+        pair = (wheel_ptr(PUBLISHED.load(SeqCst)), PUBLISHED_EXTRA.load(SeqCst) as u32);
+        if s1 & 1 == 0 && PUBLISH_SEQ.load(SeqCst) == s1 {
+            return pair;
+        }
+    }
+    pair
+}
+
+/// How long (ms) the published vehicle has been the same (for the finder's "electric car" verdict).
+pub(crate) fn seated_for_ms() -> u64 {
+    ms().saturating_sub(SEATED_AT.load(Acquire))
 }
 
 /// [`wheel_vehicle`] from the packed word.
@@ -699,23 +720,29 @@ pub(crate) fn read_matrix_stable(read: Read, veh: u64) -> Stable {
     Stable::Torn
 }
 
-/// The speed is the position change over at least [`SPEED_WINDOW_MS`] (physics may step slower than the 16 ms
-/// poll; a shorter window would read 0 or double). Samples closer than [`SPEED_MIN_DT_MS`] are not taken; a
-/// sample more than [`SPEED_GAP_MS`] after the last starts over (a pause, a hitch). A speed above
+/// The speed is the position change between physics frames: a sample whose position did not change since the
+/// last one is no new frame (it waits), and each frame is timed when first seen. The speed is taken from the
+/// newest frame at least [`SPEED_WINDOW_MS`] older, so the timing error (one poll at each end, about 16 ms) is a
+/// small share of it. Run 5: over a fixed 48 ms window of polls the readings held 0, 1 or 2 frames (the emulator's
+/// frame times vary), so they read 0 or double at speed: 90 dropped as outliers, and the restarts left the speed
+/// stale (the pedal source flapped).
+///
+/// No new frame for [`STILL_MS`]: a frame at the same place (stopped; or a hitch, which then reads as outliers
+/// first). A sample more than [`SPEED_GAP_MS`] after the last frame starts over (a pause). A speed above
 /// [`SPEED_JUMP_KMH`] is a teleport. The acceleration is the speed change over at least [`ACCEL_WINDOW_MS`].
 ///
-/// A reading further from the smoothed speed than the car can change speed in the time is an outlier: dropped (its
-/// position is not kept), the previous speed stays. The limit is [`OUTLIER_FLOOR_KMH`] plus [`MAX_ACCEL_KMH_S`]
-/// for the time, plus [`OUTLIER_SHARE`] of the speed: the window holds a whole number of physics steps (30 Hz:
-/// one step is 2/3 of the 48 ms window), so an honest reading can be off by that share. Run 4's spikes (-196 km/h
-/// forward and -252 sideways while driving forward) are far outside it. After [`OUTLIER_MAX`] in a row the car
-/// really did change speed (a crash): it starts over from there. The first reading after a start is used once the
-/// next agrees.
-const SPEED_WINDOW_MS: u64 = 48;
-/// 15 m/s² in km/h per s (hard braking is about 10 m/s²).
-const MAX_ACCEL_KMH_S: f32 = 54.0;
-const OUTLIER_FLOOR_KMH: f32 = 10.0;
-const OUTLIER_SHARE: f32 = 0.7;
+/// A reading further from the expected speed (the smoothed one, carried on at the present acceleration) than the
+/// car can change speed in the time is an outlier: dropped (its position is not kept), the previous speed stays.
+/// The limit is [`OUTLIER_FLOOR_KMH`] plus [`MAX_ACCEL_KMH_S`] for the time plus [`OUTLIER_SHARE`] of the speed
+/// (the timing error). After [`OUTLIER_MAX`] in a row the car really did change speed (a crash): it starts over
+/// from there. The first reading after a start is used once the next agrees. A reading that turns the forward
+/// speed around (both beyond [`STOPPED_KMH`]) needs a second one agreeing.
+const SPEED_WINDOW_MS: u64 = 96;
+const STILL_MS: u64 = 100;
+/// 12 m/s² in km/h per s (hard braking is about 10 m/s²; a crash is the 3-in-a-row rule).
+const MAX_ACCEL_KMH_S: f32 = 43.2;
+const OUTLIER_FLOOR_KMH: f32 = 8.0;
+const OUTLIER_SHARE: f32 = 0.25;
 const OUTLIER_MAX: u32 = 3;
 const SPEED_MIN_DT_MS: u64 = 5;
 const SPEED_GAP_MS: u64 = 500;
@@ -723,7 +750,9 @@ const SPEED_JUMP_KMH: f32 = 600.0;
 const ACCEL_WINDOW_MS: u64 = 96;
 /// The share of a new reading in the smoothed speed (light: the brake cut needs it fresh).
 const SPEED_NEW: f32 = 0.7;
-/// Samples kept (positions and speeds): 16 at 16 ms is 256 ms, past both windows.
+/// Under this forward speed (km/h, either way) the car counts as stopped (the pedals' threshold).
+const STOPPED_KMH: f32 = wheel_core::pedals::STOPPED_KMH;
+/// Frames kept (positions and speeds): 16 frames at 60 Hz is 256 ms, past both windows.
 const HISTORY: usize = 16;
 
 /// A small ring of timed values, newest last.
@@ -761,24 +790,27 @@ impl<T: Copy + Default> Ring<T> {
 #[derive(Debug, Default)]
 pub(crate) struct SpeedTrack {
     veh: u64,
-    /// Positions taken.
+    /// Frames: positions, timed when first seen.
     pos: Ring<[f32; 3]>,
     /// Smoothed forward speeds given.
     fwd: Ring<f32>,
-    /// The smoothed speeds (km/h) along rows 0, 1, 2.
+    /// The smoothed speeds (km/h) along rows 0, 1, 2, and when.
     smoothed: Option<[f32; 3]>,
+    smoothed_at: u64,
     /// The first reading since the start, waiting for the next one to agree.
     first: Option<[f32; 3]>,
     /// Outliers in a row.
     rejects: u32,
+    /// A reading turned the forward speed around: the next must agree.
+    flip_pending: bool,
     /// Outliers dropped in this vehicle (for the log; kept across starts over).
     pub(crate) dropped: u32,
     /// The smoothed forward acceleration (km/h per s).
     accel: f32,
 }
 
-/// The largest difference (any axis, km/h) between two readings `dt_ms` apart that a car moving at `speed_kmh`
-/// (any direction) can show: see [`SPEED_WINDOW_MS`].
+/// The largest difference (any axis, km/h) between a reading over `dt_ms` and the expected speed `speed_kmh` (any
+/// direction): see [`SPEED_WINDOW_MS`].
 fn speed_change_limit(dt_ms: u64, speed_kmh: f32) -> f32 {
     OUTLIER_FLOOR_KMH + MAX_ACCEL_KMH_S * dt_ms as f32 / 1000.0 + OUTLIER_SHARE * speed_kmh.abs()
 }
@@ -791,6 +823,10 @@ fn far(a: &[f32; 3], b: &[f32; 3], limit: f32) -> bool {
     a.iter().zip(b).any(|(x, y)| (x - y).abs() > limit)
 }
 
+fn same_place(a: &[f32; 3], b: &[f32; 3]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
 impl SpeedTrack {
     /// The forward acceleration (km/h per s, smoothed), 0 when unknown.
     pub(crate) fn accel_kmh_s(&self) -> f32 {
@@ -799,7 +835,7 @@ impl SpeedTrack {
 
     /// One sample at `now_ms`: the vehicle (0: none) and its matrix (None: unreadable). Returns the speed (km/h,
     /// smoothed) along the matrix's rows 0 (right), 1 (forward), 2 (up), or None (no vehicle, an implausible
-    /// matrix, the first samples, a gap or a jump: it starts over). An outlier keeps the previous speed.
+    /// matrix, the first samples, a gap or a jump: it starts over). No new frame or an outlier: the previous speed.
     pub(crate) fn sample(&mut self, veh: u64, m: Option<Matrix>, now_ms: u64) -> Option<[f32; 3]> {
         let m = match m {
             Some(m) if veh != 0 && m.plausible() => m,
@@ -815,16 +851,17 @@ impl SpeedTrack {
             t.pos.push(pos, now_ms);
             None
         };
-        let last = match self.pos.last() {
-            Some((_, at)) if self.veh == veh => at,
+        let (last_pos, last) = match self.pos.last() {
+            Some(l) if self.veh == veh => l,
             _ => return restart(self),
         };
         let dt_last = now_ms.saturating_sub(last);
-        if dt_last < SPEED_MIN_DT_MS {
-            return self.smoothed;
-        }
         if dt_last > SPEED_GAP_MS {
             return restart(self);
+        }
+        // No new physics frame yet (or one too close): nothing new to say.
+        if (same_place(&pos, &last_pos) && dt_last < STILL_MS) || dt_last < SPEED_MIN_DT_MS {
+            return self.smoothed;
         }
         let Some((old, at)) = self.pos.at_least(now_ms, SPEED_WINDOW_MS) else {
             self.pos.push(pos, now_ms);
@@ -835,12 +872,15 @@ impl SpeedTrack {
         let per_s = 1000.0 / dt as f32;
         let kmh = |r: usize| dot(&d, &m.rows[r]) * per_s * 3.6;
         let raw = [kmh(0), kmh(1), kmh(2)];
-        if dot(&d, &d).sqrt() * per_s * 3.6 > SPEED_JUMP_KMH || raw.iter().any(|v| !v.is_finite()) {
+        if norm(&d) * per_s * 3.6 > SPEED_JUMP_KMH || raw.iter().any(|v| !v.is_finite()) {
             return restart(self);
         }
         let s = match (self.smoothed, self.first) {
             (Some(o), _) => {
-                if far(&raw, &o, speed_change_limit(dt_last + dt, norm(&o))) {
+                // Carried on at the present acceleration since it was computed.
+                let ahead = now_ms.saturating_sub(self.smoothed_at) as f32 / 1000.0;
+                let expect = [o[0], o[1] + self.accel * ahead, o[2]];
+                if far(&raw, &expect, speed_change_limit(dt_last + dt, norm(&expect))) {
                     // Not physical: dropped, its position not kept (it would spoil the next readings too).
                     self.rejects += 1;
                     self.dropped = self.dropped.saturating_add(1);
@@ -848,6 +888,12 @@ impl SpeedTrack {
                         // That many in a row: the car really changed speed (a crash). Start over from here.
                         return restart(self);
                     }
+                    return self.smoothed;
+                }
+                let turned = o[1].abs() > STOPPED_KMH && raw[1].abs() > STOPPED_KMH && (o[1] > 0.0) != (raw[1] > 0.0);
+                if turned && !self.flip_pending {
+                    // One reading never turns the car around (R11 would put the brake on RT): wait for the next.
+                    self.flip_pending = true;
                     return self.smoothed;
                 }
                 let mix = |i: usize| (1.0 - SPEED_NEW) * o[i] + SPEED_NEW * raw[i];
@@ -868,6 +914,7 @@ impl SpeedTrack {
             }
         };
         self.rejects = 0;
+        self.flip_pending = false;
         self.pos.push(pos, now_ms);
         if let Some((v0, t0)) = self.fwd.at_least(now_ms, ACCEL_WINDOW_MS) {
             let a = (s[1] - v0) * 1000.0 / now_ms.saturating_sub(t0).max(1) as f32;
@@ -877,6 +924,7 @@ impl SpeedTrack {
         }
         self.fwd.push(s[1], now_ms);
         self.smoothed = Some(s);
+        self.smoothed_at = now_ms;
         self.smoothed
     }
 }
@@ -1310,11 +1358,12 @@ mod tests {
         t.sample(VEH, at(0.0), 0);
         t.sample(VEH, at(1.0), 100);
         assert!((t.sample(VEH, at(2.0), 200).expect("speed")[1] - 36.0).abs() < 0.01);
-        // Then still: 30% left (light smoothing), not 0 at once.
-        let v = t.sample(VEH, at(2.0), 300).expect("speed")[1];
-        assert!((v - 10.8).abs() < 0.01, "{v}");
-        // Samples closer than 5 ms: the last value, the position not taken.
-        assert_eq!(t.sample(VEH, at(2.0), 302).map(|v| v[1]), Some(v));
+        // Then 18 km/h: 30% of the old speed left (light smoothing).
+        let v = t.sample(VEH, at(2.5), 300).expect("speed")[1];
+        assert!((v - 23.4).abs() < 0.01, "{v}");
+        // Samples closer than 5 ms, or no new frame (the same place) within 100 ms: the last value.
+        assert_eq!(t.sample(VEH, at(2.5), 302).map(|v| v[1]), Some(v));
+        assert_eq!(t.sample(VEH, at(2.5), 350).map(|v| v[1]), Some(v));
         // Another vehicle: starts over (a start, a first reading, then the speed).
         assert_eq!(t.sample(VEH + 0x100, at(2.0), 400), None);
         assert_eq!(t.sample(VEH + 0x100, at(2.0), 500), None);
@@ -1330,11 +1379,12 @@ mod tests {
         // A gap (paused, a hitch over 500 ms): starts over.
         assert_eq!(t.sample(VEH, at(2.0), 1900), None);
         assert_eq!(t.sample(VEH, at(2.0), 1950), None);
-        assert!(t.sample(VEH, at(2.0), 2000).is_some());
-        // A jump (teleport: 100 m in 50 ms): starts over.
-        assert_eq!(t.sample(VEH, at(102.0), 2050), None);
-        assert_eq!(t.sample(VEH, at(102.0), 2100), None);
-        assert!(t.sample(VEH, at(102.0), 2150).is_some());
+        assert_eq!(t.sample(VEH, at(2.0), 2000), None);
+        assert!(t.sample(VEH, at(2.0), 2100).is_some());
+        // A jump (teleport: 100 m in 150 ms): starts over.
+        assert_eq!(t.sample(VEH, at(102.0), 2150), None);
+        assert_eq!(t.sample(VEH, at(102.0), 2250), None);
+        assert!(t.sample(VEH, at(102.0), 2350).is_some());
     }
 
     /// Positions of a car heading north at 72 km/h (2 m per 100 ms), `dy` / `dx` m off its true place.
@@ -1351,8 +1401,8 @@ mod tests {
         }
         let before = last.expect("speed");
         assert!((before[1] - 72.0).abs() < 1.0, "{before:?}");
-        // Run 4: one reading 4 m behind and 3 m to the side (about -228 km/h forward, -225 sideways): dropped,
-        // the speed stays.
+        // Run 4: one reading 4 m behind and 3 m to the side (about -78 km/h forward, -113 sideways): dropped, the
+        // speed stays.
         assert_eq!(t.sample(VEH, north_72(31 * 16, -4.0, -3.0), 31 * 16), Some(before));
         assert_eq!(t.dropped, 1);
         // The next honest readings carry on (the spike's position was not kept).
@@ -1376,7 +1426,7 @@ mod tests {
         assert_eq!(t.sample(VEH, north_72(33 * 16, -6.0, 0.0), 33 * 16), Some(before));
         assert_eq!(t.sample(VEH, north_72(34 * 16, -6.0, 0.0), 34 * 16), None, "started over");
         let mut v = None;
-        for k in 35..=42u64 {
+        for k in 35..=45u64 {
             v = t.sample(VEH, north_72(k * 16, -6.0, 0.0), k * 16);
         }
         let v = v.expect("speed again");
@@ -1387,19 +1437,89 @@ mod tests {
     #[test]
     fn a_first_reading_after_a_start_waits_for_the_next_to_agree() {
         let mut t = SpeedTrack::default();
-        assert_eq!(t.sample(VEH, north_72(0, 0.0, 0.0), 0), None);
-        assert_eq!(t.sample(VEH, north_72(16, 0.0, 0.0), 16), None);
-        assert_eq!(t.sample(VEH, north_72(32, 0.0, 0.0), 32), None);
-        // The first reading (48 ms) is a spike: 5 m ahead.
-        assert_eq!(t.sample(VEH, north_72(48, 5.0, 0.0), 48), None);
+        for k in 0..=5u64 {
+            assert_eq!(t.sample(VEH, north_72(k * 16, 0.0, 0.0), k * 16), None);
+        }
+        // The first reading (96 ms) is a spike: 5 m ahead.
+        assert_eq!(t.sample(VEH, north_72(96, 5.0, 0.0), 96), None);
         // The next disagrees: started over, nothing published from the spike.
-        assert_eq!(t.sample(VEH, north_72(64, 0.0, 0.0), 64), None);
+        assert_eq!(t.sample(VEH, north_72(112, 0.0, 0.0), 112), None);
         let mut got = Vec::new();
-        for k in 5..=12u64 {
+        for k in 8..=20u64 {
             got.push(t.sample(VEH, north_72(k * 16, 0.0, 0.0), k * 16));
         }
         assert!(got.iter().flatten().all(|v| (v[1] - 72.0).abs() < 1.0), "{got:?}");
         assert!(got.last().is_some_and(|v| v.is_some()), "{got:?}");
+    }
+
+    /// Frame intervals (ms) like an emulator's: mostly 33, some short, some long (run 5).
+    const FRAMES: [u64; 12] = [33, 25, 41, 60, 33, 28, 50, 33, 45, 17, 33, 52];
+    /// Poll jitter (ms) around 16.
+    const POLLS: [u64; 7] = [16, 19, 14, 16, 17, 13, 18];
+
+    /// The frame shown at `ms`: the newest frame time at or before it, for frames from `FRAMES` from 0.
+    fn frame_at(ms: u64) -> u64 {
+        let (mut t, mut i) = (0u64, 0usize);
+        loop {
+            let next = t + FRAMES[i % FRAMES.len()];
+            if next > ms {
+                return t;
+            }
+            t = next;
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn at_100_kmh_with_irregular_frames_nothing_is_dropped_and_the_speed_never_lapses() {
+        // Run 5: 90 readings dropped at speed and the pedal source flapping. 100 km/h (27.78 m/s) with a little
+        // speed wobble, frames at irregular intervals, polled about every 16 ms.
+        let y = |f: u64| {
+            let s = f as f32 / 1000.0;
+            27.78 * s + 0.3 * (s * 3.0).sin()
+        };
+        let mut t = SpeedTrack::default();
+        let mut now = 0u64;
+        for k in 0..400usize {
+            let v = t.sample(VEH, Some(heading([0.0, 1.0], [0.0, y(frame_at(now)), 0.0])), now);
+            if now >= 500 {
+                let v = v.expect("never lapses (no restart, so no stale speed and no source change)")[1];
+                assert!((v - 100.0).abs() < 25.0, "{now} ms: {v}");
+            }
+            now += POLLS[k % POLLS.len()];
+        }
+        assert_eq!(t.dropped, 0);
+    }
+
+    #[test]
+    fn one_reading_never_turns_a_slow_car_around() {
+        // Crawling forward at 5..15 km/h, one reading at about -4 km/h (inside the outlier limit at the lower
+        // speeds): the forward speed keeps its sign.
+        for kmh in [5.0f32, 8.0, 12.0, 15.0] {
+            let v = kmh / 3.6 / 1000.0;
+            // Off by `back` m so the reading over 96 ms is -4 km/h.
+            let back = -(kmh + 4.0) / 3.6 * 0.096;
+            let at = |ms: u64, dy: f32| Some(heading([0.0, 1.0], [0.0, ms as f32 * v + dy, 0.0]));
+            let mut t = SpeedTrack::default();
+            for k in 0..=30u64 {
+                t.sample(VEH, at(k * 16, 0.0), k * 16);
+            }
+            let spiked = t.sample(VEH, at(31 * 16, back), 31 * 16).expect("speed")[1];
+            assert!(spiked > STOPPED_KMH, "{kmh} km/h: {spiked}");
+            let next = t.sample(VEH, at(32 * 16, 0.0), 32 * 16).expect("speed")[1];
+            assert!((next - kmh).abs() < 1.0, "{kmh} km/h: {next}");
+        }
+        // Two readings in a row agreeing: believed.
+        let v = 8.0 / 3.6 / 1000.0;
+        let back = -12.0 / 3.6 * 0.096;
+        let at = |ms: u64, dy: f32| Some(heading([0.0, 1.0], [0.0, ms as f32 * v + dy, 0.0]));
+        let mut t = SpeedTrack::default();
+        for k in 0..=30u64 {
+            t.sample(VEH, at(k * 16, 0.0), k * 16);
+        }
+        assert!(t.sample(VEH, at(31 * 16, back), 31 * 16).expect("speed")[1] > STOPPED_KMH);
+        assert!(t.sample(VEH, at(32 * 16, back), 32 * 16).expect("speed")[1] < 0.5, "turned by the second");
+        assert_eq!(t.dropped, 0);
     }
 
     #[test]
@@ -1450,8 +1570,8 @@ mod tests {
     }
 
     #[test]
-    fn sampled_every_16_ms_the_speed_settles_and_drops_fast_at_a_stop() {
-        // Physics at 30 Hz: the car moves 1/3 m every 33 ms (36 km/h) until 1008 ms, then stops;
+    fn sampled_every_16_ms_the_speed_settles_and_reads_a_stop() {
+        // Physics at 30 Hz: the car moves 1/3 m every 33 ms (36 km/h) until 1008 ms, then stops dead (a wall);
         // sampled every 16 ms.
         let stop = 1008u64;
         let y = |ms: u64| (ms.min(stop) / 33) as f32 / 3.0;
@@ -1462,19 +1582,41 @@ mod tests {
             let v = t.sample(VEH, at(now), now);
             if now >= 300 {
                 let v = v.expect("speed")[1];
-                assert!((24.0..=48.0).contains(&v), "{now} ms: {v}");
+                assert!((28.0..=44.0).contains(&v), "{now} ms: {v}");
             }
         }
-        // Stopped: under 2 km/h within 112 ms.
-        let mut under = None;
-        for k in 1..=20u64 {
+        // Stopped dead: never more than before, then nothing (started over: the pedals use the gearbox), then
+        // under 2 km/h within 400 ms.
+        let mut last = None;
+        for k in 1..=25u64 {
             let now = stop + k * 16;
-            let v = t.sample(VEH, at(now), now).expect("speed")[1];
-            if v.abs() < 2.0 && under.is_none() {
-                under = Some(k * 16);
+            last = t.sample(VEH, at(now), now);
+            assert!(last.map_or(true, |v| v[1] <= 44.0), "{now} ms: {last:?}");
+        }
+        assert!(last.is_some_and(|v| v[1].abs() < 2.0), "{last:?}");
+    }
+
+    #[test]
+    fn braking_to_a_stop_reads_under_2_kmh_soon_after() {
+        // 36 km/h braking at 8 m/s²: stops at 1250 ms; physics at 30 Hz, sampled every 16 ms.
+        let x = |ms: u64| {
+            let s = (ms.min(1250) / 33 * 33) as f32 / 1000.0;
+            10.0 * s - 4.0 * s * s
+        };
+        let mut t = SpeedTrack::default();
+        let mut under = None;
+        for k in 0..=110u64 {
+            let now = k * 16;
+            let v = t.sample(VEH, Some(heading([0.0, 1.0], [0.0, x(now), 0.0])), now);
+            if now > 300 && now < 1250 {
+                assert!(v.is_some(), "{now} ms");
+            }
+            if under.is_none() && v.is_some_and(|v| v[1].abs() < 2.0) {
+                under = Some(now);
             }
         }
-        assert!(under.is_some_and(|ms| ms <= 112), "{under:?}");
+        assert_eq!(t.dropped, 0);
+        assert!(under.is_some_and(|ms| ms <= 1450), "{under:?}");
     }
 
     #[test]

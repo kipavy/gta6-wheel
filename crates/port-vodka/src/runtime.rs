@@ -14,7 +14,7 @@ use wheel_core::types::{GearCommand, PadOut};
 use wheel_core::{ffb, log};
 use windows_sys::Win32::Foundation::HWND;
 
-use crate::drive::{self, SpeedSource};
+use crate::drive::{self, SpeedSource, Throttled};
 use crate::fakewheel::{self, FakeWheel};
 use crate::xinput_hook::{CallNews, CallWatch};
 use crate::{probe, window, xinput_hook};
@@ -142,7 +142,8 @@ pub fn run(dir: &Path) {
     let mut was_in_car = false;
     let mut was_seat = None;
     let mut had_input = false;
-    let mut was_routing: Option<SpeedSource> = None;
+    // At most one line a second (run 5: the source flapped many times a second).
+    let mut routing_news: Throttled<Option<SpeedSource>> = Throttled::new(None, 1000);
     let mut trust = MatrixTrust::default();
     let started = Instant::now();
     let mut refused_until: Option<Instant> = None;
@@ -260,9 +261,8 @@ pub fn run(dir: &Path) {
                     matrix,
                     fake_real: user.fake_wheel.then(|| fake.real()),
                 });
-                if d.routing != was_routing {
-                    was_routing = d.routing;
-                    log::line(match d.routing {
+                if let Some(routing) = routing_news.update(d.routing, started.elapsed().as_millis() as u64) {
+                    log::line(match routing {
                         Some(SpeedSource::Matrix) => {
                             "pedals: routed by gear (reverse: throttle = LT; brake only while rolling), speed from \
                              the vehicle's matrix"
