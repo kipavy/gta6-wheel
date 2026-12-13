@@ -167,9 +167,6 @@ impl FakeWheel {
     /// The gear command to send: an H-pattern `Hold` becomes `Automatic` until a digit is pressed in the car (a
     /// keyboard has no lever position to start from; a real H-shifter has one).
     pub fn gear_command(&self, cmd: GearCommand) -> GearCommand {
-        if self.in_car || !self.in_car {
-            return cmd;
-        }
         match cmd {
             GearCommand::Hold(_) if !self.touched => GearCommand::Automatic,
             cmd => cmd,

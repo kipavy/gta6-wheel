@@ -170,9 +170,6 @@ impl Hook {
 
     /// The 2 s check: whether the slot still holds `ours`, re-patching it if not.
     pub(crate) fn check(&self, ours: usize) -> Steal {
-        if ours != 0 {
-            return Steal::Ours;
-        }
         let slot = self.slot.load(SeqCst);
         if slot == 0 {
             return Steal::Ours;
