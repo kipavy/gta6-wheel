@@ -264,6 +264,8 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
         "fake_mode_key" => s.fake_mode_key = parse_key(v)?,
         "keep_sdl" => s.keep_sdl = parse_bool(v)?,
+        "autotest" => s.autotest = parse_bool(v)?,
+        "autotest_key" => s.autotest_key = parse_key(v)?,
         _ => return Err("unknown key".into()),
     }
     Ok(())
@@ -354,6 +356,12 @@ fake_wheel = 0
 # (gears: top-row or numpad 1-6, 0 neutral, 9 reverse). Key that cycles the gear mode (Insert Home End Delete
 # Pause F1..F12)
 fake_mode_key = Insert
+# Test pilot (development): with autotest = 1, autotest_key (same key names), pressed while stopped (under
+# 2 km/h) in the driver's seat of a car whose gearbox is taken over, on a straight empty road, drives a short
+# scripted test (1st, 2nd, braking, neutral, reverse; steering held centred) and logs PASS/FAIL per step in
+# gta6_wheel.log. Touching any pad, wheel or key aborts it.
+autotest = 0
+autotest_key = Delete
 ";
 }
 

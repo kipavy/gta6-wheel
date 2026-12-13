@@ -154,7 +154,6 @@ pub(crate) struct Pilot {
 }
 
 fn controls(step: usize) -> Controls {
-    if step < 99 { return Controls { command: GearCommand::Automatic, throttle: 0.0, brake: 0.0 }; } // RED stub
     let c = |command, throttle, brake| Controls { command, throttle, brake };
     match step {
         0 => c(GearCommand::Hold(1), 0.5, 0.0),
@@ -322,7 +321,6 @@ impl Pilot {
         input: bool,
         touched: Option<&str>,
     ) -> Out {
-        if seat.is_some() || seat.is_none() { return Out::default(); } // RED stub
         if self.run.is_some() {
             return Out::default();
         }
@@ -377,7 +375,6 @@ impl Pilot {
 
     /// One tick while the test runs: `touched` names a real input in use (aborts).
     pub(crate) fn tick(&mut self, s: &Sample, touched: Option<&str>) -> Out {
-        if s.focused || !s.focused { return Out::default(); } // RED stub
         let Some(run) = self.run.as_mut() else {
             return Out::default();
         };
@@ -495,7 +492,6 @@ const PAD_EVERY: u32 = 8;
 
 /// What a pad has in use, if anything.
 pub(crate) fn pad_touched(slot: u32, p: &PadOut) -> Option<String> {
-    if slot < 99 { return None; } // RED stub
     let stick = |v: i16| i32::from(v).abs() > PAD_STICK;
     if p.buttons != 0 {
         Some(format!("pad {slot}: buttons {:#06x}", p.buttons))
@@ -513,7 +509,6 @@ pub(crate) fn pad_touched(slot: u32, p: &PadOut) -> Option<String> {
 /// What the wheel (or the fake wheel) has in use compared with `base`, its state at the start: a pedal pressed,
 /// the wheel turned, a button or the hat changed.
 pub(crate) fn wheel_touched(base: &WheelInput, now: &WheelInput) -> Option<String> {
-    if base.buttons == base.buttons { return None; } // RED stub
     if now.gas > PEDAL_PRESSED || now.brake > PEDAL_PRESSED || now.clutch > PEDAL_PRESSED {
         Some(format!("pedals throttle {:.2} brake {:.2} clutch {:.2}", now.gas, now.brake, now.clutch))
     } else if (now.steer - base.steer).abs() > STEER_MOVED {
@@ -529,7 +524,6 @@ pub(crate) fn wheel_touched(base: &WheelInput, now: &WheelInput) -> Option<Strin
 
 /// The first key (virtual-key code 1..=254: mouse buttons too) held down, the trigger key aside.
 pub(crate) fn first_key(trigger: u8, down: &dyn Fn(i32) -> bool) -> Option<i32> {
-    if trigger < 255 { return None; } // RED stub
     (1..=0xFE).find(|&vk| vk != i32::from(trigger) && down(vk))
 }
 
@@ -541,7 +535,6 @@ pub(crate) struct Edge {
 
 impl Edge {
     pub(crate) fn update(&mut self, down: bool) -> bool {
-        if down || !down { return false; } // RED stub
         let pressed = down && !self.down;
         self.down = down;
         pressed
@@ -550,7 +543,7 @@ impl Edge {
 
 fn key_down(vk: i32) -> bool {
     // SAFETY: plain key-state query, no pointers.
-    unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0
+    (unsafe { GetAsyncKeyState(vk) } as u16) & 0x8000 != 0
 }
 
 /// Reads the real inputs for the pilot: the trigger key, and, while the test runs, every key, every pad (the

@@ -10,10 +10,11 @@ use wheel_core::pedals::MatrixTrust;
 use wheel_core::settings::{Settings, Watcher};
 use wheel_core::shaping::to_input;
 use wheel_core::shifter::Shifter;
-use wheel_core::types::{GearCommand, PadOut};
+use wheel_core::types::{GearCommand, GearMode, PadOut, ShifterOut};
 use wheel_core::{ffb, log};
 use windows_sys::Win32::Foundation::HWND;
 
+use crate::autotest::{self, Pilot, Watch};
 use crate::drive::{self, PlayClock, SpeedSource, Throttled};
 use crate::fakewheel::{self, FakeWheel};
 use crate::xinput_hook::{CallNews, CallWatch};
@@ -75,6 +76,15 @@ fn log_mode(s: &Settings) {
     }
 }
 
+fn log_autotest(s: &Settings) {
+    if s.autotest {
+        log::line(format!(
+            "autotest = 1: the test pilot starts on key {:#04x} (autotest_key), stopped in a car on a straight empty road",
+            s.autotest_key
+        ));
+    }
+}
+
 /// VODKA reads host pads through `SDL3.dll` when it loads (from the folder `LARP_SDL_PATH` names, else beside
 /// `vodka.exe`) and only falls back to XInput, the import we hook, when it does not. Unless `keep_sdl`, point
 /// `LARP_SDL_PATH` at an empty folder of ours so SDL3 fails to load and VODKA uses XInput.
@@ -133,6 +143,7 @@ pub fn run(dir: &Path) {
     };
 
     log_mode(&user);
+    log_autotest(&user);
     let mut s = active(&user);
     let mut shifter = Shifter::new(s.default_mode);
     let mut wheel = Wheel::new();
@@ -152,6 +163,8 @@ pub fn run(dir: &Path) {
     let mut next_check = Instant::now() + HOOK_CHECK;
     let mut next_finder_log = Instant::now() + FINDER_LOG;
     let mut calls = CallWatch::default();
+    let mut pilot = Pilot::default();
+    let mut watch = Watch::default();
     let mut next_tick = Instant::now();
 
     loop {
@@ -168,6 +181,9 @@ pub fn run(dir: &Path) {
             if n.default_mode != user.default_mode {
                 shifter = Shifter::new(n.default_mode);
                 log::line(format!("gear mode: {:?} (default_mode changed)", n.default_mode));
+            }
+            if n.autotest != user.autotest || n.autotest_key != user.autotest_key {
+                log_autotest(&n);
             }
             user = n;
             s = active(&user);
@@ -234,16 +250,68 @@ pub fn run(dir: &Path) {
             next_finder_log = Instant::now() + FINDER_LOG;
         }
 
-        let pad = match raw {
-            Some(raw) => {
-                let input = to_input(&raw, &s);
-                let out = shifter.update(&input, &s);
+        let user_input = raw.map(|r| to_input(&r, &s));
+        let motion = game::vehicle_motion();
+
+        // The test pilot (autotest = 1): while its test runs it drives in place of the driver, through the same
+        // routing below; any real input stops it (then the driver's input is used again on the next tick).
+        let pilot_controls = if user.autotest || pilot.active() {
+            let sample = autotest::Sample {
+                now_ms: started.elapsed().as_millis() as u64,
+                speed_kmh: motion.map(|m| m.0),
+                gear: car.map(|c| c.gear),
+                rpm: car.map_or(0.0, |c| c.rpm),
+                identity: game::gearbox_identity(),
+                vehicle: seat.filter(|v| v.driver).map(|v| v.ptr),
+                focused,
+            };
+            let pressed = watch.pressed(user.autotest && focused, user.autotest_key);
+            let out = if pilot.active() {
+                let touched = if user.autotest {
+                    watch.touched(pressed, user.autotest_key, user_input.as_ref(), true)
+                } else {
+                    Some("autotest turned off in the ini".to_owned())
+                };
+                pilot.tick(&sample, touched.as_deref())
+            } else if pressed {
+                let touched = watch.touched(false, user.autotest_key, user_input.as_ref(), false);
+                let out = pilot.start(seat, &sample, user_input.is_some(), touched.as_deref());
+                if pilot.active() {
+                    watch.begin(user_input);
+                }
+                out
+            } else {
+                autotest::Out::default()
+            };
+            for l in out.lines {
+                log::line(l);
+            }
+            out.controls
+        } else {
+            None
+        };
+
+        let pad = match user_input {
+            Some(user_in) => {
+                let mut out = shifter.update(&user_in, &s);
                 if out.mode_changed {
                     log::line(format!("gear mode: {:?}", out.mode));
                 }
-                let command = if user.fake_wheel { fake.gear_command(out.command) } else { out.command };
+                let (input, command) = match pilot_controls {
+                    Some(c) => {
+                        // The pilot's H-pattern command and pedals, steering centred, no clutch, no buttons.
+                        out = ShifterOut {
+                            command: c.command,
+                            clutch_disengaged: false,
+                            mode: GearMode::HPattern,
+                            consumed: 0,
+                            mode_changed: false,
+                        };
+                        (c.input(), c.command)
+                    }
+                    None => (user_in, if user.fake_wheel { fake.gear_command(out.command) } else { out.command }),
+                };
                 // The vehicle's own speed, unless the gearbox clearly disagrees (then the gearbox estimate).
-                let motion = game::vehicle_motion();
                 if let Some(c) = car {
                     let now_ms = started.elapsed().as_millis() as u64;
                     let matrix_kmh = motion.map(|m| m.0);
@@ -266,7 +334,10 @@ pub fn run(dir: &Path) {
                     in_car,
                     car,
                     matrix,
-                    fake_real: user.fake_wheel.then(|| fake.real()),
+                    // The pilot passes no real pad through (it is untouched anyway, or the test stops).
+                    fake_real: user
+                        .fake_wheel
+                        .then(|| if pilot_controls.is_some() { PadOut::default() } else { fake.real() }),
                 });
                 if let Some(routing) = routing_news.update(d.routing, started.elapsed().as_millis() as u64) {
                     log::line(match routing {

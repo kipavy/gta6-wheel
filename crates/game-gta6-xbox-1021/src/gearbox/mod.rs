@@ -263,6 +263,12 @@ fn link_verdict(gearbox: u64, handling: u64, link: u64, link_handling: u64) -> O
     })
 }
 
+/// The player's acquired gearbox and the exact link's gearbox (0: none), to tell when either changes (the test
+/// pilot stops then). Two atomic loads; read-only.
+pub fn gearbox_identity() -> (u64, u64) {
+    (PLAYER.load(Relaxed), crate::player::player_gearbox())
+}
+
 /// The player's car: its acquired gearbox, while the player is the seated driver of that vehicle and the gearbox
 /// was updated less than [`LOST_MS`] ago. `refused` is true once per refusal.
 pub fn player_car() -> Option<CarState> {
