@@ -81,28 +81,54 @@ const MAX_SPEED_MS: f32 = 200.0;
 /// Every 4-aligned f32 of `bytes` that is finite and within [`MASS_MIN`, `MASS_MAX`], with its offset (`first` is
 /// the offset of `bytes[0]` in its region).
 pub(crate) fn mass_candidates(bytes: &[u8], first: u64) -> Vec<(u64, f32)> {
-    let _ = (bytes, first);
-    Vec::new()
+    bytes
+        .chunks_exact(4)
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            (v.is_finite() && (MASS_MIN..=MASS_MAX).contains(&v)).then_some((first + i as u64 * 4, v))
+        })
+        .collect()
 }
 
 /// Radians to degrees.
 pub(crate) fn deg(rad: f32) -> f32 {
-    let _ = rad;
-    0.0
+    rad.to_degrees()
 }
 
 /// What a steering lock reading looks like: radians in the expected range (0.17..=1.4, 10..80 deg), degrees, or
 /// neither.
 pub(crate) fn lock_unit(v: f32) -> &'static str {
-    let _ = v;
-    "out of range"
+    if (0.17..=1.4).contains(&v) {
+        "radians, plausible"
+    } else if (10.0..=90.0).contains(&v) {
+        "looks like degrees"
+    } else {
+        "out of range"
+    }
 }
 
 /// One mass-scan line: the region, its base, its candidates (at most [`MASS_CAP`]) and the chunks that could not
 /// be read.
 pub(crate) fn mass_line(region: &str, base: u64, found: &[(u64, f32)], unreadable: &[u64]) -> String {
-    let _ = (region, base, found, unreadable);
-    String::new()
+    let mut line = format!("research: mass scan {region} {base:#x}:");
+    for (off, v) in found.iter().take(MASS_CAP) {
+        line.push_str(&format!(" +{off:#x}={v:.2}"));
+    }
+    if found.is_empty() {
+        line.push_str(&format!(" (none in {MASS_MIN}..{MASS_MAX})"));
+    }
+    if found.len() > MASS_CAP {
+        line.push_str(&format!(" (+{} more, capped at {MASS_CAP})", found.len() - MASS_CAP));
+    }
+    if !unreadable.is_empty() {
+        line.push_str(" [unreadable:");
+        for off in unreadable {
+            line.push_str(&format!(" +{off:#x}"));
+        }
+        line.push(']');
+    }
+    line
 }
 
 /// [`SCAN_LEN`] bytes from `base`, read in [`SCAN_CHUNK`] chunks (a chunk that cannot be read is skipped): the
@@ -155,8 +181,26 @@ impl ProcSearch {
 
 /// Walks the processor list at `list` (count at +0x0c, entries from +0x10) for the entry whose vtable is `vtable`.
 pub(crate) fn find_processor(m: &Mem, list: u64, vtable: u64) -> ProcSearch {
-    let _ = (m, vtable);
-    ProcSearch::Unreadable(list)
+    let Some(count) = m.u32(list + LIST_COUNT) else { return ProcSearch::Unreadable(list + LIST_COUNT) };
+    if count > LIST_MAX {
+        return ProcSearch::BadCount(count);
+    }
+    if count == 0 {
+        return ProcSearch::NotFound { count, vtables: Vec::new() };
+    }
+    let Some(raw) = (m.0)(list + LIST_ENTRIES, count as usize * 8) else {
+        return ProcSearch::Unreadable(list + LIST_ENTRIES);
+    };
+    let mut vtables = Vec::new();
+    for (k, e) in raw.chunks_exact(8).enumerate() {
+        let p = u64::from_le_bytes([e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]]);
+        let vt = if ptr_ok(p) { m.u64(p).unwrap_or(0) } else { 0 };
+        if vt == vtable && vt != 0 {
+            return ProcSearch::Found { proc_: p, index: k as u32, count };
+        }
+        vtables.push(vt);
+    }
+    ProcSearch::NotFound { count, vtables }
 }
 
 fn opt(v: Option<f32>, prec: usize) -> String {

@@ -81,6 +81,7 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `fake_mode_key` | Insert | Faux volant : touche qui change le mode de boîte (Insert Home End Delete Pause F1 à F12) |
 | `autotest` | 0 | 1 : pilote de test (développement) : `autotest_key` lance un court essai scripté (1re, 2e, freinage, point mort, marche arrière) et journalise PASS/FAIL ; toucher une commande l’arrête |
 | `autotest_key` | Delete | Touche du pilote de test (mêmes noms que `fake_mode_key`) |
+| `research` | 0 | 1 : build de découverte (développement) : journalise des données du jeu par véhicule (verrou de direction, direction et angle des roues toutes les 250 ms, vitesse, recherche de la masse à chaque entrée) en conduisant une voiture dont la boîte est liée. Lecture seule |
 
 Faux volant : la manette est transmise au jeu (stick gauche X = direction, gâchettes = pédales, LB = embrayage) ; les
 vitesses se passent au clavier, touches du haut ou pavé numérique (verrouillage numérique actif) : 1 à 6, 0 point mort,
@@ -188,6 +189,7 @@ To start, only touch `probe`; everything else has defaults.
 | `fake_mode_key` | Insert | Fake wheel: key that cycles the gear mode (Insert Home End Delete Pause F1..F12) |
 | `autotest` | 0 | 1: test pilot (development): `autotest_key` runs a short scripted drive (1st, 2nd, braking, neutral, reverse) and logs PASS/FAIL; touching any control stops it |
 | `autotest_key` | Delete | The test pilot's key (same names as `fake_mode_key`) |
+| `research` | 0 | 1: discovery build (development): logs per-vehicle game data (steering lock, steering and wheel angles every 250 ms, velocity, a mass scan at each entry) while driving a car whose gearbox is linked. Reads only |
 
 Fake wheel: the pad is passed through to the game (left stick X steers, triggers are the pedals, LB is the clutch);
 gears are keyboard keys, top row or numpad (NumLock on): 1 to 6, 0 neutral, 9 reverse. The H-pattern mode drives as an

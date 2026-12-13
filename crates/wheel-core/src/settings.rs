@@ -270,6 +270,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "keep_sdl" => s.keep_sdl = parse_bool(v)?,
         "autotest" => s.autotest = parse_bool(v)?,
         "autotest_key" => s.autotest_key = parse_key(v)?,
+        "research" => s.research = parse_bool(v)?,
         _ => return Err("unknown key".into()),
     }
     Ok(())
@@ -366,6 +367,10 @@ fake_mode_key = Insert
 # gta6_wheel.log. Touching any pad, wheel or key aborts it.
 autotest = 0
 autotest_key = Delete
+# Discovery build (development): with research = 1, logs per-vehicle game data while driving a car whose gearbox
+# is linked (steering lock, steering and wheel angles every 250 ms, velocity, a mass scan at each entry) in
+# gta6_wheel.log. Reads only; nothing is written to the game.
+research = 0
 ";
 }
 

@@ -85,6 +85,17 @@ fn log_autotest(s: &Settings) {
     }
 }
 
+/// The discovery build (`research`): passed to the game crate, said when on.
+fn apply_research(s: &Settings) {
+    game::set_research(s.research);
+    if s.research {
+        log::line(
+            "research = 1: discovery logging on (vehicle entry dump and mass scan, steering every 250 ms while driving a \
+             linked car; reads only)",
+        );
+    }
+}
+
 /// VODKA reads host pads through `SDL3.dll` when it loads (from the folder `LARP_SDL_PATH` names, else beside
 /// `vodka.exe`) and only falls back to XInput, the import we hook, when it does not. Unless `keep_sdl`, point
 /// `LARP_SDL_PATH` at an empty folder of ours so SDL3 fails to load and VODKA uses XInput.
@@ -144,6 +155,7 @@ pub fn run(dir: &Path) {
 
     log_mode(&user);
     log_autotest(&user);
+    apply_research(&user);
     let mut s = active(&user);
     let mut shifter = Shifter::new(s.default_mode);
     let mut wheel = Wheel::new();
@@ -188,6 +200,12 @@ pub fn run(dir: &Path) {
             }
             if n.autotest != user.autotest || n.autotest_key != user.autotest_key {
                 log_autotest(&n);
+            }
+            if n.research != user.research {
+                apply_research(&n);
+                if !n.research {
+                    log::line("research = 0: discovery logging off");
+                }
             }
             user = n;
             s = active(&user);
