@@ -482,6 +482,7 @@ impl Box_ {
 /// Down from first is reverse (the box has one, the car nearly stopped: first under [`REVERSE_FROM_FIRST`] of its
 /// top revs, unknown allowed; else refused); up from reverse is first. With the pedals routed by gear
 /// (`wheel_core::pedals`) the brake no longer backs the car up, so sequential needs its own way into reverse.
+#[cfg(test)]
 fn decide(b: &Box_, held: i32, pending: i32, revs: impl Fn(i32) -> Option<f32>) -> (i32, i32) {
     decide_with(b, held, pending, revs, None)
 }
