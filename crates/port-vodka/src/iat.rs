@@ -7,7 +7,10 @@
 use core::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use windows_sys::Win32::Foundation::HMODULE;
-use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE_READWRITE};
+use windows_sys::Win32::System::Memory::{
+    VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
+};
 
 /// Reads one byte of the image at an offset; `None` outside it.
 type Rd<'a> = &'a dyn Fn(usize) -> Option<u8>;
@@ -128,21 +131,72 @@ pub fn read(slot: usize) -> usize {
     unsafe { (*(slot as *const AtomicUsize)).load(SeqCst) }
 }
 
-/// Points `module`'s import slot for `func` at `new`; returns the pointer it held.
-pub fn patch(module: HMODULE, dll_contains: &str, func: &str, new: usize) -> Result<usize, String> {
-    let slot = find(module, dll_contains, func)?;
-    let mut old: PAGE_PROTECTION_FLAGS = 0;
-    // SAFETY: `slot` is 8 mapped bytes of a loaded image; making them writable changes nothing else.
-    if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
-        return Err(format!("VirtualProtect failed on the {func} slot at {slot:#x}"));
+/// A patched import slot: its address and the pointer it held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Patched {
+    pub slot: usize,
+    pub prev: usize,
+}
+
+/// The writable protection to use while patching a page that has `current`: keeps execute if it had it.
+pub(crate) fn writable(current: PAGE_PROTECTION_FLAGS) -> PAGE_PROTECTION_FLAGS {
+    let exec = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if current & exec != 0 {
+        PAGE_EXECUTE_READWRITE
+    } else {
+        PAGE_READWRITE
     }
-    // SAFETY: aligned, mapped and now writable; an atomic swap so callers on other threads see either the old
-    // or the new pointer, never a torn one.
-    let prev = unsafe { (*(slot as *const AtomicUsize)).swap(new, SeqCst) };
+}
+
+/// Points the import slot at `slot` (from [`find`]) at `new`. `save_prev` is given the pointer the slot holds
+/// before it is swapped (so a hook can chain from its first call); returns that pointer.
+pub fn patch_slot(slot: usize, new: usize, save_prev: &dyn Fn(usize)) -> Result<usize, String> {
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe_zeroed_mbi();
+    // SAFETY: plain query of our own address space; `info` is a valid out buffer of the size given.
+    let got = unsafe { VirtualQuery(slot as *const c_void, &mut info, core::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if got == 0 {
+        return Err(format!("VirtualQuery failed on the import slot at {slot:#x}"));
+    }
+    let mut old: PAGE_PROTECTION_FLAGS = 0;
+    // SAFETY: `slot` is 8 mapped bytes of a loaded image; making them writable (execute kept if the page had
+    // it, as other data on the page may be code) changes nothing else.
+    if unsafe { VirtualProtect(slot as *const c_void, 8, writable(info.Protect), &mut old) } == 0 {
+        return Err(format!("VirtualProtect failed on the import slot at {slot:#x}"));
+    }
+    // SAFETY: aligned, mapped and now writable; atomics so callers on other threads see either the old or the
+    // new pointer, never a torn one.
+    let cell = unsafe { &*(slot as *const AtomicUsize) };
+    let mut result = Err(format!("import slot at {slot:#x} kept changing while patching"));
+    for _ in 0..8 {
+        let cur = cell.load(SeqCst);
+        save_prev(cur);
+        if cell.compare_exchange(cur, new, SeqCst, SeqCst).is_ok() {
+            result = Ok(cur);
+            break;
+        }
+    }
     let mut ignored: PAGE_PROTECTION_FLAGS = 0;
     // SAFETY: same 8 bytes, protection put back as it was.
     unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
-    Ok(prev)
+    result
+}
+
+fn unsafe_zeroed_mbi() -> MEMORY_BASIC_INFORMATION {
+    // SAFETY: MEMORY_BASIC_INFORMATION is plain data (pointers and integers); all-zero is a valid value.
+    unsafe { core::mem::zeroed() }
+}
+
+/// Points `module`'s import slot for `func` at `new` (see [`patch_slot`] for `save_prev`).
+pub fn patch(
+    module: HMODULE,
+    dll_contains: &str,
+    func: &str,
+    new: usize,
+    save_prev: &dyn Fn(usize),
+) -> Result<Patched, String> {
+    let slot = find(module, dll_contains, func)?;
+    let prev = patch_slot(slot, new, save_prev).map_err(|e| format!("{func}: {e}"))?;
+    Ok(Patched { slot, prev })
 }
 
 #[cfg(test)]
@@ -195,5 +249,32 @@ mod tests {
         let short = &img[..0x100];
         let rd = |off: usize| short.get(off).copied();
         assert!(find_slot_rva(&rd, "xinput", "XInputGetState").is_err());
+    }
+
+    #[test]
+    fn write_protection_keeps_execute() {
+        use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READONLY};
+        assert_eq!(writable(PAGE_READONLY), PAGE_READWRITE);
+        assert_eq!(writable(PAGE_READWRITE), PAGE_READWRITE);
+        assert_eq!(writable(PAGE_EXECUTE_READ), PAGE_EXECUTE_READWRITE);
+        assert_eq!(writable(PAGE_EXECUTE_WRITECOPY), PAGE_EXECUTE_READWRITE);
+        assert_eq!(writable(PAGE_EXECUTE_READ | PAGE_GUARD), PAGE_EXECUTE_READWRITE);
+    }
+
+    #[test]
+    fn patch_slot_saves_the_previous_pointer_before_the_swap() {
+        let slot = Box::new(AtomicUsize::new(0x1234));
+        let addr = &*slot as *const AtomicUsize as usize;
+        let saved = AtomicUsize::new(0);
+        let seen_in_slot = AtomicUsize::new(0);
+        let prev = patch_slot(addr, 0x5678, &|p| {
+            saved.store(p, SeqCst);
+            // the slot still holds the old pointer when the callback runs
+            seen_in_slot.store(read(addr), SeqCst);
+        });
+        assert_eq!(prev, Ok(0x1234));
+        assert_eq!(saved.load(SeqCst), 0x1234);
+        assert_eq!(seen_in_slot.load(SeqCst), 0x1234);
+        assert_eq!(read(addr), 0x5678);
     }
 }

@@ -89,6 +89,7 @@ pub fn run(dir: &Path) {
     if let Err(e) = installer {
         log::line(format!("gearbox install thread not started: {e}"));
     }
+    xinput_hook::reserve_slot(user.fake_wheel.then_some(FAKE_SLOT));
     let hooked = match xinput_hook::install() {
         Ok(()) => true,
         Err(e) => {
@@ -114,6 +115,7 @@ pub fn run(dir: &Path) {
         if let Some(n) = watcher.poll() {
             if n.fake_wheel != user.fake_wheel {
                 log_mode(&n);
+                xinput_hook::reserve_slot(n.fake_wheel.then_some(FAKE_SLOT));
                 if n.fake_wheel {
                     wheel.release();
                 } else {
@@ -194,7 +196,7 @@ pub fn run(dir: &Path) {
 
         if hooked && Instant::now() >= next_check {
             next_check = Instant::now() + HOOK_CHECK;
-            xinput_hook::check();
+            xinput_hook::check(focused);
         }
 
         next_tick += TICK;
