@@ -29,6 +29,7 @@ pub struct Settings {
     pub wheel_range_deg: f32,
     pub steer_lock_deg: f32,
     pub anti_deadzone: f32,
+    pub center_deadband_deg: f32,
     pub axis_steer: AxisMap,
     pub axis_gas: AxisMap,
     pub axis_brake: AxisMap,
@@ -65,6 +66,7 @@ fn builtin() -> Settings {
         wheel_range_deg: 900.0,
         steer_lock_deg: 225.0,
         anti_deadzone: 0.20,
+        center_deadband_deg: 0.5,
         axis_steer: am(Axis::X),
         axis_gas: am(Axis::Y),
         axis_brake: am(Axis::Rz),
@@ -202,6 +204,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "wheel_range_deg" => s.wheel_range_deg = parse_f32(v, 90.0, 2520.0)?,
         "steer_lock_deg" => s.steer_lock_deg = parse_f32(v, 10.0, 1260.0)?,
         "anti_deadzone" => s.anti_deadzone = parse_f32(v, 0.0, 0.6)?,
+        "center_deadband_deg" => s.center_deadband_deg = parse_f32(v, 0.0, 5.0)?,
         "steer" => s.axis_steer = parse_axis(v)?,
         "gas" => s.axis_gas = parse_axis(v)?,
         "brake" => s.axis_brake = parse_axis(v)?,
@@ -262,6 +265,8 @@ wheel_range_deg = 900
 steer_lock_deg = 225
 # 0..0.6 : skips the game's steering dead zone
 anti_deadzone = 0.20
+# 0..5 : wheel degrees around the centre that send no steering (hides encoder noise)
+center_deadband_deg = 0.5
 
 [pedals]
 # Axes: X Y Z Rx Ry Rz Slider0 Slider1 None; trailing - inverts (e.g. Rz-)

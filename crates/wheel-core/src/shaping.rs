@@ -86,14 +86,13 @@ fn to_byte(v: f32) -> u8 {
 }
 
 fn stick(input: &WheelInput, s: &Settings) -> i16 {
-    if s.steer_lock_deg <= 0.0 {
-        return 0;
-    }
     let angle = input.steer * s.wheel_range_deg / 2.0;
-    let st = (angle / s.steer_lock_deg).clamp(-1.0, 1.0);
-    if st == 0.0 || st.is_nan() {
+    let db = s.center_deadband_deg.max(0.0);
+    let a = angle.abs();
+    if !(a > db) || s.steer_lock_deg <= db {
         return 0;
     }
+    let st = ((a - db) / (s.steer_lock_deg - db)).clamp(0.0, 1.0) * angle.signum();
     let mapped = s.anti_deadzone + (1.0 - s.anti_deadzone) * st.abs();
     (st.signum() * mapped * 32767.0).round().clamp(-32767.0, 32767.0) as i16
 }
@@ -131,6 +130,7 @@ mod tests {
         s.wheel_range_deg = 900.0;
         s.steer_lock_deg = 225.0;
         s.anti_deadzone = 0.2;
+        s.center_deadband_deg = 0.5;
         s.pedal_deadzone = 0.03;
         s.axis_steer = AxisMap { axis: Axis::X, invert: false };
         s.axis_gas = AxisMap { axis: Axis::Y, invert: false };
@@ -169,15 +169,37 @@ mod tests {
         let s = settings();
         assert_eq!(to_pad(&input(0.5, 0.0), &s, true, 0).lx, 32767);
         let lx = to_pad(&input(-0.25, 0.0), &s, true, 0).lx;
-        let want = -(0.2 + 0.8 * 0.5) * 32767.0;
+        // deadband 0.5: st = (112.5 - 0.5) / (225 - 0.5)
+        let want = -(0.2 + 0.8 * (112.0 / 224.5)) * 32767.0;
         assert!((f32::from(lx) - want).abs() < 2.0, "lx = {lx}");
     }
 
     #[test]
     fn small_turn_jumps_past_game_deadzone() {
         let s = settings();
-        let lx = to_pad(&input(0.001, 0.0), &s, true, 0).lx;
+        let lx = to_pad(&input(0.002, 0.0), &s, true, 0).lx;
         assert!(f32::from(lx) >= 0.2 * 32767.0, "lx = {lx}");
+    }
+
+    #[test]
+    fn center_noise_gives_zero() {
+        let s = settings();
+        assert_eq!(to_pad(&input(0.3 / 450.0, 0.0), &s, true, 0).lx, 0);
+        assert_eq!(to_pad(&input(-0.3 / 450.0, 0.0), &s, true, 0).lx, 0);
+    }
+
+    #[test]
+    fn just_past_deadband_starts_at_anti_deadzone() {
+        let s = settings();
+        let lx = f32::from(to_pad(&input(0.6 / 450.0, 0.0), &s, true, 0).lx);
+        assert!((lx - 0.2 * 32767.0).abs() < 0.01 * 0.2 * 32767.0, "lx = {lx}");
+    }
+
+    #[test]
+    fn inverted_steer() {
+        let mut s = settings();
+        s.axis_steer.invert = true;
+        assert!(to_input(&raw_with(0, 65535), &s).steer < -0.99);
     }
 
     #[test]
