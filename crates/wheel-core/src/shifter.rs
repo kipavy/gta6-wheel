@@ -3,24 +3,114 @@
 use crate::settings::Settings;
 use crate::types::{GearCommand, GearMode, ShifterOut, WheelInput};
 
+/// Mask of button `n` (1-based); 0 when unassigned or out of range.
+fn mask(n: u8) -> u128 {
+    n.checked_sub(1)
+        .and_then(|b| 1u128.checked_shl(u32::from(b)))
+        .unwrap_or(0)
+}
+
 /// Shifter state machine.
 pub struct Shifter {
     mode: GearMode,
+    prev_buttons: u128,
+    /// Lever position: -1 reverse, 0 neutral, 1..=6.
+    pos: i32,
+    /// Gear currently engaged for H-pattern output.
+    engaged: i32,
+    /// Waiting for the clutch to engage `pos`.
+    pending: bool,
 }
 
 impl Shifter {
     pub fn new(mode: GearMode) -> Self {
-        Shifter { mode }
+        Shifter { mode, prev_buttons: 0, pos: 0, engaged: 0, pending: false }
     }
 
-    pub fn update(&mut self, _input: &WheelInput, _s: &Settings) -> ShifterOut {
-        // RED stub: wrong on purpose.
+    pub fn update(&mut self, input: &WheelInput, s: &Settings) -> ShifterOut {
+        let b = input.buttons;
+        let pressed = |n: u8| {
+            let m = mask(n);
+            m != 0 && b & m != 0
+        };
+        let rose = |n: u8| {
+            let m = mask(n);
+            m != 0 && b & m != 0 && self.prev_buttons & m == 0
+        };
+
+        // Mode combo: rising edge of "all combo buttons down".
+        let combo: Vec<u128> = s.mode_combo.iter().map(|&n| mask(n)).filter(|&m| m != 0).collect();
+        let all_down = |buttons: u128| !combo.is_empty() && combo.iter().all(|&m| buttons & m != 0);
+        let mut mode_changed = false;
+        if all_down(b) && !all_down(self.prev_buttons) {
+            self.mode = match self.mode {
+                GearMode::HPattern => GearMode::Sequential,
+                GearMode::Sequential => GearMode::Automatic,
+                GearMode::Automatic => GearMode::HPattern,
+            };
+            mode_changed = true;
+        }
+
+        let clutch_in = input.clutch >= s.clutch_threshold;
+
+        // Lever tracking (every tick, so entering H-pattern is coherent).
+        let new_pos = s
+            .shifter
+            .iter()
+            .position(|&n| pressed(n))
+            .map(|i| if i == 0 { -1 } else { i as i32 })
+            .unwrap_or(0);
+        if new_pos != self.pos {
+            self.pos = new_pos;
+            if new_pos == 0 {
+                self.engaged = 0;
+                self.pending = false;
+            } else if !s.require_clutch || clutch_in {
+                self.engaged = new_pos;
+                self.pending = false;
+            } else {
+                self.engaged = 0;
+                self.pending = true;
+            }
+        } else if self.pending && self.pos != 0 && clutch_in {
+            self.engaged = self.pos;
+            self.pending = false;
+        }
+
+        // Paddles.
+        let mut step = 0;
+        if rose(s.paddle_up) {
+            step += 1;
+        }
+        if rose(s.paddle_down) {
+            step -= 1;
+        }
+        if step != 0 && self.mode == GearMode::Automatic {
+            self.mode = GearMode::Sequential;
+            mode_changed = true;
+        }
+
+        let command = match self.mode {
+            GearMode::Automatic => GearCommand::Automatic,
+            GearMode::Sequential => GearCommand::Sequential(step),
+            GearMode::HPattern => GearCommand::Hold(self.engaged),
+        };
+
+        let consumed = s
+            .shifter
+            .iter()
+            .copied()
+            .chain([s.paddle_up, s.paddle_down])
+            .chain(s.mode_combo.iter().copied())
+            .fold(0u128, |acc, n| acc | mask(n));
+
+        self.prev_buttons = b;
         ShifterOut {
-            command: GearCommand::Automatic,
-            clutch_disengaged: false,
+            command,
+            clutch_disengaged: self.mode != GearMode::Automatic && clutch_in,
             mode: self.mode,
-            consumed: 0,
-            mode_changed: false,
+            consumed,
+            mode_changed,
         }
     }
 }
