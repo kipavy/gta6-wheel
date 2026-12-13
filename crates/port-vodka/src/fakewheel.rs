@@ -23,9 +23,9 @@
 //! ([`pass_through`]): only LX, LT, RT (and LB, cleared) are the fake wheel's.
 //!
 //! Key `0` (or numpad 0, NumLock on) releases the latched position (neutral). Digits and the mode key count only
-//! while the player drives a car ([`FakeWheel::set_in_car`]); until the first digit after getting in, the H-pattern drives as an automatic
-//! ([`FakeWheel::gear_command`]). The pad's d-pad becomes the hat. Keys are only read
-//! while the game window is focused.
+//! while the player drives a car ([`FakeWheel::set_in_car`]); until the first digit after getting in, the
+//! H-pattern drives as an automatic ([`FakeWheel::gear_command`]). The pad's d-pad becomes the hat. Keys are only
+//! read while the game window is focused.
 
 use wheel_core::settings::{Axis, AxisMap, Settings};
 use wheel_core::types::{GearCommand, PadOut, RawWheel};

@@ -56,15 +56,32 @@ pub(crate) struct DriveOut {
 
 /// One tick.
 pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
-    let _ = (d.command, d.car, d.matrix, d.fake_real, GearMode::Automatic);
-    let _ = (pedals::STOPPED_KMH, fakewheel::pass_through as fn(PadOut, PadOut) -> PadOut);
-    DriveOut {
-        pad: to_pad(d.input, d.s, d.in_car, d.out.consumed),
-        game_lt: d.input.brake,
-        finder_rt: d.input.gas,
-        gear: None,
-        routing: None,
+    let (gas, brake) = (d.input.gas, d.input.brake);
+    let gear = pedals::pedal_gear(d.command, d.car.map(|c| c.gear), d.car.and_then(|c| c.seq_held));
+    // The speed a tenth of a second ahead from the matrix; else the gearbox estimate, the gear giving the sign.
+    let (speed, source) = match (d.matrix, d.car) {
+        (Some((v, a)), _) => (pedals::predicted_kmh(v, a), SpeedSource::Matrix),
+        (None, Some(c)) => (
+            pedals::fallback_speed_kmh(gear.unwrap_or(c.gear), c.speed_fraction, c.idle_fraction),
+            SpeedSource::Gearbox,
+        ),
+        (None, None) => (0.0, SpeedSource::Gearbox),
+    };
+    let routing = (d.in_car && gear.is_some() && d.out.mode != GearMode::Automatic).then_some(source);
+    let (lt, rt) = pedals::map_pedals(gear, d.out.mode, speed, gas, brake);
+    // In reverse the throttle is the game's LT: the finder has no trigger to compare.
+    let finder_rt = if gear.is_some_and(|g| g < 0) { f32::NAN } else { gas };
+    // Not driving (both modes): a neutral virtual pad; the real pad and keyboard reach the game untouched.
+    let mut pad = to_pad(d.input, d.s, d.in_car, d.out.consumed);
+    if d.in_car {
+        pad.lt = trigger(lt);
+        pad.rt = trigger(rt);
+        if let Some(real) = d.fake_real {
+            // The real pad is hidden while driving: passed through, the wheel's controls (routed triggers) on top.
+            pad = fakewheel::pass_through(real, pad);
+        }
     }
+    DriveOut { pad, game_lt: lt, finder_rt, gear, routing }
 }
 
 #[cfg(test)]

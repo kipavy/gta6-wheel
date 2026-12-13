@@ -111,6 +111,8 @@ static SPEED: AtomicU32 = AtomicU32::new(0);
 static SPEED_AT: AtomicU64 = AtomicU64::new(0);
 /// What the speed estimate reads at idle in the engaged gear (f32 bits), as of the last estimate.
 static IDLE_SPEED: AtomicU32 = AtomicU32::new(0);
+/// Sequential: the gear held after the last update, as a driver counts it (`i32::MIN`: none).
+static SEQ_HELD: AtomicI32 = AtomicI32::new(i32::MIN);
 /// A gear change was refused since [`player_car`] last looked.
 static REFUSED: AtomicBool = AtomicBool::new(false);
 /// The gear last logged (`i32::MIN`: none yet).
@@ -131,12 +133,15 @@ fn clamp(v: i32, lo: i32, hi: i32) -> i32 {
     v.max(lo).min(hi)
 }
 
-/// Called every runtime tick: the triggers the game gets (0..1, for the player-car finder), the gear command and
-/// whether the clutch is disengaged.
-pub fn set_driver(lt: f32, rt: f32, cmd: GearCommand, clutch_disengaged: bool) {
+/// Called every runtime tick: the triggers (0..1, for the player-car finder: LT as the game gets it, RT the
+/// throttle pedal, NaN for none), the gear command, whether the clutch is disengaged, and the vehicle's own speed
+/// (km/h, signed) when trusted.
+pub fn set_driver(lt: f32, rt: f32, cmd: GearCommand, clutch_disengaged: bool, speed_kmh: Option<f32>) {
     TRIGGERS[0].store(lt.to_bits(), Relaxed);
     TRIGGERS[1].store(rt.to_bits(), Relaxed);
-    DRIVER.lock().unwrap_or_else(PoisonError::into_inner).command(cmd, clutch_disengaged);
+    let mut d = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
+    d.command(cmd, clutch_disengaged);
+    d.speed = speed_kmh;
 }
 
 /// The player's car: its acquired gearbox, while the player is the seated driver of that vehicle and the gearbox
@@ -161,7 +166,7 @@ pub fn player_car() -> Option<CarState> {
         gear: CAR_GEAR.load(Relaxed),
         speed_fraction: speed,
         idle_fraction: f32::from_bits(IDLE_SPEED.load(Relaxed)),
-        seq_held: None,
+        seq_held: Some(SEQ_HELD.load(Relaxed)).filter(|&g| g != i32::MIN),
         refused: REFUSED.swap(false, Relaxed),
     })
 }
@@ -180,11 +185,21 @@ struct Driver {
     checked: Option<i32>,
     /// A `Hold(n)` refused as an over-rev: neutral until the command changes.
     refused_hold: Option<i32>,
+    /// The vehicle's own speed (km/h, signed) when trusted, for a shift down to reverse.
+    speed: Option<f32>,
 }
 
 impl Driver {
     const fn new() -> Self {
-        Driver { cmd: GearCommand::Automatic, clutch: false, pending: 0, held: -1, checked: None, refused_hold: None }
+        Driver {
+            cmd: GearCommand::Automatic,
+            clutch: false,
+            pending: 0,
+            held: -1,
+            checked: None,
+            refused_hold: None,
+            speed: None,
+        }
     }
 
     fn command(&mut self, cmd: GearCommand, clutch: bool) {
@@ -445,20 +460,19 @@ impl Box_ {
     fn top(&self) -> i32 {
         self.gears - 1
     }
-    /// The engaged gear as a driver counts it: -1 reverse, 0 neutral, 1.. forward.
     /// Gear index `i` as a driver counts it: -1 reverse, 0 below first (neutral), 1.. forward.
     fn gear_of(&self, i: i32) -> i32 {
-        let _ = i;
-        0
-    }
-    fn shown(&self) -> i32 {
-        if self.reverse >= 0 && self.engaged == self.reverse {
+        if self.reverse >= 0 && i == self.reverse {
             -1
-        } else if self.engaged < self.first {
+        } else if i < self.first {
             0
         } else {
-            self.engaged - self.first + 1
+            i - self.first + 1
         }
+    }
+    /// The engaged gear as a driver counts it.
+    fn shown(&self) -> i32 {
+        self.gear_of(self.engaged)
     }
 }
 
@@ -468,10 +482,25 @@ impl Box_ {
 /// Down from first is reverse (the box has one, the car nearly stopped: first under [`REVERSE_FROM_FIRST`] of its
 /// top revs, unknown allowed; else refused); up from reverse is first. With the pedals routed by gear
 /// (`wheel_core::pedals`) the brake no longer backs the car up, so sequential needs its own way into reverse.
-fn decide(b: &Box_, held: i32, mut pending: i32, revs: impl Fn(i32) -> Option<f32>) -> (i32, i32) {
+fn decide(b: &Box_, held: i32, pending: i32, revs: impl Fn(i32) -> Option<f32>) -> (i32, i32) {
+    decide_with(b, held, pending, revs, None)
+}
+
+/// [`decide`], with the vehicle's own speed when trusted: `stopped` = under [`REVERSE_MAX_KMH`] either way, which
+/// then decides a shift down from first to reverse instead of the revs. Nothing held yet (a switch to sequential)
+/// starts from the engaged gear, reverse included.
+fn decide_with(
+    b: &Box_,
+    held: i32,
+    mut pending: i32,
+    revs: impl Fn(i32) -> Option<f32>,
+    stopped: Option<bool>,
+) -> (i32, i32) {
     let has_reverse = b.reverse >= 0 && b.reverse < b.first;
     let mut gear = if (held >= b.first && held <= b.top()) || (has_reverse && held == b.reverse) {
         held
+    } else if has_reverse && b.engaged == b.reverse {
+        b.reverse
     } else {
         b.engaged.max(b.first)
     };
@@ -492,7 +521,11 @@ fn decide(b: &Box_, held: i32, mut pending: i32, revs: impl Fn(i32) -> Option<f3
                 gear -= 1;
             }
         } else if has_reverse && gear == b.first {
-            if revs(b.first).is_some_and(|r| r > REVERSE_FROM_FIRST) {
+            let rolling = match stopped {
+                Some(stopped) => !stopped,
+                None => revs(b.first).is_some_and(|r| r > REVERSE_FROM_FIRST),
+            };
+            if rolling {
                 refused += 1;
             } else {
                 gear = b.reverse;
@@ -503,19 +536,6 @@ fn decide(b: &Box_, held: i32, mut pending: i32, revs: impl Fn(i32) -> Option<f3
     (gear, refused)
 }
 
-/// [`decide`], with the vehicle's own speed when trusted: `stopped` = under [`REVERSE_MAX_KMH`] either way, which
-/// then decides a shift down from first to reverse instead of the revs.
-fn decide_with(
-    b: &Box_,
-    held: i32,
-    pending: i32,
-    revs: impl Fn(i32) -> Option<f32>,
-    stopped: Option<bool>,
-) -> (i32, i32) {
-    let _ = stopped;
-    decide(b, held, pending, revs)
-}
-
 /// Sequential down to reverse only under this speed (km/h, either way) when the vehicle's own speed is trusted.
 const REVERSE_MAX_KMH: f32 = 3.0;
 
@@ -523,16 +543,15 @@ const REVERSE_MAX_KMH: f32 = 3.0;
 /// stopped in first idles at ~12%).
 const REVERSE_FROM_FIRST: f32 = 0.25;
 
-/// The limits to write: the held gear inside what the game itself allows;
-/// in first, reverse stays reachable (stopping and backing up as stock); reverse held on reverse.
+/// The limits to write (sequential): both on the held gear, inside what the game itself allows. First holds first:
+/// reverse is a shift down from first ([`decide_with`]), never the game's brake-to-reverse.
 fn limits(b: &Box_, gear: i32) -> (i32, i32) {
-    if b.reverse >= 0 && b.reverse < b.first && gear == b.reverse {
-        let r = clamp(gear, b.lowest, b.highest);
-        return (r, r);
-    }
-    let gear = clamp(gear, b.lowest.max(b.first), b.highest.max(b.first));
-    let lowest = if gear == b.first && b.reverse >= 0 && b.reverse < b.first { b.lowest.min(b.reverse) } else { gear };
-    (gear, lowest)
+    let gear = if b.reverse >= 0 && b.reverse < b.first && gear == b.reverse {
+        clamp(gear, b.lowest, b.highest)
+    } else {
+        clamp(gear, b.lowest.max(b.first), b.highest.max(b.first))
+    };
+    (gear, gear)
 }
 
 /// The gearbox index `Hold(n)` asks for: `-1` the reverse index, `0` neutral (None), `n` the n-th forward gear
@@ -600,8 +619,10 @@ fn plan(b: &Box_, d: &mut Driver, revs: impl Fn(i32) -> Option<f32>) -> Plan {
         GearCommand::Automatic => {}
         GearCommand::Sequential(_) => {
             let pending = std::mem::take(&mut d.pending);
-            let (gear, refused) = decide(b, d.held, pending, revs);
+            let stopped = d.speed.map(|v| v.abs() < REVERSE_MAX_KMH);
+            let (gear, refused) = decide_with(b, d.held, pending, revs, stopped);
             d.held = gear;
+            p.held = Some(b.gear_of(gear));
             p.refused = refused > 0;
             p.limits = Some(limits(b, gear));
         }
@@ -960,6 +981,7 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
         LOGGED_GEAR.store(i32::MIN, Relaxed);
         SPEED.store(0f32.to_bits(), Relaxed);
         IDLE_SPEED.store(0f32.to_bits(), Relaxed);
+        SEQ_HELD.store(i32::MIN, Relaxed);
         SPEED_AT.store(now, Relaxed);
         log_found(gb, &b);
     }
@@ -998,7 +1020,8 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     let flips = HOLD_WATCH.lock().unwrap_or_else(PoisonError::into_inner).see(hold_target, b.engaged, now);
     if let (Some(flips), Some(target), Some((hi, lo))) = (flips, hold_target, p.limits) {
         queue_log(format!(
-            "hold: the game left the held index {target} {flips} times in 3 s (at entry engaged {}, wanted {}); our limits {lo}..={hi}, the game's {}..={}; throttle {throttle:.2}, triggers LT {:.2} RT {:.2}",
+            "hold: the game left the held index {target} {flips} times in 3 s (at entry engaged {}, wanted {}); \
+             our limits {lo}..={hi}, the game's {}..={}; throttle {throttle:.2}, triggers LT {:.2} RT {:.2}",
             b.engaged,
             b.wanted,
             b.lowest,
@@ -1012,6 +1035,7 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     CAR_RPM.store((revs_now * RPM).max(0.0).to_bits(), Relaxed);
     CAR_TOP.store((redline * RPM).max(0.0).to_bits(), Relaxed);
     CAR_GEAR.store(gear, Relaxed);
+    SEQ_HELD.store(p.held.unwrap_or(i32::MIN), Relaxed);
     if LOGGED_GEAR.swap(gear, Relaxed) != gear {
         queue_log(format!("gear {}", gear_name(gear)));
     }

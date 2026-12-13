@@ -29,12 +29,11 @@ pub const STOPPED_KMH: f32 = 2.0;
 /// else the gear the car shows. `car_gear`: the acquired gearbox's shown gear, `None` when no gearbox is acquired
 /// (electric car, not found yet).
 pub fn pedal_gear(cmd: GearCommand, car_gear: Option<i32>, seq_held: Option<i32>) -> Option<i32> {
-    let _ = seq_held;
     let shown = car_gear?;
     match cmd {
         GearCommand::Automatic => None,
         GearCommand::Hold(n) => Some(n),
-        GearCommand::Sequential(_) => Some(shown),
+        GearCommand::Sequential(_) => Some(seq_held.unwrap_or(shown)),
     }
 }
 
@@ -50,7 +49,10 @@ pub fn map_pedals(gear: Option<i32>, mode: GearMode, speed_kmh: f32, throttle: f
         (throttle, if rolling_back { brake } else { 0.0 })
     } else {
         let rolling_forward = speed_kmh > STOPPED_KMH;
-        (if rolling_forward { brake } else { 0.0 }, throttle)
+        let rolling_back = speed_kmh < -STOPPED_KMH;
+        // Rolling back in a forward gear (R11): the game's RT brakes it; with the throttle, the stronger of the two.
+        let rt = if rolling_back { throttle.max(brake) } else { throttle };
+        (if rolling_forward { brake } else { 0.0 }, rt)
     }
 }
 
@@ -82,8 +84,11 @@ pub const LOOKAHEAD_S: f32 = 0.1;
 /// The speed `LOOKAHEAD_S` ahead at the present acceleration (km/h per s), only when slowing down (a speed and
 /// an acceleration of opposite signs): crossing zero gives 0. Otherwise (speeding up, unknown) the speed as is.
 pub fn predicted_kmh(speed_kmh: f32, accel_kmh_s: f32) -> f32 {
-    let _ = accel_kmh_s;
-    speed_kmh
+    if !accel_kmh_s.is_finite() || speed_kmh * accel_kmh_s >= 0.0 {
+        return speed_kmh;
+    }
+    let ahead = speed_kmh + accel_kmh_s * LOOKAHEAD_S;
+    if ahead * speed_kmh <= 0.0 { 0.0 } else { ahead }
 }
 
 /// Whether the vehicle's own (matrix) speed is trusted, per vehicle: dropped for good (until [`MatrixTrust::reset`])
@@ -108,8 +113,25 @@ impl MatrixTrust {
     /// One check at `now_ms`: the matrix speed (None: none), the gear shown and the gearbox estimate
     /// (`speed_fraction`, `idle_fraction`, see [`fallback_speed_kmh`]). Returns `Some(false)` once, when the
     /// matrix is dropped.
-    pub fn update(&mut self, matrix_kmh: Option<f32>, gear: i32, speed_fraction: f32, idle_fraction: f32, now_ms: u64) -> Option<bool> {
-        let _ = (matrix_kmh, gear, speed_fraction, idle_fraction, now_ms, &mut self.since);
+    pub fn update(
+        &mut self,
+        matrix_kmh: Option<f32>,
+        gear: i32,
+        speed_fraction: f32,
+        idle_fraction: f32,
+        now_ms: u64,
+    ) -> Option<bool> {
+        let gearbox_moves = gear >= 2 && speed_fraction > idle_fraction.max(0.0) * 2.0 + 0.03;
+        let disagree = gearbox_moves && matrix_kmh.is_some_and(|v| v.abs() < STOPPED_KMH);
+        if self.untrusted || !disagree {
+            self.since = None;
+            return None;
+        }
+        let since = *self.since.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) > DISTRUST_MS {
+            self.untrusted = true;
+            return Some(false);
+        }
         None
     }
 

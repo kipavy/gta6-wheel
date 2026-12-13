@@ -38,8 +38,9 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
   car is affected.
 - **Pedals follow the gear** (H-shifter and sequential, as in ikt's GTA V manual transmission mod): in reverse the
   **throttle drives backward** and the brake brakes only while rolling back; in a forward gear or neutral the brake
-  brakes only while rolling forward, so **braking to a stop never backs the car up** (the stock game reverses on the
-  brake at a standstill). Automatic, electric cars and a car not identified yet keep the stock pedals.
+  brakes while rolling forward (and, on a slope, while rolling back) but never at a standstill, so **braking to a
+  stop never backs the car up** (the stock game reverses on the brake at a standstill); the brake lets go a tenth of
+  a second before the stop. Automatic, electric cars and a car not identified yet keep the stock pedals.
 
 ### Force feedback (phase 1)
 - Centering spring that gets stronger with speed; damping heavy when parked, lighter when moving.
