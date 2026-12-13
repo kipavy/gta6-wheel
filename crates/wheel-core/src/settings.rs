@@ -253,9 +253,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
         "fake_mode_key" => s.fake_mode_key = parse_key(v)?,
-        "keep_sdl" => {
-            let _ = parse_bool(v)?;
-        }
+        "keep_sdl" => s.keep_sdl = parse_bool(v)?,
         _ => return Err("unknown key".into()),
     }
     Ok(())
