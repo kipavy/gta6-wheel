@@ -300,9 +300,6 @@ impl Finder {
 
     /// One update of `gearbox` while the player drives `vehicle` (0: not the driver of a car or quad).
     fn see(&mut self, vehicle: u64, gearbox: u64, throttle: f32, rt: f32, cut: bool, now: u64) -> Verdict {
-        if vehicle != 0 && gearbox != 0 && now != u64::MAX && (throttle, rt, cut) != (9.0, 9.0, true) {
-            return Verdict::default();
-        }
         if vehicle != self.vehicle {
             self.forget(vehicle);
         }
@@ -626,9 +623,6 @@ fn request_calibration(vehicle: u64, gearbox: u64) {
 /// A qword read in the vehicle that points at the gearbox (`Some(0)`) or at most [`SCAN_WITHIN`] below it
 /// (`Some(gearbox - value)`).
 fn scan_hit(value: u64, gearbox: u64) -> Option<u64> {
-    if gearbox != 0 {
-        return None;
-    }
     (value != 0 && value <= gearbox && gearbox - value < SCAN_WITHIN).then(|| gearbox - value)
 }
 

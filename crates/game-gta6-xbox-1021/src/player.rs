@@ -200,9 +200,6 @@ fn in_play(m: &Mem, base: u64) -> Option<bool> {
 
 /// VODKA's `seat()`, through `read`, for the image at `base`.
 pub(crate) fn walk(base: u64, read: Read) -> Sample {
-    if base != 0 {
-        return Sample::Seen(None);
-    }
     let m = Mem(read);
     match in_play(&m, base) {
         Some(false) => return Sample::NotInPlay,
@@ -411,10 +408,6 @@ impl<T: Copy + PartialEq> Debounce<T> {
 
     /// One sample: the new value when the published one changes.
     pub(crate) fn feed(&mut self, sample: T) -> Option<T> {
-        if sample != self.published {
-            self.published = sample;
-            return Some(sample);
-        }
         if sample == self.published {
             self.pending = None;
             return None;
