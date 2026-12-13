@@ -1741,13 +1741,13 @@ mod tests {
         // ...until it updates again: remembered, no evidence needed (RT released, throttle shut).
         assert_eq!(
             f.see(CAR, H, me, HD, 0.0, 0.0, false, 1600),
-            Verdict { player: true, acquired: true, how: How::Remembered, ..Verdict::default() }
+            Verdict { player: true, acquired: true, how: How::Remembered, commanded: true, ..Verdict::default() }
         );
         // Out of the car and back in: remembered too.
         assert_eq!(f.see(0, 0, me, HD, 0.0, 0.0, false, 1700), Verdict::default());
         assert_eq!(
             f.see(CAR, H, me, HD, 1.0, 1.0, false, 1800),
-            Verdict { player: true, acquired: true, how: How::Remembered, ..Verdict::default() }
+            Verdict { player: true, acquired: true, how: How::Remembered, commanded: true, ..Verdict::default() }
         );
         // A later vehicle at the same address (another handle): needs evidence.
         assert_eq!(f.see(CAR, H2, me, HD, 1.0, 1.0, false, 1900), Verdict::default());
@@ -2072,11 +2072,14 @@ mod tests {
         let mut f = finder();
         let got = strong(&mut f, 0x1000, 14, 0);
         assert!(got[..13].iter().all(|v| !v.player), "{got:?}");
-        assert_eq!(got[13], Verdict { player: true, acquired: true, how: How::Tracking, ..Verdict::default() });
+        assert_eq!(
+            got[13],
+            Verdict { player: true, acquired: true, how: How::Tracking, commanded: true, ..Verdict::default() }
+        );
         // Kept afterwards, acquired only once.
         assert_eq!(
             f.see(CAR, H, 0x1000, HD, 0.47, 0.5, false, 14 * STEP),
-            Verdict { player: true, acquired: false, how: How::Not, ..Verdict::default() }
+            Verdict { player: true, acquired: false, how: How::Not, commanded: true, ..Verdict::default() }
         );
         // Five updates spread wide (60 ms apart) are enough.
         let mut f = finder();
@@ -2106,7 +2109,7 @@ mod tests {
         assert!(!see(&mut f, ai, 0.9, 0.5, false, t));
         assert_eq!(
             f.see(CAR, H, me, HD, 0.47, 0.5, false, t),
-            Verdict { player: true, acquired: true, how: How::Tracking, ..Verdict::default() }
+            Verdict { player: true, acquired: true, how: How::Tracking, commanded: true, ..Verdict::default() }
         );
         assert!(!see(&mut f, ai, 0.5, 0.5, false, t + STEP), "the AI car never takes over");
         assert!(see(&mut f, me, 0.47, 0.5, false, t + STEP));
