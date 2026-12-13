@@ -609,6 +609,11 @@ pub fn check(focused: bool) {
     }
 }
 
+/// The virtual pad's slot, if it has one.
+pub fn virtual_slot() -> Option<u32> {
+    slot_atomic(&VIRTUAL)
+}
+
 /// The virtual pad's state (`None`: reported as not connected).
 pub fn set_virtual(pad: Option<PadOut>) {
     let packet = pad.map(|p| PACKET.lock().unwrap_or_else(PoisonError::into_inner).next(p)).unwrap_or(0);

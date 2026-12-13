@@ -1,0 +1,1098 @@
+//! The test pilot (`autotest = 1`, development only): `autotest_key`, pressed while stopped in the driver's seat
+//! of a car whose gearbox is taken over, drives a short scripted test through the same path as the driver (an
+//! H-pattern gear command and the pedals, routed by gear by [`crate::drive`]; steering held centred) and logs
+//! `autotest: step <x> PASS|FAIL (<measured>)` per step, then `autotest: summary n/8 PASS`.
+//!
+//! Steps (each at most [`STEP_TIMEOUT_MS`]):
+//! - a: 1st, throttle 0.5 until 20 km/h (gear 1 shown);
+//! - b: 2nd, throttle 0.5 for 2 s or until 35 km/h (gear 2 shown);
+//! - c: brake 1.0 to a stop, held 1.5 s (never below -0.5 km/h: no reverse);
+//! - d: neutral, throttle 1.0 for 1 s (the revs rise, the car stays under 2 km/h);
+//! - e: 1st at a standstill (gear 1 shown, the car stays put; the downshift test is skipped);
+//! - f: reverse, throttle 0.4 until -5 km/h (gear R shown, no gear change once R is shown: no R/1 flapping);
+//! - g: brake 1.0 to a stop, held 1 s (never above +1 km/h: no forward lurch);
+//! - h: neutral for 0.5 s (gear N shown), then control goes back to the driver.
+//!
+//! Aborted at once, every input released and the normal routing back, when the driver touches any real input (a
+//! pad, the wheel, any key but the trigger key; the trigger key pressed again too), leaves the seat, the gearbox
+//! link changes, the game window loses focus, the speed passes [`MAX_KMH`], no speed is read for
+//! [`SPEED_LOST_MS`], or a step times out. Start on a straight, empty road: the steering stays centred.
+//!
+//! [`Pilot`] is the pure state machine; [`Watch`] reads the real inputs (keyboard, pads) for it.
+
+use game_gta6_xbox_1021::{PlayerVehicle, VehicleKind};
+use wheel_core::types::{GearCommand, PadOut, WheelInput};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+
+use crate::xinput_hook;
+
+/// A step not done after this long fails, and the test stops.
+pub(crate) const STEP_TIMEOUT_MS: u64 = 8000;
+/// Faster than this (km/h, either way) the test stops.
+pub(crate) const MAX_KMH: f32 = 40.0;
+/// The car must be slower than this (km/h, either way) to start.
+pub(crate) const START_KMH: f32 = 2.0;
+/// No speed reading for this long stops the test.
+pub(crate) const SPEED_LOST_MS: u64 = 1000;
+/// Under this (km/h, either way) the car counts as stopped (steps c and g).
+pub(crate) const STOPPED_KMH: f32 = 0.5;
+
+const STEPS: usize = 8;
+const NAMES: [char; STEPS] = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+
+/// What the pilot drives with this tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Controls {
+    pub command: GearCommand,
+    pub throttle: f32,
+    pub brake: f32,
+}
+
+impl Controls {
+    /// The wheel input standing in for the driver's: steering centred, no clutch, no buttons.
+    pub(crate) fn input(&self) -> WheelInput {
+        WheelInput { steer: 0.0, gas: self.throttle, brake: self.brake, clutch: 0.0, buttons: 0, pov: None }
+    }
+}
+
+/// What one tick knows about the car.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Sample {
+    pub now_ms: u64,
+    /// The vehicle's own (matrix) speed, km/h, + forward, - backward.
+    pub speed_kmh: Option<f32>,
+    /// The gear the acquired gearbox shows (-1 R, 0 N); None: no gearbox acquired (or lost).
+    pub gear: Option<i32>,
+    pub rpm: f32,
+    /// The acquired gearbox and the exact link's gearbox (0: none).
+    pub identity: (u64, u64),
+    /// The vehicle the player drives (seated driver), if any.
+    pub vehicle: Option<usize>,
+    pub focused: bool,
+}
+
+/// What one tick sends: the controls while the test runs, and lines for the log.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Out {
+    pub controls: Option<Controls>,
+    pub lines: Vec<String>,
+}
+
+/// One step's measurements.
+#[derive(Clone, Copy, Debug, Default)]
+struct Track {
+    start_ms: u64,
+    start_kmh: f32,
+    start_rpm: f32,
+    min_kmh: f32,
+    max_kmh: f32,
+    peak_rpm: f32,
+    /// When the step's gear was first shown.
+    gear_ok_ms: Option<u64>,
+    gear: Option<i32>,
+    /// Shown-gear changes after the step's gear was first shown.
+    flips: u32,
+    /// When the car first counted as stopped (steps c and g).
+    stopped_ms: Option<u64>,
+}
+
+impl Track {
+    fn new(now: u64, kmh: f32, rpm: f32, gear: Option<i32>) -> Self {
+        Track {
+            start_ms: now,
+            start_kmh: kmh,
+            start_rpm: rpm,
+            min_kmh: kmh,
+            max_kmh: kmh,
+            peak_rpm: rpm,
+            gear,
+            ..Track::default()
+        }
+    }
+
+    fn see(&mut self, step: usize, now: u64, kmh: f32, rpm: f32, gear: Option<i32>) {
+        self.min_kmh = self.min_kmh.min(kmh);
+        self.max_kmh = self.max_kmh.max(kmh);
+        if rpm.is_finite() {
+            self.peak_rpm = self.peak_rpm.max(rpm);
+        }
+        if self.gear_ok_ms.is_some() && gear != self.gear {
+            self.flips += 1;
+        }
+        self.gear = gear;
+        if self.gear_ok_ms.is_none() && gear == expected_gear(step) {
+            self.gear_ok_ms = Some(now);
+        }
+        if self.stopped_ms.is_none() && kmh.abs() < STOPPED_KMH {
+            self.stopped_ms = Some(now);
+        }
+    }
+
+    fn max_abs(&self) -> f32 {
+        self.min_kmh.abs().max(self.max_kmh.abs())
+    }
+}
+
+/// The running test.
+#[derive(Debug)]
+struct Run {
+    vehicle: usize,
+    identity: (u64, u64),
+    step: usize,
+    track: Track,
+    passed: u32,
+    failed: Vec<char>,
+    kmh: f32,
+    /// When a speed was last read.
+    speed_ms: u64,
+}
+
+/// The test pilot.
+#[derive(Debug, Default)]
+pub(crate) struct Pilot {
+    run: Option<Run>,
+}
+
+fn controls(step: usize) -> Controls {
+    if step < 99 { return Controls { command: GearCommand::Automatic, throttle: 0.0, brake: 0.0 }; } // RED stub
+    let c = |command, throttle, brake| Controls { command, throttle, brake };
+    match step {
+        0 => c(GearCommand::Hold(1), 0.5, 0.0),
+        1 => c(GearCommand::Hold(2), 0.5, 0.0),
+        2 => c(GearCommand::Hold(2), 0.0, 1.0),
+        3 => c(GearCommand::Hold(0), 1.0, 0.0),
+        4 => c(GearCommand::Hold(1), 0.0, 0.0),
+        5 => c(GearCommand::Hold(-1), 0.4, 0.0),
+        6 => c(GearCommand::Hold(-1), 0.0, 1.0),
+        _ => c(GearCommand::Hold(0), 0.0, 0.0),
+    }
+}
+
+fn expected_gear(step: usize) -> Option<i32> {
+    Some(match step {
+        0 | 4 => 1,
+        1 | 2 => 2,
+        5 | 6 => -1,
+        _ => 0,
+    })
+}
+
+fn describe(step: usize) -> &'static str {
+    match step {
+        0 => "1st, throttle 0.5 until 20 km/h",
+        1 => "2nd, throttle 0.5 for 2 s (or until 35 km/h)",
+        2 => "brake 1.0 to a stop, held 1.5 s (no reverse: never below -0.5 km/h)",
+        3 => "neutral, throttle 1.0 for 1 s (the revs rise, the car stays put)",
+        4 => "1st at a standstill (downshift test skipped)",
+        5 => "reverse, throttle 0.4 until -5 km/h (gear R, no R/1 flapping)",
+        6 => "brake 1.0 to a stop, held 1 s (no forward lurch: never above +1 km/h)",
+        _ => "neutral, then control back to the driver",
+    }
+}
+
+fn name(step: usize) -> char {
+    NAMES.get(step).copied().unwrap_or('?')
+}
+
+/// A gear as the dashboard shows it.
+fn gear_name(g: Option<i32>) -> String {
+    match g {
+        Some(-1) => "R".to_owned(),
+        Some(0) => "N".to_owned(),
+        Some(n) => n.to_string(),
+        None => "?".to_owned(),
+    }
+}
+
+fn secs(ms: u64) -> f32 {
+    ms as f32 / 1000.0
+}
+
+fn after(at: Option<u64>, start: u64) -> String {
+    at.map_or("never".to_owned(), |t| format!("{} ms", t.saturating_sub(start)))
+}
+
+/// The step's verdict once it is done: `(passed, measured)`; None while it goes on.
+fn verdict(step: usize, t: &Track, now: u64, kmh: f32) -> Option<(bool, String)> {
+    let el = now.saturating_sub(t.start_ms);
+    let took = secs(el);
+    match step {
+        0 => (kmh >= 20.0).then(|| {
+            (
+                t.gear == Some(1),
+                format!(
+                    "gear {}, {:.1} -> {:.1} km/h in {took:.2} s, rpm peak {:.0}",
+                    gear_name(t.gear),
+                    t.start_kmh,
+                    kmh,
+                    t.peak_rpm
+                ),
+            )
+        }),
+        1 => (el >= 2000 || kmh >= 35.0).then(|| {
+            (
+                t.gear == Some(2),
+                format!(
+                    "gear {} (2 shown after {}), {:.1} -> {:.1} km/h in {took:.2} s",
+                    gear_name(t.gear),
+                    after(t.gear_ok_ms, t.start_ms),
+                    t.start_kmh,
+                    kmh
+                ),
+            )
+        }),
+        2 => t.stopped_ms.filter(|&s| now.saturating_sub(s) >= 1500).map(|s| {
+            (
+                t.min_kmh >= -0.5,
+                format!(
+                    "stopped from {:.1} km/h in {:.2} s, held 1.5 s; lowest {:+.2} km/h, gear {}",
+                    t.start_kmh,
+                    secs(s.saturating_sub(t.start_ms)),
+                    t.min_kmh,
+                    gear_name(t.gear)
+                ),
+            )
+        }),
+        3 => (el >= 1000).then(|| {
+            let rise = t.peak_rpm - t.start_rpm;
+            let needed = (t.start_rpm * 0.15).max(300.0);
+            (
+                rise >= needed && t.max_abs() < START_KMH,
+                format!(
+                    "rpm {:.0} -> peak {:.0} ({:+.0}, needed +{needed:.0}), |speed| at most {:.2} km/h, gear {}",
+                    t.start_rpm,
+                    t.peak_rpm,
+                    rise,
+                    t.max_abs(),
+                    gear_name(t.gear)
+                ),
+            )
+        }),
+        4 => t.gear_ok_ms.filter(|&s| now.saturating_sub(s) >= 500).map(|s| {
+            (
+                t.max_abs() < START_KMH,
+                format!(
+                    "gear 1 shown after {} ms, |speed| at most {:.2} km/h; downshift test skipped",
+                    s.saturating_sub(t.start_ms),
+                    t.max_abs()
+                ),
+            )
+        }),
+        5 => (kmh <= -5.0).then(|| {
+            (
+                t.gear == Some(-1) && t.flips == 0,
+                format!(
+                    "gear {} (R shown after {}), {:.1} -> {:.1} km/h in {took:.2} s, {} gear change(s) after R",
+                    gear_name(t.gear),
+                    after(t.gear_ok_ms, t.start_ms),
+                    t.start_kmh,
+                    kmh,
+                    t.flips
+                ),
+            )
+        }),
+        6 => t.stopped_ms.filter(|&s| now.saturating_sub(s) >= 1000).map(|s| {
+            (
+                t.max_kmh <= 1.0,
+                format!(
+                    "stopped from {:.1} km/h in {:.2} s, held 1 s; highest {:+.2} km/h, gear {}",
+                    t.start_kmh,
+                    secs(s.saturating_sub(t.start_ms)),
+                    t.max_kmh,
+                    gear_name(t.gear)
+                ),
+            )
+        }),
+        _ => (el >= 500).then(|| (t.gear == Some(0), format!("gear {}", gear_name(t.gear)))),
+    }
+}
+
+impl Pilot {
+    /// Whether the test runs (the pilot drives).
+    pub(crate) fn active(&self) -> bool {
+        self.run.is_some()
+    }
+
+    /// The trigger key was pressed: starts the test when everything is ready, else logs why not. `seat`: the
+    /// player's vehicle; `input`: wheel input is read (a wheel, or the fake wheel); `touched`: a real input in use.
+    pub(crate) fn start(
+        &mut self,
+        seat: Option<PlayerVehicle>,
+        s: &Sample,
+        input: bool,
+        touched: Option<&str>,
+    ) -> Out {
+        if seat.is_some() || seat.is_none() { return Out::default(); } // RED stub
+        if self.run.is_some() {
+            return Out::default();
+        }
+        let refusal = match seat {
+            _ if !s.focused => Some("the game window is not focused".to_owned()),
+            None => Some("not in a vehicle".to_owned()),
+            Some(v) if !v.driver => Some("not in the driver's seat".to_owned()),
+            Some(v) if v.kind != VehicleKind::Car => Some(format!("a {:?}, not a car", v.kind)),
+            Some(_) if s.gear.is_none() || s.identity.0 == 0 => {
+                Some("the car's gearbox is not taken over (electric car, or not found yet)".to_owned())
+            }
+            Some(_) if !input => Some("no wheel input (no wheel found, and fake_wheel = 0)".to_owned()),
+            Some(_) => match s.speed_kmh {
+                None => Some("no speed reading for this vehicle".to_owned()),
+                Some(v) if !(v.abs() < START_KMH) => {
+                    Some(format!("moving at {v:.1} km/h (stop first: under {START_KMH:.0} km/h)"))
+                }
+                Some(_) => touched.map(|t| format!("release every control first ({t})")),
+            },
+        };
+        if let Some(r) = refusal {
+            return Out { controls: None, lines: vec![format!("autotest: refused: {r}")] };
+        }
+        let (Some(v), Some(kmh)) = (seat, s.speed_kmh) else {
+            return Out::default();
+        };
+        let (gearbox, link) = s.identity;
+        let how = if link != 0 && link == gearbox { "exact link" } else { "throttle finder" };
+        self.run = Some(Run {
+            vehicle: v.ptr,
+            identity: s.identity,
+            step: 0,
+            track: Track::new(s.now_ms, kmh, s.rpm, s.gear),
+            passed: 0,
+            failed: Vec::new(),
+            kmh,
+            speed_ms: s.now_ms,
+        });
+        Out {
+            controls: None,
+            lines: vec![
+                format!(
+                    "autotest: starting (vehicle {:#x}, gearbox {gearbox:#x} by {how}, {kmh:.1} km/h, gear {}); \
+                     steering held centred, any input aborts",
+                    v.ptr,
+                    gear_name(s.gear)
+                ),
+                format!("autotest: step a: {}", describe(0)),
+            ],
+        }
+    }
+
+    /// One tick while the test runs: `touched` names a real input in use (aborts).
+    pub(crate) fn tick(&mut self, s: &Sample, touched: Option<&str>) -> Out {
+        if s.focused || !s.focused { return Out::default(); } // RED stub
+        let Some(run) = self.run.as_mut() else {
+            return Out::default();
+        };
+        let mut lines = Vec::new();
+        if let Some(kmh) = s.speed_kmh.filter(|v| v.is_finite()) {
+            run.kmh = kmh;
+            run.speed_ms = s.now_ms;
+        }
+        let abort = if let Some(t) = touched {
+            Some(format!("input touched: {t}"))
+        } else if !s.focused {
+            Some("the game window lost focus".to_owned())
+        } else if s.vehicle != Some(run.vehicle) {
+            Some("the player left the driver's seat".to_owned())
+        } else if s.gear.is_none() {
+            Some("the car's gearbox is no longer taken over".to_owned())
+        } else if s.identity != run.identity {
+            Some(format!(
+                "the gearbox link changed ({:#x}/{:#x} -> {:#x}/{:#x})",
+                run.identity.0, run.identity.1, s.identity.0, s.identity.1
+            ))
+        } else if s.now_ms.saturating_sub(run.speed_ms) > SPEED_LOST_MS {
+            Some(format!("no speed reading for {SPEED_LOST_MS} ms"))
+        } else if !(run.kmh.abs() <= MAX_KMH) {
+            Some(format!("{:.1} km/h, over {MAX_KMH:.0} km/h", run.kmh))
+        } else {
+            None
+        };
+        if let Some(reason) = abort {
+            lines.push(format!(
+                "autotest: ABORT during step {}: {reason}; inputs released, normal control restored",
+                name(run.step)
+            ));
+            lines.push(summary(run, Some(run.step)));
+            self.run = None;
+            return Out { controls: None, lines };
+        }
+        let (now, kmh) = (s.now_ms, run.kmh);
+        run.track.see(run.step, now, kmh, s.rpm, s.gear);
+        if let Some((pass, measured)) = verdict(run.step, &run.track, now, kmh) {
+            lines.push(format!("autotest: step {} {} ({measured})", name(run.step), if pass { "PASS" } else { "FAIL" }));
+            if pass {
+                run.passed += 1;
+            } else {
+                run.failed.push(name(run.step));
+            }
+            run.step += 1;
+            if run.step >= STEPS {
+                lines.push("autotest: done; normal control restored".to_owned());
+                lines.push(summary(run, None));
+                self.run = None;
+                return Out { controls: None, lines };
+            }
+            run.track = Track::new(now, kmh, s.rpm, s.gear);
+            run.track.see(run.step, now, kmh, s.rpm, s.gear);
+            lines.push(format!("autotest: step {}: {}", name(run.step), describe(run.step)));
+        } else if now.saturating_sub(run.track.start_ms) >= STEP_TIMEOUT_MS {
+            let t = &run.track;
+            lines.push(format!(
+                "autotest: step {} FAIL (timeout after {:.1} s: {:.1} -> {kmh:.1} km/h, gear {}, rpm peak {:.0})",
+                name(run.step),
+                secs(STEP_TIMEOUT_MS),
+                t.start_kmh,
+                gear_name(t.gear),
+                t.peak_rpm
+            ));
+            run.failed.push(name(run.step));
+            lines.push(format!(
+                "autotest: ABORT during step {}: the step timed out; inputs released, normal control restored",
+                name(run.step)
+            ));
+            let step = run.step;
+            run.step += 1;
+            lines.push(summary(run, Some(step)));
+            self.run = None;
+            return Out { controls: None, lines };
+        }
+        Out { controls: Some(controls(run.step)), lines }
+    }
+}
+
+/// `autotest: summary n/8 PASS`, with the failed steps and those not run.
+fn summary(run: &Run, aborted_at: Option<usize>) -> String {
+    let mut parts = Vec::new();
+    if !run.failed.is_empty() {
+        parts.push(format!("failed: {}", join(&run.failed)));
+    }
+    if let Some(at) = aborted_at {
+        let not_run: Vec<char> = (at..STEPS).map(name).filter(|c| !run.failed.contains(c)).collect();
+        if !not_run.is_empty() {
+            parts.push(format!("not run: {}", join(&not_run)));
+        }
+    }
+    let tail = if parts.is_empty() { String::new() } else { format!(" ({})", parts.join("; ")) };
+    format!("autotest: summary {}/{STEPS} PASS{tail}", run.passed)
+}
+
+fn join(steps: &[char]) -> String {
+    steps.iter().map(char::to_string).collect::<Vec<_>>().join(", ")
+}
+
+// ---- The real inputs --------------------------------------------------------------------------------------------
+
+/// A stick farther than this from the centre (XInput's own dead zone, rounded) is in use.
+pub(crate) const PAD_STICK: i32 = 8000;
+/// A trigger past this (XInput's threshold) is in use.
+pub(crate) const PAD_TRIGGER: u8 = 30;
+/// A pedal past this (after its dead zone) is in use.
+pub(crate) const PEDAL_PRESSED: f32 = 0.10;
+/// The wheel turned farther than this (share of the physical range: 45 degrees at 900) from where it was at the
+/// start is in use (the spring may move it a little).
+pub(crate) const STEER_MOVED: f32 = 0.05;
+/// The pads are read every this many ticks while the test runs (an empty XInput slot is slow to read).
+const PAD_EVERY: u32 = 8;
+
+/// What a pad has in use, if anything.
+pub(crate) fn pad_touched(slot: u32, p: &PadOut) -> Option<String> {
+    if slot < 99 { return None; } // RED stub
+    let stick = |v: i16| i32::from(v).abs() > PAD_STICK;
+    if p.buttons != 0 {
+        Some(format!("pad {slot}: buttons {:#06x}", p.buttons))
+    } else if p.lt > PAD_TRIGGER || p.rt > PAD_TRIGGER {
+        Some(format!("pad {slot}: triggers LT {} RT {}", p.lt, p.rt))
+    } else if stick(p.lx) || stick(p.ly) {
+        Some(format!("pad {slot}: left stick {} {}", p.lx, p.ly))
+    } else if stick(p.rx) || stick(p.ry) {
+        Some(format!("pad {slot}: right stick {} {}", p.rx, p.ry))
+    } else {
+        None
+    }
+}
+
+/// What the wheel (or the fake wheel) has in use compared with `base`, its state at the start: a pedal pressed,
+/// the wheel turned, a button or the hat changed.
+pub(crate) fn wheel_touched(base: &WheelInput, now: &WheelInput) -> Option<String> {
+    if base.buttons == base.buttons { return None; } // RED stub
+    if now.gas > PEDAL_PRESSED || now.brake > PEDAL_PRESSED || now.clutch > PEDAL_PRESSED {
+        Some(format!("pedals throttle {:.2} brake {:.2} clutch {:.2}", now.gas, now.brake, now.clutch))
+    } else if (now.steer - base.steer).abs() > STEER_MOVED {
+        Some(format!("wheel turned ({:+.2} -> {:+.2} of the range)", base.steer, now.steer))
+    } else if now.buttons != base.buttons {
+        Some(format!("wheel buttons {:#x}", now.buttons ^ base.buttons))
+    } else if now.pov != base.pov {
+        Some("wheel hat".to_owned())
+    } else {
+        None
+    }
+}
+
+/// The first key (virtual-key code 1..=254: mouse buttons too) held down, the trigger key aside.
+pub(crate) fn first_key(trigger: u8, down: &dyn Fn(i32) -> bool) -> Option<i32> {
+    if trigger < 255 { return None; } // RED stub
+    (1..=0xFE).find(|&vk| vk != i32::from(trigger) && down(vk))
+}
+
+/// A key's presses: true on the tick it goes down.
+#[derive(Debug, Default)]
+pub(crate) struct Edge {
+    down: bool,
+}
+
+impl Edge {
+    pub(crate) fn update(&mut self, down: bool) -> bool {
+        if down || !down { return false; } // RED stub
+        let pressed = down && !self.down;
+        self.down = down;
+        pressed
+    }
+}
+
+fn key_down(vk: i32) -> bool {
+    // SAFETY: plain key-state query, no pointers.
+    unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0
+}
+
+/// Reads the real inputs for the pilot: the trigger key, and, while the test runs, every key, every pad (the
+/// virtual one aside) and the wheel.
+#[derive(Debug, Default)]
+pub(crate) struct Watch {
+    trigger: Edge,
+    base: Option<WheelInput>,
+    ticks: u32,
+}
+
+impl Watch {
+    /// Whether the trigger key `key` was pressed this tick (read only while `enabled`: the setting on, focused).
+    pub(crate) fn pressed(&mut self, enabled: bool, key: u8) -> bool {
+        self.trigger.update(enabled && key_down(i32::from(key)))
+    }
+
+    /// The test starts with the wheel in this state.
+    pub(crate) fn begin(&mut self, input: Option<WheelInput>) {
+        self.base = input;
+        self.ticks = 0;
+    }
+
+    /// A real input in use, if any. `repressed`: the trigger key went down again this tick; `input`: the wheel
+    /// (or fake wheel) input this tick; `running`: the test runs (else the check before it starts, pads included).
+    pub(crate) fn touched(
+        &mut self,
+        repressed: bool,
+        key: u8,
+        input: Option<&WheelInput>,
+        running: bool,
+    ) -> Option<String> {
+        if repressed {
+            return Some("the trigger key pressed again".to_owned());
+        }
+        if let Some(vk) = first_key(key, &key_down) {
+            return Some(format!("key {vk:#04x}"));
+        }
+        let base = if running { self.base } else { input.copied() };
+        match (input, base) {
+            (None, Some(_)) if running => return Some("wheel input lost".to_owned()),
+            (Some(i), Some(b)) => {
+                if let Some(t) = wheel_touched(&b, i) {
+                    return Some(t);
+                }
+            }
+            _ => {}
+        }
+        let scan = !running || self.ticks % PAD_EVERY == 0;
+        self.ticks = self.ticks.wrapping_add(1);
+        if scan {
+            let virt = xinput_hook::virtual_slot();
+            for slot in (0..4u32).filter(|&s| Some(s) != virt) {
+                if let Some(st) = xinput_hook::real_state(slot) {
+                    let p = PadOut { buttons: st.buttons, lt: st.lt, rt: st.rt, lx: st.lx, ly: st.ly, rx: st.rx, ry: st.ry };
+                    if let Some(t) = pad_touched(slot, &p) {
+                        return Some(t);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VEH: usize = 0x1000;
+    const GB: u64 = 0xabc0;
+
+    fn car() -> Option<PlayerVehicle> {
+        Some(PlayerVehicle { ptr: VEH, handle: 7, driver: true, kind: VehicleKind::Car })
+    }
+
+    fn sample(now_ms: u64, kmh: f32, gear: i32, rpm: f32) -> Sample {
+        Sample {
+            now_ms,
+            speed_kmh: Some(kmh),
+            gear: Some(gear),
+            rpm,
+            identity: (GB, GB),
+            vehicle: Some(VEH),
+            focused: true,
+        }
+    }
+
+    fn started() -> Pilot {
+        let mut p = Pilot::default();
+        let out = p.start(car(), &sample(0, 0.0, 0, 800.0), true, None);
+        assert!(p.active(), "{out:?}");
+        p
+    }
+
+    /// A toy car: the shown gear follows the command after 100 ms; throttle speeds it up in its gear's direction,
+    /// the brake slows it down; in neutral the throttle revs the engine.
+    #[derive(Debug)]
+    struct Sim {
+        t: u64,
+        v: f32,
+        /// Engaged (drives) and shown (sampled).
+        gear: i32,
+        shown: i32,
+        rpm: f32,
+        target: Option<(i32, u64)>,
+        /// Faults: the brake backs the car up once stopped in a forward gear; the gear flaps R/1 in reverse; the
+        /// car lurches forward when braking in reverse; neutral does not rev; first never engages (stays N);
+        /// first is shown as 2.
+        reverse_on_brake: bool,
+        flap: bool,
+        lurch: bool,
+        dead_revs: bool,
+        no_first: bool,
+        wrong_first: bool,
+        /// Throttle has no effect (a timeout).
+        no_drive: bool,
+    }
+
+    impl Sim {
+        fn new() -> Self {
+            Sim {
+                t: 0,
+                v: 0.0,
+                gear: 0,
+                shown: 0,
+                rpm: 800.0,
+                target: None,
+                reverse_on_brake: false,
+                flap: false,
+                lurch: false,
+                dead_revs: false,
+                no_first: false,
+                wrong_first: false,
+                no_drive: false,
+            }
+        }
+
+        fn sample(&self) -> Sample {
+            sample(self.t, self.v, self.shown, self.rpm)
+        }
+
+        fn step(&mut self, c: Option<Controls>) {
+            self.t += 4;
+            let dt = 0.004;
+            let Some(c) = c else { return };
+            if let GearCommand::Hold(g) = c.command {
+                if self.target.map(|(t, _)| t) != Some(g) {
+                    self.target = Some((g, self.t));
+                }
+                if let Some((g, since)) = self.target {
+                    if self.t - since >= 100 {
+                        self.gear = match g {
+                            1 if self.no_first => 0,
+                            1 if self.wrong_first => 2,
+                            g => g,
+                        };
+                    }
+                }
+            }
+            // Flapping: shown as 1 every other 60 ms while reverse drives.
+            self.shown = if self.flap && self.gear == -1 && (self.t / 60) % 2 == 1 { 1 } else { self.gear };
+            let push = if self.no_drive { 0.0 } else { c.throttle };
+            match self.gear {
+                g if g > 0 => self.v += push * 12.0 * dt,
+                g if g < 0 => self.v -= push * 6.0 * dt,
+                _ => {}
+            }
+            if c.brake > 0.0 {
+                let d = c.brake * 30.0 * dt;
+                if self.v.abs() <= d {
+                    self.v = 0.0;
+                    if self.reverse_on_brake && self.gear > 0 {
+                        self.v = -1.0;
+                    }
+                    if self.lurch && self.gear < 0 {
+                        self.v = 2.0;
+                    }
+                } else {
+                    self.v -= d * self.v.signum();
+                }
+            }
+            self.rpm = if self.gear == 0 {
+                let target = if self.dead_revs { 800.0 } else { 800.0 + c.throttle * 4000.0 };
+                self.rpm + (target - self.rpm) * 0.05
+            } else {
+                800.0 + self.v.abs() * 100.0
+            };
+        }
+    }
+
+    /// Runs the pilot on the sim until it lets go (at most 60 s): every line and every command sent.
+    fn run(mut sim: Sim) -> (Vec<String>, Vec<GearCommand>) {
+        let mut p = started();
+        let mut lines = Vec::new();
+        let mut cmds: Vec<GearCommand> = Vec::new();
+        let mut c = None;
+        for _ in 0..15000 {
+            sim.step(c);
+            let out = p.tick(&sim.sample(), None);
+            lines.extend(out.lines);
+            c = out.controls;
+            if let Some(k) = c {
+                if cmds.last() != Some(&k.command) {
+                    cmds.push(k.command);
+                }
+                assert_eq!(k.input().steer, 0.0, "steering held centred");
+            }
+            if !p.active() {
+                assert!(c.is_none(), "inputs released when the pilot stops");
+                return (lines, cmds);
+            }
+        }
+        panic!("the pilot never stopped: {lines:#?}");
+    }
+
+    fn step_line<'a>(lines: &'a [String], step: char) -> &'a str {
+        let prefix = format!("autotest: step {step} ");
+        lines
+            .iter()
+            .find(|l| l.starts_with(&prefix) && (l.contains(" PASS (") || l.contains(" FAIL (")))
+            .map(String::as_str)
+            .unwrap_or_else(|| panic!("no verdict for step {step}: {lines:#?}"))
+    }
+
+    #[test]
+    fn a_good_car_passes_every_step_in_order() {
+        let (lines, cmds) = run(Sim::new());
+        for s in NAMES {
+            assert!(step_line(&lines, s).contains(" PASS ("), "{s}: {lines:#?}");
+        }
+        assert_eq!(
+            cmds,
+            [
+                GearCommand::Hold(1),
+                GearCommand::Hold(2),
+                GearCommand::Hold(0),
+                GearCommand::Hold(1),
+                GearCommand::Hold(-1),
+                GearCommand::Hold(0)
+            ],
+            "1st, 2nd (and braking in it), neutral, 1st, reverse (and braking in it), neutral"
+        );
+        assert_eq!(lines.last().map(String::as_str), Some("autotest: summary 8/8 PASS"));
+        assert!(lines.iter().any(|l| l == "autotest: done; normal control restored"));
+        // Each step is announced before its verdict, in order.
+        let order: Vec<char> = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix("autotest: step "))
+            .filter(|l| l.as_bytes().get(1) == Some(&b':'))
+            .filter_map(|l| l.chars().next())
+            .collect();
+        assert_eq!(order, ['b', 'c', 'd', 'e', 'f', 'g', 'h'], "a is announced by start");
+        assert!(step_line(&lines, 'a').contains("gear 1, 0.0 -> 20."), "{}", step_line(&lines, 'a'));
+        assert!(step_line(&lines, 'e').contains("downshift test skipped"));
+    }
+
+    #[test]
+    fn each_step_drives_its_controls() {
+        assert_eq!(controls(0), Controls { command: GearCommand::Hold(1), throttle: 0.5, brake: 0.0 });
+        assert_eq!(controls(1), Controls { command: GearCommand::Hold(2), throttle: 0.5, brake: 0.0 });
+        assert_eq!(controls(2), Controls { command: GearCommand::Hold(2), throttle: 0.0, brake: 1.0 });
+        assert_eq!(controls(3), Controls { command: GearCommand::Hold(0), throttle: 1.0, brake: 0.0 });
+        assert_eq!(controls(4), Controls { command: GearCommand::Hold(1), throttle: 0.0, brake: 0.0 });
+        assert_eq!(controls(5), Controls { command: GearCommand::Hold(-1), throttle: 0.4, brake: 0.0 });
+        assert_eq!(controls(6), Controls { command: GearCommand::Hold(-1), throttle: 0.0, brake: 1.0 });
+        assert_eq!(controls(7), Controls { command: GearCommand::Hold(0), throttle: 0.0, brake: 0.0 });
+        let i = controls(5).input();
+        assert_eq!((i.steer, i.gas, i.brake, i.clutch, i.buttons, i.pov), (0.0, 0.4, 0.0, 0.0, 0, None));
+    }
+
+    #[test]
+    fn step_a_ends_at_20_kmh_and_needs_gear_1() {
+        let mut p = started();
+        let out = p.tick(&sample(4, 5.0, 1, 2000.0), None);
+        assert_eq!(out.controls.map(|c| c.command), Some(GearCommand::Hold(1)));
+        assert!(out.lines.is_empty());
+        let out = p.tick(&sample(3000, 20.4, 1, 3500.0), None);
+        assert_eq!(out.lines.first().map(String::as_str), Some("autotest: step a PASS (gear 1, 0.0 -> 20.4 km/h in 3.00 s, rpm peak 3500)"));
+        assert_eq!(out.lines.get(1).map(String::as_str), Some("autotest: step b: 2nd, throttle 0.5 for 2 s (or until 35 km/h)"));
+        assert_eq!(out.controls.map(|c| c.command), Some(GearCommand::Hold(2)));
+        // Shown in 2nd at 20 km/h: a FAIL, the test goes on.
+        let (lines, _) = run(Sim { wrong_first: true, ..Sim::new() });
+        assert!(step_line(&lines, 'a').contains(" FAIL (gear 2,"), "{lines:#?}");
+        assert!(step_line(&lines, 'b').contains(" PASS ("));
+    }
+
+    #[test]
+    fn step_b_lasts_2_s_or_until_35_kmh() {
+        let mut p = started();
+        p.tick(&sample(1000, 20.0, 1, 3000.0), None);
+        let out = p.tick(&sample(1100, 21.0, 2, 2500.0), None);
+        assert!(out.lines.is_empty(), "{out:?}");
+        let out = p.tick(&sample(2999, 30.0, 2, 3000.0), None);
+        assert!(out.lines.is_empty());
+        let out = p.tick(&sample(3000, 31.0, 2, 3000.0), None);
+        assert!(out.lines.first().is_some_and(|l| l.starts_with("autotest: step b PASS (gear 2 (2 shown after 100 ms), 20.0 -> 31.0 km/h")), "{out:?}");
+        assert_eq!(out.controls, Some(controls(2)));
+        // 35 km/h ends it early.
+        let mut p = started();
+        p.tick(&sample(1000, 20.0, 1, 3000.0), None);
+        let out = p.tick(&sample(1500, 35.5, 2, 3000.0), None);
+        assert!(out.lines.first().is_some_and(|l| l.starts_with("autotest: step b PASS")), "{out:?}");
+    }
+
+    #[test]
+    fn step_c_fails_when_the_car_backs_up() {
+        let (lines, _) = run(Sim { reverse_on_brake: true, ..Sim::new() });
+        assert!(step_line(&lines, 'c').contains(" FAIL ("), "{lines:#?}");
+        assert!(step_line(&lines, 'c').contains("lowest -1.00 km/h"), "{}", step_line(&lines, 'c'));
+    }
+
+    #[test]
+    fn step_c_waits_for_the_stop_then_holds_1_5_s() {
+        let mut p = started();
+        p.tick(&sample(1000, 20.0, 1, 3000.0), None);
+        p.tick(&sample(3000, 30.0, 2, 3000.0), None); // b done
+        assert!(p.tick(&sample(3500, 10.0, 2, 1500.0), None).lines.is_empty());
+        assert!(p.tick(&sample(4000, 0.2, 2, 800.0), None).lines.is_empty(), "stopped at 4.0 s");
+        assert!(p.tick(&sample(5499, 0.0, 2, 800.0), None).lines.is_empty());
+        let out = p.tick(&sample(5500, -0.3, 2, 800.0), None);
+        assert_eq!(
+            out.lines.first().map(String::as_str),
+            Some("autotest: step c PASS (stopped from 30.0 km/h in 1.00 s, held 1.5 s; lowest -0.30 km/h, gear 2)")
+        );
+        assert_eq!(out.controls, Some(controls(3)));
+    }
+
+    #[test]
+    fn step_d_needs_the_revs_to_rise() {
+        let (lines, _) = run(Sim { dead_revs: true, ..Sim::new() });
+        assert!(step_line(&lines, 'd').contains(" FAIL (rpm 800 -> peak 800"), "{lines:#?}");
+        let (lines, _) = run(Sim::new());
+        assert!(step_line(&lines, 'd').contains(" PASS (rpm 800 -> peak "), "{lines:#?}");
+    }
+
+    #[test]
+    fn first_never_engaging_times_out_step_a() {
+        let (lines, _) = run(Sim { no_first: true, ..Sim::new() });
+        // First never engages: step a never ends (no drive in N), so it is the step that times out.
+        assert!(step_line(&lines, 'a').contains(" FAIL (timeout after 8.0 s"), "{lines:#?}");
+        assert!(lines.iter().any(|l| l == "autotest: ABORT during step a: the step timed out; inputs released, normal control restored"));
+        assert_eq!(lines.last().map(String::as_str), Some("autotest: summary 0/8 PASS (failed: a; not run: b, c, d, e, f, g, h)"));
+    }
+
+    #[test]
+    fn step_f_fails_on_r_1_flapping() {
+        let (lines, _) = run(Sim { flap: true, ..Sim::new() });
+        let f = step_line(&lines, 'f');
+        assert!(f.contains(" FAIL ("), "{lines:#?}");
+        assert!(!f.contains(" 0 gear change(s) after R"), "{f}");
+    }
+
+    #[test]
+    fn step_g_fails_on_a_forward_lurch() {
+        let (lines, _) = run(Sim { lurch: true, ..Sim::new() });
+        assert!(step_line(&lines, 'g').contains(" FAIL ("), "{lines:#?}");
+        assert!(step_line(&lines, 'g').contains("highest +2.00 km/h"), "{}", step_line(&lines, 'g'));
+        assert!(lines.last().is_some_and(|l| l.starts_with("autotest: summary 7/8 PASS (failed: g)")), "{lines:#?}");
+    }
+
+    #[test]
+    fn step_h_needs_neutral_shown_then_lets_go() {
+        let mut p = started();
+        // Straight to h, through the private state: every earlier step done.
+        if let Some(r) = p.run.as_mut() {
+            r.step = 7;
+            r.passed = 7;
+            r.track = Track::new(0, 0.0, 800.0, Some(-1));
+        }
+        let out = p.tick(&sample(100, 0.0, -1, 800.0), None);
+        assert_eq!(out.controls, Some(controls(7)));
+        let out = p.tick(&sample(500, 0.0, -1, 800.0), None);
+        assert_eq!(out.lines.first().map(String::as_str), Some("autotest: step h FAIL (gear R)"));
+        assert_eq!(out.lines.last().map(String::as_str), Some("autotest: summary 7/8 PASS (failed: h)"));
+        assert_eq!(out.controls, None);
+        assert!(!p.active());
+        // Not running: nothing.
+        assert_eq!(p.tick(&sample(600, 0.0, 0, 800.0), None), Out::default());
+    }
+
+    #[test]
+    fn a_step_times_out_after_8_s_and_stops_the_test() {
+        let mut p = started();
+        assert!(p.tick(&sample(7996, 10.0, 1, 2000.0), None).controls.is_some());
+        let out = p.tick(&sample(8000, 10.0, 1, 2000.0), None);
+        assert_eq!(out.controls, None);
+        assert_eq!(
+            out.lines.first().map(String::as_str),
+            Some("autotest: step a FAIL (timeout after 8.0 s: 0.0 -> 10.0 km/h, gear 1, rpm peak 2000)")
+        );
+        assert!(!p.active());
+        let (lines, _) = run(Sim { no_drive: true, ..Sim::new() });
+        assert!(step_line(&lines, 'a').contains("timeout"));
+    }
+
+    fn aborted_by(s: Sample, touched: Option<&str>, reason: &str) {
+        let mut p = started();
+        p.tick(&sample(4, 1.0, 1, 900.0), None);
+        let out = p.tick(&s, touched);
+        assert_eq!(out.controls, None, "{reason}");
+        assert!(!p.active(), "{reason}");
+        let first = out.lines.first().cloned().unwrap_or_default();
+        assert!(first.starts_with("autotest: ABORT during step a: "), "{first}");
+        assert!(first.contains(reason), "{first} should say {reason}");
+        assert!(first.ends_with("; inputs released, normal control restored"), "{first}");
+        assert_eq!(
+            out.lines.get(1).map(String::as_str),
+            Some("autotest: summary 0/8 PASS (not run: a, b, c, d, e, f, g, h)")
+        );
+    }
+
+    #[test]
+    fn any_danger_aborts_at_once() {
+        let ok = sample(8, 2.0, 1, 900.0);
+        aborted_by(ok, Some("pad 0: buttons 0x1000"), "input touched: pad 0: buttons 0x1000");
+        aborted_by(Sample { focused: false, ..ok }, None, "lost focus");
+        aborted_by(Sample { vehicle: None, ..ok }, None, "left the driver's seat");
+        aborted_by(Sample { vehicle: Some(VEH + 8), ..ok }, None, "left the driver's seat");
+        aborted_by(Sample { gear: None, ..ok }, None, "no longer taken over");
+        aborted_by(Sample { identity: (GB, 0), ..ok }, None, "link changed");
+        aborted_by(Sample { identity: (GB + 8, GB + 8), ..ok }, None, "link changed");
+        aborted_by(Sample { speed_kmh: Some(40.5), ..ok }, None, "40.5 km/h, over 40 km/h");
+        aborted_by(Sample { speed_kmh: Some(-41.0), ..ok }, None, "over 40 km/h");
+        aborted_by(Sample { speed_kmh: Some(f32::NAN), now_ms: 1100, ..ok }, None, "no speed reading for 1000 ms");
+        aborted_by(Sample { speed_kmh: None, now_ms: 1100, ..ok }, None, "no speed reading");
+        // A missing speed for less than a second is tolerated (the last one stands).
+        let mut p = started();
+        let out = p.tick(&Sample { speed_kmh: None, ..sample(900, 0.0, 1, 800.0) }, None);
+        assert!(p.active() && out.controls.is_some(), "{out:?}");
+    }
+
+    #[test]
+    fn the_summary_lists_failures_and_steps_not_run() {
+        let mut p = started();
+        p.tick(&sample(3000, 20.0, 2, 3000.0), None); // a FAIL (gear 2)
+        let out = p.tick(&Sample { focused: false, ..sample(3004, 20.0, 2, 3000.0) }, None);
+        assert_eq!(
+            out.lines.last().map(String::as_str),
+            Some("autotest: summary 0/8 PASS (failed: a; not run: b, c, d, e, f, g, h)")
+        );
+    }
+
+    #[test]
+    fn it_starts_only_when_everything_is_ready() {
+        let s = sample(0, 0.5, 1, 800.0);
+        let refused = |seat, s: Sample, input, touched: Option<&str>, why: &str| {
+            let mut p = Pilot::default();
+            let out = p.start(seat, &s, input, touched);
+            assert!(!p.active(), "{why}");
+            assert_eq!(out.controls, None);
+            assert_eq!(out.lines.len(), 1, "{out:?}");
+            assert!(out.lines[0].starts_with("autotest: refused: "), "{:?}", out.lines);
+            assert!(out.lines[0].contains(why), "{:?} should say {why}", out.lines);
+        };
+        refused(None, s, true, None, "not in a vehicle");
+        let mut v = car();
+        if let Some(v) = v.as_mut() {
+            v.driver = false;
+        }
+        refused(v, s, true, None, "not in the driver's seat");
+        let quad = Some(PlayerVehicle { ptr: VEH, handle: 7, driver: true, kind: VehicleKind::Quad });
+        refused(quad, s, true, None, "a Quad, not a car");
+        refused(car(), Sample { gear: None, ..s }, true, None, "not taken over");
+        refused(car(), Sample { identity: (0, 0), ..s }, true, None, "not taken over");
+        refused(car(), s, false, None, "no wheel input");
+        refused(car(), Sample { speed_kmh: None, ..s }, true, None, "no speed reading");
+        refused(car(), Sample { speed_kmh: Some(2.0), ..s }, true, None, "moving at 2.0 km/h");
+        refused(car(), Sample { speed_kmh: Some(-3.5), ..s }, true, None, "moving at -3.5 km/h");
+        refused(car(), Sample { speed_kmh: Some(f32::NAN), ..s }, true, None, "moving at NaN km/h");
+        refused(car(), s, true, Some("key 0x57"), "release every control first (key 0x57)");
+        refused(car(), Sample { focused: false, ..s }, true, None, "not focused");
+        // Ready: started, by the exact link or by the finder.
+        let mut p = Pilot::default();
+        let out = p.start(car(), &s, true, None);
+        assert!(p.active());
+        assert_eq!(out.controls, None);
+        assert_eq!(
+            out.lines,
+            [
+                "autotest: starting (vehicle 0x1000, gearbox 0xabc0 by exact link, 0.5 km/h, gear 1); steering held \
+                 centred, any input aborts",
+                "autotest: step a: 1st, throttle 0.5 until 20 km/h"
+            ]
+        );
+        // A second press while it runs starts nothing (the watch reports it as an abort).
+        assert_eq!(p.start(car(), &s, true, None), Out::default());
+        let mut p = Pilot::default();
+        let out = p.start(car(), &Sample { identity: (GB, 0), ..s }, true, None);
+        assert!(out.lines[0].contains("by throttle finder"), "{out:?}");
+        // The first tick drives step a.
+        assert_eq!(p.tick(&Sample { identity: (GB, 0), ..sample(4, 0.5, 1, 800.0) }, None).controls, Some(controls(0)));
+    }
+
+    #[test]
+    fn a_pad_in_use_is_told() {
+        assert_eq!(pad_touched(0, &PadOut::default()), None);
+        let rest = PadOut { lx: 3000, ly: -2500, rx: 7999, ry: -8000, lt: 30, rt: 12, buttons: 0 };
+        assert_eq!(pad_touched(1, &rest), None, "drift and resting triggers are not use");
+        assert_eq!(pad_touched(2, &PadOut { buttons: 0x1000, ..rest }).as_deref(), Some("pad 2: buttons 0x1000"));
+        assert_eq!(pad_touched(0, &PadOut { lt: 31, ..rest }).as_deref(), Some("pad 0: triggers LT 31 RT 12"));
+        assert_eq!(pad_touched(0, &PadOut { ly: -32768, ..rest }).as_deref(), Some("pad 0: left stick 3000 -32768"));
+        assert_eq!(pad_touched(3, &PadOut { rx: 8001, ..rest }).as_deref(), Some("pad 3: right stick 8001 -8000"));
+    }
+
+    #[test]
+    fn the_wheel_in_use_is_told_against_its_start() {
+        let base = WheelInput { steer: 0.02, gas: 0.0, brake: 0.0, clutch: 0.0, buttons: 1 << 8, pov: None };
+        assert_eq!(wheel_touched(&base, &base), None);
+        let near = WheelInput { steer: 0.06, gas: 0.1, brake: 0.05, ..base };
+        assert_eq!(wheel_touched(&base, &near), None, "the spring and pedal noise are not use");
+        assert!(wheel_touched(&base, &WheelInput { brake: 0.4, ..base }).is_some_and(|t| t.contains("brake 0.40")));
+        assert!(wheel_touched(&base, &WheelInput { clutch: 1.0, ..base }).is_some());
+        assert!(wheel_touched(&base, &WheelInput { steer: -0.04, ..base }).is_some_and(|t| t.contains("wheel turned")));
+        assert_eq!(wheel_touched(&base, &WheelInput { buttons: 1 << 8 | 1, ..base }).as_deref(), Some("wheel buttons 0x1"));
+        assert_eq!(wheel_touched(&base, &WheelInput { buttons: 0, ..base }).as_deref(), Some("wheel buttons 0x100"));
+        assert_eq!(wheel_touched(&base, &WheelInput { pov: Some(9000), ..base }).as_deref(), Some("wheel hat"));
+        let nan = WheelInput { steer: f32::NAN, gas: f32::NAN, ..base };
+        assert_eq!(wheel_touched(&base, &nan), None, "never panics on NaN");
+        // A pedal held at the start is still use (refused).
+        let held = WheelInput { brake: 0.8, ..base };
+        assert!(wheel_touched(&held, &held).is_some());
+    }
+
+    #[test]
+    fn any_key_but_the_trigger_is_told() {
+        const DELETE: u8 = 0x2E;
+        assert_eq!(first_key(DELETE, &|_| false), None);
+        assert_eq!(first_key(DELETE, &|vk| vk == 0x2E), None, "the trigger key itself");
+        assert_eq!(first_key(DELETE, &|vk| vk == 0x2E || vk == 0x57), Some(0x57));
+        assert_eq!(first_key(DELETE, &|vk| vk == 0x01), Some(0x01), "mouse buttons too");
+        assert_eq!(first_key(DELETE, &|vk| vk == 0xFE), Some(0xFE));
+        assert_eq!(first_key(DELETE, &|vk| vk == 0xFF || vk == 0), None, "only 1..=254");
+    }
+
+    #[test]
+    fn the_trigger_counts_presses_not_holds() {
+        let mut e = Edge::default();
+        assert!(!e.update(false));
+        assert!(e.update(true));
+        assert!(!e.update(true), "held: one press");
+        assert!(!e.update(false));
+        assert!(e.update(true), "pressed again");
+    }
+}

@@ -57,6 +57,10 @@ pub struct Settings {
     pub fake_mode_key: u8,
     /// Leave VODKA reading pads through SDL3 (DualShock/DualSense support); the wheel then cannot reach the game.
     pub keep_sdl: bool,
+    /// The test pilot (development): `autotest_key` drives a short scripted test and logs PASS/FAIL per step.
+    pub autotest: bool,
+    /// The key (Windows virtual-key code) that starts the test pilot.
+    pub autotest_key: u8,
 }
 
 const fn am(axis: Axis) -> AxisMap {
@@ -94,6 +98,8 @@ fn builtin() -> Settings {
         fake_wheel: false,
         fake_mode_key: VK_INSERT,
         keep_sdl: false,
+        autotest: false,
+        autotest_key: VK_DELETE,
     }
 }
 
@@ -201,15 +207,19 @@ fn parse_buttons(v: &str) -> Result<Vec<(u8, u16)>, String> {
 
 /// Windows virtual-key code of Insert, the fake wheel's default gear-mode key.
 pub const VK_INSERT: u8 = 0x2D;
+/// Windows virtual-key code of Delete, the test pilot's default key: bound by none of VODKA (F5-F10, `[`, `]`;
+/// Delete only clears a binding inside its rebind menu), Kerosene under VODKA (F2, F3, F4, F11, F12; Home, End,
+/// F1, F5, F8 on other runtimes) or ViceHook (`~`, Insert). F7, suggested first, is VODKA's first-person view.
+pub const VK_DELETE: u8 = 0x2E;
 
-/// A key name for `fake_mode_key`: its Windows virtual-key code.
+/// A key name for `fake_mode_key` and `autotest_key`: its Windows virtual-key code.
 fn parse_key(v: &str) -> Result<u8, String> {
     let name = v.to_ascii_lowercase();
     let vk = match name.as_str() {
         "insert" => VK_INSERT,
         "home" => 0x24,
         "end" => 0x23,
-        "delete" => 0x2E,
+        "delete" => VK_DELETE,
         "pause" => 0x13,
         _ => match name.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
             Some(n @ 1..=12) => 0x70 + n - 1,
@@ -501,6 +511,24 @@ mod tests {
             let (s, w) = Settings::parse(&format!("fake_mode_key = {bad}"));
             assert_eq!((s.fake_mode_key, w.len()), (VK_INSERT, 1), "{bad:?} keeps the default with a warning");
         }
+    }
+
+    #[test]
+    fn autotest_is_off_by_default_and_its_key_parses_like_fake_mode_key() {
+        let d = Settings::default();
+        assert!(!d.autotest, "the test pilot is off unless the ini turns it on");
+        assert_eq!(d.autotest_key, VK_DELETE, "Delete: no VODKA, Kerosene or ViceHook binding");
+        assert_ne!(d.autotest_key, 0x76, "not F7 (VODKA's first-person view)");
+        assert_ne!(d.autotest_key, d.fake_mode_key);
+        let (s, w) = Settings::parse("autotest = 1\nautotest_key = F1");
+        assert!(w.is_empty(), "{w:?}");
+        assert!(s.autotest);
+        assert_eq!(s.autotest_key, 0x70);
+        for (name, vk) in [("Home", 0x24), ("pause", 0x13), ("END", 0x23), ("Insert", 0x2D), ("f12", 0x7B)] {
+            assert_eq!(Settings::parse(&format!("autotest_key = {name}")).0.autotest_key, vk, "{name}");
+        }
+        let (s, w) = Settings::parse("autotest_key = Space\nautotest = maybe");
+        assert_eq!((s.autotest_key, s.autotest, w.len()), (VK_DELETE, false, 2));
     }
 
     #[test]

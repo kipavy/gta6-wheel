@@ -2,6 +2,7 @@
 //!
 //! DllMain only spawns the runtime thread ([`runtime::run`]); everything else happens there.
 
+mod autotest;
 mod drive;
 mod fakewheel;
 mod iat;
