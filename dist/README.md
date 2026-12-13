@@ -42,7 +42,8 @@ reste d'origine. À l'arrêt, la voiture reste contrôlée tant que vous êtes a
 Mettez `probe = 1` dans la section `[debug]` du `.ini`, lancez le jeu, puis bougez chaque commande l'une après l'autre,
 en attendant 2 secondes entre deux : volant de butée à butée, chaque pédale à fond, chaque position du levier
 (R, 1 à 6), les deux palettes, chaque bouton. Envoyez ensuite `gta6_wheel.log`. (`probe_env = 1` est un journal
-d'environnement réservé au développement.)
+d'environnement réservé au développement.) La voiture reste au point mort dans cette version, c'est normal ; ne
+cherchez pas à rouler.
 
 ## Réglages (`gta6_wheel.ini`)
 
@@ -148,7 +149,8 @@ folder).
 
 Set `probe = 1` in the `[debug]` section of the ini and start the game. Then move each control one at a time, waiting 2
 seconds between each: wheel lock to lock, each pedal fully, each shifter position (R, 1 to 6), both paddles, each
-button. Send `gta6_wheel.log` back. (`probe_env = 1` is a developer environment log.)
+button. Send `gta6_wheel.log` back. (`probe_env = 1` is a developer environment log.) The car stays in neutral in this
+build; that's expected, don't try to drive.
 
 ## Settings (`gta6_wheel.ini`)
 

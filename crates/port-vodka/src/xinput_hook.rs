@@ -588,7 +588,7 @@ pub fn install() -> Result<(), String> {
     Ok(())
 }
 
-//// One check of a hooked slot: what the watch decides with the `XInputGetState` call counter (the game polls it all
+/// One check of a hooked slot: what the watch decides with the `XInputGetState` call counter (the game polls it all
 /// the time; `XInputSetState` follows the same verdict, it has no steady caller), re-patching when it says so, and
 /// the lines for state changes only.
 fn check_slot(hook: &Hook, watch: &Mutex<StealWatch>, ours: usize, name: &str, focused: bool) {

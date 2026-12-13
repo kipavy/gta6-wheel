@@ -11,7 +11,8 @@ défaut de la version), lance le jeu.
 
 1. Copie `gta6_wheel.dll` dans `VODKA\mods`, lance le jeu une fois, quitte. Ouvre `gta6_wheel.ini`, mets `probe = 1`
    dans la section `[debug]`, enregistre.
-2. Lance le jeu, charge une partie, monte dans une voiture (tu n'as pas besoin de conduire).
+2. Lance le jeu, charge une partie, monte dans une voiture (tu n'as pas besoin de conduire). La voiture reste au point
+   mort dans cette version, c'est normal ; ne cherche pas à rouler.
 3. Fais chaque geste **un à la fois, en attendant 2 secondes entre deux** :
    - volant de butée gauche à butée droite, lentement, deux fois ;
    - chaque pédale à fond, puis relâchée : accélérateur, frein, embrayage ;
