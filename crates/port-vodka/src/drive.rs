@@ -185,7 +185,7 @@ pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
     // In reverse the throttle is the game's LT: the finder has no trigger to compare.
     let finder_rt = if gear.is_some_and(|g| g < 0) { f32::NAN } else { gas };
     // Not driving (both modes): a neutral virtual pad; the real pad and keyboard reach the game untouched.
-    // The fake wheel's stick is the real pad's: never remapped by a lock.
+    // The fake wheel (pad stick) keeps the phase-1 mapping: never remapped by a lock.
     let steer = d.steer.filter(|_| d.fake_real.is_none());
     let mut pad = to_pad(d.input, d.s, d.in_car, d.out.consumed, steer);
     if d.in_car {
@@ -524,9 +524,10 @@ mod tests {
         // Phase 1 (steer_lock_deg 225): 131.25 deg is past half of it.
         let phase1 = tick(None, None);
         assert_ne!(phase1, tick(v, None));
-        // Fake wheel: the real pad's stick, whatever the lock.
+        // Fake wheel: the phase-1 mapping of its stick, whatever the lock.
         let real = PadOut { lx: -1234, ..PadOut::default() };
-        assert_eq!(tick(v, Some(real)), -1234);
+        assert_eq!(tick(v, Some(real)), phase1);
+        assert_eq!(tick(None, Some(real)), phase1);
     }
 
     #[test]
