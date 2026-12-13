@@ -31,7 +31,8 @@ trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul f
 Le mod reconnaît votre voiture dès que vous montez dedans : il suit le lien exact entre le véhicule et sa boîte de
 vitesses dans la mémoire du jeu (rien à faire, aucune autre voiture n'est touchée). Repli, seulement si ce lien échoue
 (autre version du jeu) : la voiture est reconnue à son accélérateur après un instant de gaz partiel ; d'ici là elle
-reste d'origine.
+reste d'origine. À l'arrêt, la voiture reste contrôlée tant que vous êtes au volant : le jeu met sa boîte en veille
+(le journal dit `car parked`), elle reprend dès que la voiture repart (`car awake`).
 
 **Désinstallation** : supprimez `gta6_wheel.dll` et `gta6_wheel.ini` (et `gta6_wheel.log`, ainsi que le dossier vide
 `gta6_wheel_nosdl`).
@@ -136,7 +137,9 @@ with clutch, paddles, force feedback. One file to copy.
 
 The mod recognises your car the moment you get in: it follows the exact link from the vehicle to its gearbox in the
 game's memory (nothing to do, no other car is ever touched). Fallback, only if that link fails (another game build):
-the car is recognised by its throttle after a moment of part throttle; until then it is stock.
+the car is recognised by its throttle after a moment of part throttle; until then it is stock. A stopped car stays
+controlled while you are at the wheel: the game puts its gearbox to sleep (the log says `car parked`), and it picks up
+again as soon as the car moves (`car awake`).
 
 **Uninstall**: delete `gta6_wheel.dll` and `gta6_wheel.ini` (plus `gta6_wheel.log` and the empty `gta6_wheel_nosdl`
 folder).

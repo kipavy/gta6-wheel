@@ -799,6 +799,13 @@ fn drivetrain_of(m: &Mem, base: u64, veh: u64, handle: u32) -> Result<Drivetrain
 
 /// The link's state on the poller: what to publish for the vehicle the wheel drives, and what to log (once per
 /// vehicle: the exact link, or why there is none; again if its gearbox changes or the link is lost).
+///
+/// Once walked, the link is kept for that vehicle (pointer and full handle) while the walk fails, as long as the
+/// kept gearbox's handling pointer still reads the same (run 6: the drivetrain pointer S read null 0.45 s after
+/// getting in while the same gearbox kept updating and being commanded). The hook checks that handling pointer
+/// again at each update, so a gearbox freed and reused is never commanded. Dropped when the vehicle or its handle
+/// changes (the seat poller publishes 0 off the driver's seat) or the handling no longer matches; a later walk
+/// that yields another gearbox for the same vehicle replaces it.
 #[derive(Debug, Default)]
 pub(crate) struct LinkTrack {
     vehicle: u64,
@@ -807,19 +814,24 @@ pub(crate) struct LinkTrack {
     told: u64,
     told_none: bool,
     told_lost: bool,
+    /// The link kept for this vehicle: gearbox, its handling pointer, gearless.
+    kept: Option<(u64, u64, bool)>,
+    /// The gearbox whose "kept while the walk fails" line was told.
+    told_kept: u64,
     /// The published gearbox's handling pointer (0 with none).
     pub(crate) handling: u64,
 }
 
 impl LinkTrack {
-    /// One poll for the vehicle the wheel drives (0: none) and its handle; `look` walks the chain. Returns the
-    /// gearbox to publish (0: none), whether it is gearless, and a line to log.
+    /// One poll for the vehicle the wheel drives (0: none) and its handle; `look` walks the chain, `handling_of`
+    /// reads a gearbox's handling pointer (guarded; only for a kept link while the walk fails). Returns the gearbox
+    /// to publish (0: none), whether it is gearless, and a line to log.
     pub(crate) fn feed(
         &mut self,
         vehicle: u64,
         handle: u32,
         look: impl FnOnce() -> Result<Drivetrain, LinkMiss>,
-        _handling_of: impl FnOnce(u64) -> Option<u64>,
+        handling_of: impl FnOnce(u64) -> Option<u64>,
     ) -> (u64, bool, Option<String>) {
         if (vehicle, handle) != (self.vehicle, self.handle) {
             *self = LinkTrack { vehicle, handle, ..LinkTrack::default() };
@@ -829,26 +841,74 @@ impl LinkTrack {
         }
         match look() {
             Ok(d) => {
-                let line = (self.told != d.gearbox).then(|| {
+                let switched = self.kept.filter(|k| k.0 != d.gearbox).map(|k| k.0);
+                let line = if let Some(was) = switched {
                     self.told = d.gearbox;
-                    format!(
-                        "link: vehicle {vehicle:#x} handle {handle:#x} → drivetrain {:#x} gearbox {:#x} (exact); \
-                         engine {:#x}, component 0x32 at {:#x}{}",
-                        d.sim,
+                    Some(format!(
+                        "link: vehicle {vehicle:#x} handle {handle:#x} now links to gearbox {:#x} (was {was:#x}): \
+                         switched; drivetrain {:#x}{}",
                         d.gearbox,
-                        d.engine,
-                        d.comp,
-                        if d.electric {
-                            "; electric (no gearbox): steering and pedals only, no gears"
-                        } else {
-                            "; taken over at its first update"
-                        }
-                    )
-                });
+                        d.sim,
+                        if d.electric { ", electric (no gearbox)" } else { "" }
+                    ))
+                } else {
+                    (self.told != d.gearbox).then(|| {
+                        self.told = d.gearbox;
+                        format!(
+                            "link: vehicle {vehicle:#x} handle {handle:#x} → drivetrain {:#x} gearbox {:#x} (exact); \
+                             engine {:#x}, component 0x32 at {:#x}{}",
+                            d.sim,
+                            d.gearbox,
+                            d.engine,
+                            d.comp,
+                            if d.electric {
+                                "; electric (no gearbox): steering and pedals only, no gears"
+                            } else {
+                                "; taken over at its first update"
+                            }
+                        )
+                    })
+                };
+                self.kept = Some((d.gearbox, d.handling, d.electric));
                 self.handling = d.handling;
                 (d.gearbox, d.electric, line)
             }
             Err(miss) => {
+                if let Some((gearbox, handling, electric)) = self.kept {
+                    let now = handling_of(gearbox);
+                    if now == Some(handling) {
+                        // Kept: the same gearbox, its handling unchanged (told once per gearbox).
+                        let line = (std::mem::replace(&mut self.told_kept, gearbox) != gearbox).then(|| {
+                            if miss == LinkMiss::Sim(0) {
+                                format!(
+                                    "link: drivetrain pointer cleared, keeping gearbox {gearbox:#x} (handling still \
+                                     matches)"
+                                )
+                            } else {
+                                format!(
+                                    "link: the walk failed ({}), keeping gearbox {gearbox:#x} (handling still matches)",
+                                    miss.reason()
+                                )
+                            }
+                        });
+                        self.handling = handling;
+                        return (gearbox, electric, line);
+                    }
+                    // The handling changed or is unreadable: the gearbox is not the vehicle's any more.
+                    self.kept = None;
+                    self.told_lost = true;
+                    self.handling = 0;
+                    return (
+                        0,
+                        false,
+                        Some(format!(
+                            "link: lost for this vehicle ({}; gearbox {gearbox:#x} handling now {}, was {handling:#x}); \
+                             the throttle finder stands in until it is back",
+                            miss.reason(),
+                            now.map_or("unreadable".to_owned(), |h| format!("{h:#x}"))
+                        )),
+                    );
+                }
                 // Never a stale gearbox: nothing published until the walk succeeds again.
                 let line = if self.told == 0 {
                     (!std::mem::replace(&mut self.told_none, true)).then(|| {

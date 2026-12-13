@@ -72,6 +72,8 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
   its own gearbox in the game's memory (an exact link, nothing to do, no other car is ever touched). Fallback, only
   if that link fails (another game build): your car is recognised by its throttle, after about a quarter second of
   part throttle (or, with a pad, RT pressed fully and let go a few times).
+  A parked car stays controlled while you stay at the wheel: the game stops updating its gearbox (`car parked`), and
+  it picks up again as soon as the car moves (`car awake`); the test pilot can start then too.
 - No in-game menu.
 
 ### Next: phase 1.5 (in this order)

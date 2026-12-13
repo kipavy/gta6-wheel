@@ -359,9 +359,10 @@ impl Pilot {
         }
         let refusal = match seat {
             _ if !s.focused => Some("the game window is not focused".to_owned()),
-            None => Some("not in a vehicle".to_owned()),
-            Some(v) if !v.driver => Some("not in the driver's seat".to_owned()),
-            Some(v) if v.kind != VehicleKind::Car => Some(format!("a {:?}, not a car", v.kind)),
+            // Told on foot and on bikes too (run 6: nothing was logged on a bike), before any car check.
+            None => Some("not driving a car (on foot)".to_owned()),
+            Some(v) if !v.driver => Some(format!("not driving a car (passenger of a {:?})", v.kind)),
+            Some(v) if v.kind != VehicleKind::Car => Some(format!("not driving a car ({:?})", v.kind)),
             Some(_) if s.gear.is_none() || s.identity.0 == 0 => {
                 Some("the car's gearbox is not taken over (electric car, or not found yet)".to_owned())
             }

@@ -93,7 +93,8 @@ const DRIVE_NONE: i32 = 3;
 /// (a "money shift"); up to it the car lands at or past the top and the
 /// game's own limiter and engine braking take it from there.
 const OVER_REV: f32 = 1.15;
-/// The player's car counts as gone when its gearbox was not updated for this long (ms): only that, or the player
+/// Without the exact link, the player's car counts as gone when its gearbox was not updated for this long (ms) (with
+/// the link it is parked, asleep: see [`presence`]): only that, or the player
 /// leaving its driver's seat, loses it (run 4: a shorter or throttle-based loss dropped it while driving).
 const LOST_MS: u64 = 1000;
 /// Sequential shifts kept while no car takes them.
@@ -204,8 +205,11 @@ impl Lost {
 }
 
 /// Whether the acquired gearbox (`gearbox`, acquired in `car_vehicle`, last updated at `seen`) is the player's car
-/// at `now` while the player drives `vehicle` (0: not driving a car or quad).
-fn presence(vehicle: u64, car_vehicle: u64, gearbox: u64, seen: u64, now: u64, _linked: bool) -> Result<bool, Lost> {
+/// at `now` while the player drives `vehicle` (0: not driving a car or quad); `linked`: it is the vehicle's exact
+/// link (kept by the poller for this vehicle and handle, its handling checked). Ok(true): asleep — a linked
+/// gearbox not updated for [`LOST_MS`] (run 6: a stopped car's gearbox stops updating until it moves again) stays
+/// the player's car. Only without the link (the throttle finder) does the 1 s rule lose it.
+fn presence(vehicle: u64, car_vehicle: u64, gearbox: u64, seen: u64, now: u64, linked: bool) -> Result<bool, Lost> {
     if vehicle == 0 {
         return Err(Lost::NotDriving);
     }
@@ -214,38 +218,67 @@ fn presence(vehicle: u64, car_vehicle: u64, gearbox: u64, seen: u64, now: u64, _
     }
     let age = now.saturating_sub(seen);
     if age >= LOST_MS {
-        return Err(Lost::Stale(age));
+        return if linked { Ok(true) } else { Err(Lost::Stale(age)) };
     }
     Ok(false)
 }
 
-/// The `car parked` / `car awake` lines for a linked car whose gearbox stops and resumes updating.
+/// The `car parked` / `car awake` lines for a linked car whose gearbox stops and resumes updating: a parked line
+/// at most every [`NAP_TELL_MS`], and an awake line only after a told parked one.
 #[derive(Debug, Default)]
 struct Nap {
     asleep: bool,
+    /// This nap's parked line was told.
     told: bool,
     last_told: Option<u64>,
 }
+
+/// At most one `car parked` line this often (ms): stop-and-go traffic stays quiet.
+const NAP_TELL_MS: u64 = 10_000;
 
 impl Nap {
     const fn new() -> Self {
         Nap { asleep: false, told: false, last_told: None }
     }
 
-    fn sleep(&mut self, _now: u64) -> Option<String> {
-        None
+    /// The car is seen asleep at `now`.
+    fn sleep(&mut self, now: u64) -> Option<String> {
+        if std::mem::replace(&mut self.asleep, true) {
+            return None;
+        }
+        self.told = self.last_told.is_none_or(|t| now.saturating_sub(t) >= NAP_TELL_MS);
+        if !self.told {
+            return None;
+        }
+        self.last_told = Some(now);
+        Some("car parked (gearbox asleep)".to_owned())
     }
 
+    /// Its gearbox updated again.
     fn wake(&mut self, _now: u64) -> Option<String> {
-        None
+        if !std::mem::replace(&mut self.asleep, false) {
+            return None;
+        }
+        std::mem::take(&mut self.told).then(|| "car awake".to_owned())
     }
 
-    fn reset(&mut self) {}
+    /// The car is gone (lost): nothing pending.
+    fn reset(&mut self) {
+        self.asleep = false;
+        self.told = false;
+    }
 }
 
-/// Whether a claimed update makes `gearbox` newly the player's car (`car found`, the driver's state reset).
+/// The parked state of the player's car (runtime thread and hook; locked only on a change, see [`ASLEEP`]).
+static NAP: Mutex<Nap> = Mutex::new(Nap::new());
+/// The player's (linked) car is asleep: the hook's cheap check before it locks [`NAP`].
+static ASLEEP: AtomicBool = AtomicBool::new(false);
+
+/// Whether a claimed update makes `gearbox` newly the player's car (`car found`, the driver's state reset):
+/// acquired, confirmed, another gearbox, or (the finder's path only) back after [`LOST_MS`]. The exact link's
+/// gearbox resuming is the same car waking up: nothing is reset.
 fn is_found(verdict: &Verdict, previous: u64, gearbox: u64, resumed: bool) -> bool {
-    verdict.acquired || verdict.confirmed || previous != gearbox || resumed
+    verdict.acquired || verdict.confirmed || previous != gearbox || (resumed && verdict.how != How::Link)
 }
 
 /// What [`claim`] tells the hook about the player's car.
@@ -299,19 +332,37 @@ pub fn gearbox_identity() -> (u64, u64) {
 }
 
 /// The player's car: its acquired gearbox, while the player is the seated driver of that vehicle and the gearbox
-/// was updated less than [`LOST_MS`] ago. `refused` is true once per refusal.
+/// was updated less than [`LOST_MS`] ago, or, when it is the vehicle's exact link, asleep (a parked car: the last
+/// state, at speed 0; commands resume at its next update). `refused` is true once per refusal.
 pub fn player_car() -> Option<CarState> {
     let now = ms();
+    // The vehicle first, then the link (the poller clears the link before it publishes another vehicle).
     let vehicle = crate::player::wheel_vehicle();
-    let present =
-        presence(vehicle, PLAYER_VEHICLE.load(Relaxed), PLAYER.load(Relaxed), PLAYER_SEEN.load(Relaxed), now, false);
-    if let Err(lost) = present {
-        if PRESENT.swap(false, Relaxed) {
-            log::line(format!("car lost: {}", lost.reason()));
+    let gearbox = PLAYER.load(Relaxed);
+    let linked = vehicle != 0 && gearbox != 0 && crate::player::player_gearbox() == gearbox;
+    let present = presence(vehicle, PLAYER_VEHICLE.load(Relaxed), gearbox, PLAYER_SEEN.load(Relaxed), now, linked);
+    let asleep = match present {
+        Err(lost) => {
+            if PRESENT.swap(false, Relaxed) {
+                log::line(format!("car lost: {}", lost.reason()));
+            }
+            if ASLEEP.swap(false, SeqCst) {
+                NAP.lock().unwrap_or_else(PoisonError::into_inner).reset();
+            }
+            return None;
         }
-        return None;
+        Ok(asleep) => asleep,
+    };
+    if asleep && !ASLEEP.swap(true, SeqCst) {
+        if let Some(line) = NAP.lock().unwrap_or_else(PoisonError::into_inner).sleep(now) {
+            log::line(line);
+        }
     }
-    let speed = decayed(f32::from_bits(SPEED.load(Relaxed)), now.saturating_sub(SPEED_AT.load(Relaxed)));
+    let speed = if asleep {
+        0.0
+    } else {
+        decayed(f32::from_bits(SPEED.load(Relaxed)), now.saturating_sub(SPEED_AT.load(Relaxed)))
+    };
     Some(CarState {
         rpm: f32::from_bits(CAR_RPM.load(Relaxed)),
         top_rpm: f32::from_bits(CAR_TOP.load(Relaxed)),
@@ -1139,19 +1190,48 @@ struct UpdateOut {
 }
 
 /// The per-update work on the player's (sane) gearbox at `now`: the speed estimate, the plan, the hold watch.
+///
+/// Run 6: the game updates the player's gearbox several times per frame (~126/s, ~4 within 4 ms, from the same
+/// caller), so nothing here counts updates. The estimate is time-stamped and decayed by time; a sequential shift is
+/// consumed once (`plan` takes the pending count); an over-rev refusal is decided once per target (then neutral
+/// until the command changes); the hold watch counts the game's moves off a held gear (an engaged-gear change, not
+/// an update) in a time window. Repeating an update with the same inputs decides the same.
 #[allow(clippy::too_many_arguments)]
 fn per_update(
-    _b: &Box_,
-    _ratios: &[f32],
-    _idle: f32,
-    _redline: f32,
-    _revs_now: f32,
-    _now: u64,
-    _d: &mut Driver,
-    _memo: &mut SpeedMemo,
-    _watch: &mut HoldWatch,
+    b: &Box_,
+    ratios: &[f32],
+    idle: f32,
+    redline: f32,
+    revs_now: f32,
+    now: u64,
+    d: &mut Driver,
+    memo: &mut SpeedMemo,
+    watch: &mut HoldWatch,
 ) -> UpdateOut {
-    UpdateOut::default()
+    // The over-rev check uses the road-speed estimate (as of the last updates, decayed while not engaged), not
+    // the engine's revs now (free with the clutch out or in neutral). Unknown (NaN) since the car was found until
+    // an update can give one: seeded now unless the clutch is in.
+    let est = estimate(b, ratios, idle, redline, revs_now);
+    if memo.speed.is_nan() && !d.clutch {
+        if let Some((f, at_idle)) = est {
+            *memo = SpeedMemo { speed: f, at: now, idle: at_idle };
+        }
+    }
+    let speed = (!memo.speed.is_nan()).then(|| decayed(memo.speed, now.saturating_sub(memo.at)));
+    d.speed_known = speed.is_some();
+    let p = plan(b, d, |g| speed.and_then(|s| revs_at_speed(ratios, s, g)));
+    let hold_target = match d.cmd {
+        GearCommand::Hold(_) if !p.neutral => Some(d.held),
+        _ => None,
+    };
+    let flips = watch.see(hold_target, b.engaged, now);
+    // Engaged in a gear, not shifting, drive in: the revs give the road speed.
+    if !p.cut {
+        if let Some((f, at_idle)) = est {
+            *memo = SpeedMemo { speed: f, at: now, idle: at_idle };
+        }
+    }
+    UpdateOut { plan: p, hold_target, flips, gear: if p.neutral { 0 } else { b.shown() } }
 }
 
 /// Watches a held gear (H-pattern `Hold`) for the game moving off it on its own between our updates (run 3:
@@ -1598,6 +1678,12 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     let Some(Claim { found, resumed, previous, fresh }) = claim(&verdict, gb, vehicle, now) else {
         return;
     };
+    // A parked (linked) car moving again: the same car, nothing reset (one atomic load unless it was asleep).
+    if ASLEEP.load(SeqCst) && ASLEEP.swap(false, SeqCst) {
+        if let Some(line) = NAP.lock().unwrap_or_else(PoisonError::into_inner).wake(now) {
+            queue_log(line);
+        }
+    }
     if found || fresh {
         DRIVER.lock().unwrap_or_else(PoisonError::into_inner).found();
         LOGGED_GEAR.store(i32::MIN, Relaxed);
@@ -1651,32 +1737,25 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
         *r = unsafe { ((table + 4 * g as u64) as *const f32).read_unaligned() };
     }
     let ratios = &ratios[..gears];
-    // The over-rev check uses the road-speed estimate (as of the last updates, decayed while not engaged), not
-    // the engine's revs now (free with the clutch out or in neutral). Unknown (NaN) since the car was found until
-    // this update can give one: seeded now unless the clutch is in.
-    let est = estimate(&b, ratios, idle, redline, revs_now);
-    let (p, hold_target) = {
-        let mut d = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
-        if f32::from_bits(SPEED.load(Relaxed)).is_nan() && !d.clutch {
-            if let Some((f, at_idle)) = est {
-                SPEED.store(f.to_bits(), Relaxed);
-                SPEED_AT.store(now, Relaxed);
-                IDLE_SPEED.store(at_idle.to_bits(), Relaxed);
-            }
-        }
-        let last = f32::from_bits(SPEED.load(Relaxed));
-        let speed = (!last.is_nan()).then(|| decayed(last, now.saturating_sub(SPEED_AT.load(Relaxed))));
-        d.speed_known = speed.is_some();
-        let p = plan(&b, &mut d, |g| speed.and_then(|s| revs_at_speed(ratios, s, g)));
-        let hold_target = match d.cmd {
-            GearCommand::Hold(_) if !p.neutral => Some(d.held),
-            _ => None,
+    // The estimate, the plan and the hold watch: safe to run several times per frame (run 6: the player's gearbox
+    // updates ~126/s, ~4 per frame within 4 ms; see `per_update`).
+    let out = {
+        let mut memo = SpeedMemo {
+            speed: f32::from_bits(SPEED.load(Relaxed)),
+            at: SPEED_AT.load(Relaxed),
+            idle: f32::from_bits(IDLE_SPEED.load(Relaxed)),
         };
-        (p, hold_target)
+        let mut d = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut watch = HOLD_WATCH.lock().unwrap_or_else(PoisonError::into_inner);
+        let out = per_update(&b, ratios, idle, redline, revs_now, now, &mut d, &mut memo, &mut watch);
+        SPEED.store(memo.speed.to_bits(), Relaxed);
+        SPEED_AT.store(memo.at, Relaxed);
+        IDLE_SPEED.store(memo.idle.to_bits(), Relaxed);
+        out
     };
+    let (p, hold_target, gear) = (out.plan, out.hold_target, out.gear);
     // The game moving off a held gear between our updates (run 3: R and 1 every ~60 ms): what it sets, rate-limited.
-    let flips = HOLD_WATCH.lock().unwrap_or_else(PoisonError::into_inner).see(hold_target, b.engaged, now);
-    if let (Some(flips), Some(target), Some((hi, lo))) = (flips, hold_target, p.limits) {
+    if let (Some(flips), Some(target), Some((hi, lo))) = (out.flips, hold_target, p.limits) {
         queue_log(format!(
             "hold: the game left the held index {target} {flips} times in 3 s (at entry engaged {}, wanted {}); \
              our limits {lo}..={hi}, the game's {}..={}; throttle {throttle:.2}, triggers LT {:.2} RT {:.2}",
@@ -1689,7 +1768,6 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
         ));
     }
     // The car's state for the runtime.
-    let gear = if p.neutral { 0 } else { b.shown() };
     CAR_RPM.store((revs_now * RPM).max(0.0).to_bits(), Relaxed);
     CAR_TOP.store((redline * RPM).max(0.0).to_bits(), Relaxed);
     CAR_GEAR.store(gear, Relaxed);
@@ -1700,14 +1778,6 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     if p.refused {
         REFUSED.store(true, Relaxed);
         queue_log("refused: that gear would over-rev".to_owned());
-    }
-    // Engaged in a gear, not shifting, drive in: the revs give the road speed.
-    if !p.cut {
-        if let Some((f, at_idle)) = est {
-            SPEED.store(f.to_bits(), Relaxed);
-            SPEED_AT.store(now, Relaxed);
-            IDLE_SPEED.store(at_idle.to_bits(), Relaxed);
-        }
     }
     if p.limits.is_none() && !p.cut {
         return;
