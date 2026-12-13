@@ -40,3 +40,24 @@ pub struct PadOut {
     pub rt: u8,
     pub lx: i16,
 }
+
+/// What the gearbox should do this tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GearCommand {
+    Automatic,
+    /// -1 reverse, 0 neutral, 1..=6 forward.
+    Hold(i32),
+    /// Step this tick: -1, 0 or +1.
+    Sequential(i32),
+}
+
+/// Result of one shifter update.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShifterOut {
+    pub command: GearCommand,
+    pub clutch_disengaged: bool,
+    pub mode: GearMode,
+    /// Buttons used by the shifter, paddles and mode combo.
+    pub consumed: u128,
+    pub mode_changed: bool,
+}
