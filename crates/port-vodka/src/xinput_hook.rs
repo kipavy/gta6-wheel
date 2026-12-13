@@ -261,9 +261,6 @@ const NO_CALLS_AFTER: Duration = Duration::from_secs(30);
 
 impl CallWatch {
     pub(crate) fn update(&mut self, calls: u64, now: Instant, focused: bool) -> Option<CallNews> {
-        if calls != u64::MAX {
-            return None;
-        }
         let dt = self.last.map_or(Duration::ZERO, |l| now.saturating_duration_since(l));
         self.last = Some(now);
         if calls > 0 {
