@@ -7,7 +7,13 @@
 //! - in reverse, the throttle pedal drives backward (game LT); the brake pedal is the game's RT only while the
 //!   car rolls backward faster than [`STOPPED_KMH`] (else nothing);
 //! - in a forward gear or neutral, the throttle pedal is RT as before; the brake pedal is the game's LT only while
-//!   the car rolls forward faster than [`STOPPED_KMH`], so braking to a stop never engages the game's reverse.
+//!   the car rolls forward faster than [`STOPPED_KMH`], so braking to a stop never engages the game's reverse;
+//!   rolling backward faster than that (a slope), the brake is the game's RT, which brakes a car rolling back
+//!   (ruling R11).
+//!
+//! The speed given is the one [`predicted_kmh`] expects a moment ahead, so the brake is let go just before the
+//! stop, not after it (the game would start reversing in between). [`MatrixTrust`] drops the vehicle's own speed
+//! when the gearbox clearly disagrees.
 //!
 //! Automatic, an H-pattern before its first gear, electric cars and a gearbox not acquired yet: stock (brake LT,
 //! throttle RT).
@@ -19,9 +25,11 @@ pub const STOPPED_KMH: f32 = 2.0;
 
 /// The gear the pedals are routed for: `None` stock routing (automatic, no gearbox acquired), `Some(-1)` reverse,
 /// `Some(0)` neutral, `Some(n)` forward. An H-pattern `Hold(n)` is the lever's gear (the driver's intent, steady
-/// while the game shifts); sequential is the gear the car shows. `car_gear`: the acquired gearbox's shown gear,
-/// `None` when no gearbox is acquired (electric car, not found yet).
-pub fn pedal_gear(cmd: GearCommand, car_gear: Option<i32>) -> Option<i32> {
+/// while the game shifts); sequential is the gear the mod holds (`seq_held`, steady while the game shifts to it),
+/// else the gear the car shows. `car_gear`: the acquired gearbox's shown gear, `None` when no gearbox is acquired
+/// (electric car, not found yet).
+pub fn pedal_gear(cmd: GearCommand, car_gear: Option<i32>, seq_held: Option<i32>) -> Option<i32> {
+    let _ = seq_held;
     let shown = car_gear?;
     match cmd {
         GearCommand::Automatic => None,
@@ -67,6 +75,48 @@ pub fn fallback_speed_kmh(gear: i32, speed_fraction: f32, idle_fraction: f32) ->
 
 /// The top speed assumed by [`fallback_speed_kmh`] (the estimate is a share of an unknown top speed).
 pub const NOMINAL_TOP_KMH: f32 = 200.0;
+
+/// How far ahead (s) [`predicted_kmh`] looks.
+pub const LOOKAHEAD_S: f32 = 0.1;
+
+/// The speed `LOOKAHEAD_S` ahead at the present acceleration (km/h per s), only when slowing down (a speed and
+/// an acceleration of opposite signs): crossing zero gives 0. Otherwise (speeding up, unknown) the speed as is.
+pub fn predicted_kmh(speed_kmh: f32, accel_kmh_s: f32) -> f32 {
+    let _ = accel_kmh_s;
+    speed_kmh
+}
+
+/// Whether the vehicle's own (matrix) speed is trusted, per vehicle: dropped for good (until [`MatrixTrust::reset`])
+/// when the gearbox clearly says the car moves (in 2nd or higher, well above its idle reading: not a launch or a
+/// burnout in first) while the matrix speed stays under [`STOPPED_KMH`] for more than [`DISTRUST_MS`].
+#[derive(Debug, Default)]
+pub struct MatrixTrust {
+    /// Since when (ms) the two disagree.
+    since: Option<u64>,
+    untrusted: bool,
+}
+
+/// How long the gearbox and the matrix must disagree before the matrix is dropped (ms).
+pub const DISTRUST_MS: u64 = 1000;
+
+impl MatrixTrust {
+    /// Trusted again (another vehicle).
+    pub fn reset(&mut self) {
+        *self = MatrixTrust::default();
+    }
+
+    /// One check at `now_ms`: the matrix speed (None: none), the gear shown and the gearbox estimate
+    /// (`speed_fraction`, `idle_fraction`, see [`fallback_speed_kmh`]). Returns `Some(false)` once, when the
+    /// matrix is dropped.
+    pub fn update(&mut self, matrix_kmh: Option<f32>, gear: i32, speed_fraction: f32, idle_fraction: f32, now_ms: u64) -> Option<bool> {
+        let _ = (matrix_kmh, gear, speed_fraction, idle_fraction, now_ms, &mut self.since);
+        None
+    }
+
+    pub fn trusted(&self) -> bool {
+        !self.untrusted
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -121,7 +171,10 @@ mod tests {
                 assert_eq!(map_pedals(Some(gear), mode, 30.0, 0.0, 0.9), (0.9, 0.0), "{gear}: moving, brakes");
                 assert_eq!(map_pedals(Some(gear), mode, 1.5, 0.0, 0.9), (0.0, 0.0), "{gear}: stopped, no reverse");
                 assert_eq!(map_pedals(Some(gear), mode, 0.0, 0.0, 0.9), (0.0, 0.0));
-                assert_eq!(map_pedals(Some(gear), mode, -10.0, 0.0, 0.9), (0.0, 0.0), "{gear}: rolling back");
+                assert_eq!(map_pedals(Some(gear), mode, -10.0, 0.0, 0.9), (0.0, 0.9), "{gear}: rolling back, RT brakes (R11)");
+                assert_eq!(map_pedals(Some(gear), mode, -1.5, 0.0, 0.9), (0.0, 0.0), "{gear}: barely rolling back: nothing");
+                assert_eq!(map_pedals(Some(gear), mode, -10.0, 0.4, 0.9), (0.0, 0.9), "{gear}: both pedals: the stronger on RT");
+                assert_eq!(map_pedals(Some(gear), mode, -10.0, 0.95, 0.3), (0.0, 0.95));
             }
         }
     }
@@ -151,17 +204,83 @@ mod tests {
     #[test]
     fn pedal_gear_by_command() {
         // No gearbox acquired: stock, whatever the command.
-        assert_eq!(pedal_gear(GearCommand::Hold(-1), None), None);
-        assert_eq!(pedal_gear(GearCommand::Sequential(0), None), None);
+        assert_eq!(pedal_gear(GearCommand::Hold(-1), None, None), None);
+        assert_eq!(pedal_gear(GearCommand::Sequential(0), None, None), None);
         // Automatic: stock.
-        assert_eq!(pedal_gear(GearCommand::Automatic, Some(3)), None);
+        assert_eq!(pedal_gear(GearCommand::Automatic, Some(3), None), None);
         // H-pattern: the lever's gear, not the shown one (steady while the game shifts or flaps).
-        assert_eq!(pedal_gear(GearCommand::Hold(-1), Some(1)), Some(-1));
-        assert_eq!(pedal_gear(GearCommand::Hold(0), Some(3)), Some(0));
-        assert_eq!(pedal_gear(GearCommand::Hold(2), Some(1)), Some(2));
-        // Sequential: the shown gear.
-        assert_eq!(pedal_gear(GearCommand::Sequential(1), Some(-1)), Some(-1));
-        assert_eq!(pedal_gear(GearCommand::Sequential(0), Some(4)), Some(4));
+        assert_eq!(pedal_gear(GearCommand::Hold(-1), Some(1), None), Some(-1));
+        assert_eq!(pedal_gear(GearCommand::Hold(0), Some(3), None), Some(0));
+        assert_eq!(pedal_gear(GearCommand::Hold(2), Some(1), None), Some(2));
+        // Sequential: the shown gear when nothing is held yet.
+        assert_eq!(pedal_gear(GearCommand::Sequential(1), Some(-1), None), Some(-1));
+        assert_eq!(pedal_gear(GearCommand::Sequential(0), Some(4), None), Some(4));
+        // Sequential: the held gear, ahead of the shown one (down to R, the game still shows 1 for a moment).
+        assert_eq!(pedal_gear(GearCommand::Sequential(0), Some(1), Some(-1)), Some(-1));
+        assert_eq!(pedal_gear(GearCommand::Sequential(-1), Some(-1), Some(1)), Some(1));
+        // The held gear means nothing in the other modes, nor without a gearbox.
+        assert_eq!(pedal_gear(GearCommand::Hold(2), Some(2), Some(-1)), Some(2));
+        assert_eq!(pedal_gear(GearCommand::Automatic, Some(2), Some(-1)), None);
+        assert_eq!(pedal_gear(GearCommand::Sequential(0), None, Some(-1)), None);
+    }
+
+    #[test]
+    fn prediction_only_when_slowing_down() {
+        // Braking hard from 4 km/h (-30 km/h per s): 1 km/h expected 0.1 s ahead, already "stopped".
+        assert!((predicted_kmh(4.0, -30.0) - 1.0).abs() < 1e-4);
+        assert!(map_pedals(Some(1), H, predicted_kmh(4.0, -30.0), 0.0, 1.0).0 == 0.0, "the brake let go early");
+        // Rolling back and slowing: towards zero.
+        assert!((predicted_kmh(-5.0, 20.0) + 3.0).abs() < 1e-4);
+        // Crossing zero: 0.
+        assert_eq!(predicted_kmh(2.5, -50.0), 0.0);
+        assert_eq!(predicted_kmh(-2.5, 50.0), 0.0);
+        // Speeding up, or steady: as is.
+        assert_eq!(predicted_kmh(10.0, 30.0), 10.0);
+        assert_eq!(predicted_kmh(-10.0, -30.0), -10.0);
+        assert_eq!(predicted_kmh(10.0, 0.0), 10.0);
+        // Garbage acceleration: as is.
+        assert_eq!(predicted_kmh(10.0, f32::NAN), 10.0);
+    }
+
+    #[test]
+    fn the_matrix_is_dropped_when_the_gearbox_clearly_moves() {
+        let mut t = MatrixTrust::default();
+        assert!(t.trusted());
+        // Agreeing (both moving, both stopped): trusted.
+        for i in 0..50 {
+            assert_eq!(t.update(Some(40.0), 3, 0.3, 0.06, i * 50), None);
+            assert_eq!(t.update(Some(0.0), 3, 0.06, 0.06, i * 50 + 25), None);
+        }
+        assert!(t.trusted());
+        // A launch or a burnout in first (high revs, wheels spinning, car still): never dropped.
+        for i in 0..100 {
+            assert_eq!(t.update(Some(0.0), 1, 0.5, 0.05, 5000 + i * 50), None);
+        }
+        assert!(t.trusted());
+        // In 2nd at 0.3 of the top speed, the matrix reads 0 for 1 s: still trusted; just past: dropped, told once.
+        let mut told = Vec::new();
+        for i in 0..30u64 {
+            if let Some(v) = t.update(Some(0.5), 2, 0.3, 0.05, 20_000 + i * 50) {
+                told.push((i, v));
+            }
+        }
+        assert_eq!(told, vec![(21, false)]);
+        assert!(!t.trusted());
+        // Dropped for good, until reset.
+        assert_eq!(t.update(Some(40.0), 3, 0.3, 0.06, 30_000), None);
+        assert!(!t.trusted());
+        t.reset();
+        assert!(t.trusted());
+        // A disagreement that ends before 1 s starts over; no matrix speed is no disagreement.
+        for i in 0..15u64 {
+            assert_eq!(t.update(Some(0.0), 2, 0.3, 0.05, 40_000 + i * 50), None);
+        }
+        assert_eq!(t.update(Some(40.0), 2, 0.3, 0.05, 40_800), None);
+        for i in 0..15u64 {
+            assert_eq!(t.update(Some(0.0), 2, 0.3, 0.05, 41_000 + i * 50), None);
+            assert_eq!(t.update(None, 2, 0.3, 0.05, 41_000 + i * 50 + 25), None);
+        }
+        assert!(t.trusted());
     }
 
     #[test]

@@ -244,7 +244,7 @@ pub fn run(dir: &Path) {
                 }
                 let command = if user.fake_wheel { fake.gear_command(out.command) } else { out.command };
                 // The pedals routed by gear (manual modes, gearbox acquired; see wheel_core::pedals).
-                let gear = pedals::pedal_gear(command, car.map(|c| c.gear));
+                let gear = pedals::pedal_gear(command, car.map(|c| c.gear), car.and_then(|c| c.seq_held));
                 let (speed, source) = match (game::vehicle_speed_kmh(), car) {
                     (Some(v), _) => (v, SpeedSource::Matrix),
                     (None, Some(c)) => (

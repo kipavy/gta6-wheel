@@ -161,6 +161,7 @@ pub fn player_car() -> Option<CarState> {
         gear: CAR_GEAR.load(Relaxed),
         speed_fraction: speed,
         idle_fraction: f32::from_bits(IDLE_SPEED.load(Relaxed)),
+        seq_held: None,
         refused: REFUSED.swap(false, Relaxed),
     })
 }
@@ -280,7 +281,7 @@ fn evidence(throttle: f32, rt: f32, cut: bool) -> Evidence {
     if rt.is_nan() {
         return Evidence::Nothing;
     }
-    let e =if rt > 0.05 && rt < 0.95 {
+    let e = if rt > 0.05 && rt < 0.95 {
         // A shut throttle never counts as tracking (a parked car under a lightly pressed trigger).
         if (throttle - rt).abs() < 0.1 && throttle >= 0.05 { Evidence::Strong } else { Evidence::Against }
     } else if rt <= 0.05 {
@@ -445,6 +446,11 @@ impl Box_ {
         self.gears - 1
     }
     /// The engaged gear as a driver counts it: -1 reverse, 0 neutral, 1.. forward.
+    /// Gear index `i` as a driver counts it: -1 reverse, 0 below first (neutral), 1.. forward.
+    fn gear_of(&self, i: i32) -> i32 {
+        let _ = i;
+        0
+    }
     fn shown(&self) -> i32 {
         if self.reverse >= 0 && self.engaged == self.reverse {
             -1
@@ -496,6 +502,22 @@ fn decide(b: &Box_, held: i32, mut pending: i32, revs: impl Fn(i32) -> Option<f3
     }
     (gear, refused)
 }
+
+/// [`decide`], with the vehicle's own speed when trusted: `stopped` = under [`REVERSE_MAX_KMH`] either way, which
+/// then decides a shift down from first to reverse instead of the revs.
+fn decide_with(
+    b: &Box_,
+    held: i32,
+    pending: i32,
+    revs: impl Fn(i32) -> Option<f32>,
+    stopped: Option<bool>,
+) -> (i32, i32) {
+    let _ = stopped;
+    decide(b, held, pending, revs)
+}
+
+/// Sequential down to reverse only under this speed (km/h, either way) when the vehicle's own speed is trusted.
+const REVERSE_MAX_KMH: f32 = 3.0;
 
 /// Sequential down from first to reverse only under this share of first's top revs at the road speed (a car
 /// stopped in first idles at ~12%).
@@ -567,6 +589,8 @@ struct Plan {
     neutral: bool,
     /// A gear change was refused (over-rev) in this update.
     refused: bool,
+    /// Sequential: the gear held after this update, as a driver counts it (-1 R, 1..), for the pedals.
+    held: Option<i32>,
 }
 
 /// The plan for one update of the player's (sane) gearbox.
@@ -1125,17 +1149,17 @@ mod tests {
         assert_eq!(decide(&b, 4, -1, |g| Some(if g == 3 { 1.2 } else { 0.6 })), (4, 1));
         // Unknown revs: allowed.
         assert_eq!(decide(&b, 4, -1, |_| None), (3, 0));
-        // In reverse (engaged 0), held unknown: starts from first.
+        // In reverse (engaged 0), held unknown (switched to sequential while reversing): starts from reverse.
         let mut r = b;
         r.engaged = 0;
-        assert_eq!(decide(&r, -1, 0, free), (1, 0));
+        assert_eq!(decide(&r, -1, 0, free), (0, 0));
     }
 
     #[test]
-    fn limits_keep_reverse_in_first_and_respect_the_games_own() {
+    fn limits_hold_the_gear_and_respect_the_games_own() {
         let b = gearbox();
         assert_eq!(limits(&b, 3), (3, 3));
-        assert_eq!(limits(&b, 1), (1, 0));
+        assert_eq!(limits(&b, 1), (1, 1), "first holds first: reverse is a shift down, not the brake");
         let mut capped = b;
         capped.highest = 2; // a mission caps the car at second
         assert_eq!(limits(&capped, 5), (2, 2));
@@ -1161,6 +1185,52 @@ mod tests {
         let mut nr = b;
         nr.reverse = -1;
         assert_eq!(decide(&nr, 1, -1, stopped), (1, 0));
+    }
+
+    #[test]
+    fn down_to_reverse_uses_the_signed_speed_when_trusted() {
+        let b = gearbox();
+        // The revs say stopped, but the vehicle's own speed (trusted) wins: rolling at 5 km/h: refused.
+        let idle = |g| Some(if g == 1 { 0.12 } else { 0.05 });
+        assert_eq!(decide_with(&b, 1, -1, idle, Some(false)), (1, 1));
+        assert_eq!(decide_with(&b, 1, -1, idle, Some(true)), (0, 0));
+        // The revs say rolling (0.5), the speed says stopped: allowed.
+        assert_eq!(decide_with(&b, 1, -1, |_| Some(0.5), Some(true)), (0, 0));
+        // No trusted speed: the revs, as `decide`.
+        assert_eq!(decide_with(&b, 1, -1, |_| Some(0.5), None), (1, 1));
+        // Other downshifts keep the over-rev check whatever the speed says.
+        assert_eq!(decide_with(&b, 4, -1, |g| Some(if g == 3 { 1.2 } else { 0.6 }), Some(true)), (4, 1));
+    }
+
+    #[test]
+    fn gear_of_counts_like_a_driver() {
+        let b = gearbox();
+        assert_eq!((b.gear_of(0), b.gear_of(1), b.gear_of(2), b.gear_of(6)), (-1, 1, 2, 6));
+        let mut no_reverse = b;
+        no_reverse.reverse = -1;
+        assert_eq!(no_reverse.gear_of(0), 0, "below first, no reverse: neutral");
+        assert_eq!(b.shown(), b.gear_of(b.engaged));
+    }
+
+    #[test]
+    fn sequential_plan_publishes_the_held_gear() {
+        let mut b = gearbox();
+        b.engaged = 1;
+        let stopped = |g| Some(if g == 1 { 0.12 } else { 0.05 });
+        let mut d = Driver::new();
+        d.command(GearCommand::Sequential(-1), false);
+        let p = plan(&b, &mut d, stopped);
+        assert_eq!(p.held, Some(-1), "down from first: R held, before the game engages it");
+        assert_eq!(p.limits, Some((0, 0)));
+        d.command(GearCommand::Sequential(1), false);
+        assert_eq!(plan(&b, &mut d, stopped).held, Some(1));
+        d.command(GearCommand::Sequential(1), false);
+        assert_eq!(plan(&b, &mut d, stopped).held, Some(2));
+        // H-pattern and automatic: nothing held to publish.
+        d.command(GearCommand::Hold(3), false);
+        assert_eq!(plan(&b, &mut d, stopped).held, None);
+        d.command(GearCommand::Automatic, false);
+        assert_eq!(plan(&b, &mut d, stopped).held, None);
     }
 
     #[test]

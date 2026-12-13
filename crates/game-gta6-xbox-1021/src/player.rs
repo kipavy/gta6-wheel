@@ -572,6 +572,11 @@ pub(crate) struct SpeedTrack {
 }
 
 impl SpeedTrack {
+    /// The forward acceleration (km/h per s, smoothed), 0 when unknown.
+    pub(crate) fn accel_kmh_s(&self) -> f32 {
+        0.0
+    }
+
     /// One sample at `now_ms`: the vehicle (0: none) and its matrix (None: unreadable). Returns the speed (km/h,
     /// smoothed) along the matrix's rows 0 (right), 1 (forward), 2 (up), or None (no vehicle, an implausible
     /// matrix, the first sample, a gap or a jump: it starts over).
@@ -1013,11 +1018,11 @@ mod tests {
         let at = |y: f32| Some(heading([0.0, 1.0], [0.0, y, 0.0]));
         t.sample(VEH, at(0.0), 0);
         assert!((t.sample(VEH, at(1.0), 100).expect("speed")[1] - 36.0).abs() < 0.01);
-        // Then still: halfway down (smoothed), not 0 at once.
+        // Then still: 30% left (light smoothing), not 0 at once.
         let v = t.sample(VEH, at(1.0), 200).expect("speed")[1];
-        assert!((v - 18.0).abs() < 0.01, "{v}");
-        // Samples closer than 20 ms: the last value, the position not taken.
-        assert_eq!(t.sample(VEH, at(1.0), 210).map(|v| v[1]), Some(v));
+        assert!((v - 10.8).abs() < 0.01, "{v}");
+        // Samples closer than 5 ms: the last value, the position not taken.
+        assert_eq!(t.sample(VEH, at(1.0), 202).map(|v| v[1]), Some(v));
         // Another vehicle: starts over.
         assert_eq!(t.sample(VEH + 0x100, at(1.0), 300), None);
         assert!(t.sample(VEH + 0x100, at(1.0), 400).is_some());
@@ -1034,5 +1039,57 @@ mod tests {
         // A jump (teleport: 100 m in 50 ms): starts over.
         assert_eq!(t.sample(VEH, at(101.0), 1700), None);
         assert!(t.sample(VEH, at(101.0), 1750).is_some());
+    }
+
+    #[test]
+    fn sampled_every_16_ms_the_speed_settles_and_drops_fast_at_a_stop() {
+        // Physics at 30 Hz: the car moves 1/3 m every 33 ms (36 km/h) until 1008 ms, then stops; sampled every 16 ms.
+        let stop = 1008u64;
+        let y = |ms: u64| (ms.min(stop) / 33) as f32 / 3.0;
+        let at = |ms: u64| Some(heading([0.0, 1.0], [0.0, y(ms), 0.0]));
+        let mut t = SpeedTrack::default();
+        for k in 0..=63u64 {
+            let now = k * 16;
+            let v = t.sample(VEH, at(now), now);
+            if now >= 300 {
+                let v = v.expect("speed")[1];
+                assert!((24.0..=48.0).contains(&v), "{now} ms: {v}");
+            }
+        }
+        // Stopped: under 2 km/h within 112 ms.
+        let mut under = None;
+        for k in 1..=20u64 {
+            let now = stop + k * 16;
+            let v = t.sample(VEH, at(now), now).expect("speed")[1];
+            if v.abs() < 2.0 && under.is_none() {
+                under = Some(k * 16);
+            }
+        }
+        assert!(under.is_some_and(|ms| ms <= 112), "{under:?}");
+    }
+
+    #[test]
+    fn the_acceleration_follows_the_speed() {
+        // 36 km/h braking at 36 km/h per s (10 m/s, -10 m/s^2), smooth positions every 16 ms.
+        let at = |ms: u64| {
+            let s = ms as f32 / 1000.0;
+            Some(heading([0.0, 1.0], [0.0, 10.0 * s - 5.0 * s * s, 0.0]))
+        };
+        let mut t = SpeedTrack::default();
+        for k in 0..=40u64 {
+            t.sample(VEH, at(k * 16), k * 16);
+        }
+        let a = t.accel_kmh_s();
+        assert!((a + 36.0).abs() < 8.0, "{a}");
+        // Steady: about 0.
+        let steady = |ms: u64| Some(heading([0.0, 1.0], [0.0, 10.0 * ms as f32 / 1000.0, 0.0]));
+        let mut t = SpeedTrack::default();
+        for k in 0..=40u64 {
+            t.sample(VEH, steady(k * 16), k * 16);
+        }
+        assert!(t.accel_kmh_s().abs() < 3.0, "{}", t.accel_kmh_s());
+        // Starting over: 0.
+        t.sample(0, None, 1000);
+        assert_eq!(t.accel_kmh_s(), 0.0);
     }
 }

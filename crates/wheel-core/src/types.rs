@@ -77,6 +77,8 @@ pub struct CarState {
     /// What `speed_fraction` reads with the engine at idle in the engaged gear (a stopped car in gear idles, so
     /// the estimate never reads 0 when stopped).
     pub idle_fraction: f32,
+    /// Sequential: the gear the mod holds (-1 R, 1..), ahead of `gear` while the game shifts to it; None otherwise.
+    pub seq_held: Option<i32>,
     /// The game refused a gear change this tick.
     pub refused: bool,
 }

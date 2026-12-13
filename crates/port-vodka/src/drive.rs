@@ -1,0 +1,196 @@
+//! One tick of driving, without the game: the wheel's input and the car's state -> the virtual pad, the
+//! triggers for the gearbox's finder, and how the pedals are routed. Pure, so the runtime's glue is tested.
+
+use wheel_core::pedals;
+use wheel_core::settings::Settings;
+use wheel_core::shaping::to_pad;
+use wheel_core::types::{CarState, GearCommand, GearMode, PadOut, ShifterOut, WheelInput};
+
+use crate::fakewheel;
+
+/// Where the speed the pedals are routed by comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpeedSource {
+    /// The vehicle's entity matrix (signed).
+    Matrix,
+    /// The gearbox's revs estimate (unsigned, the gear gives the direction).
+    Gearbox,
+}
+
+/// A pedal (0..1) as a trigger byte.
+pub(crate) fn trigger(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// What one tick knows.
+pub(crate) struct Driving<'a> {
+    pub input: &'a WheelInput,
+    pub s: &'a Settings,
+    pub out: &'a ShifterOut,
+    /// The gear command sent to the gearbox (the fake wheel's H-pattern is `Automatic` until a gear key).
+    pub command: GearCommand,
+    /// The player drives a car or a quad.
+    pub in_car: bool,
+    /// The acquired gearbox's state (None: electric car, not found yet).
+    pub car: Option<CarState>,
+    /// The vehicle's own speed and acceleration (km/h, km/h per s) when available and trusted.
+    pub matrix: Option<(f32, f32)>,
+    /// Fake-wheel mode: the real pad (hidden from the game while driving), passed through.
+    pub fake_real: Option<PadOut>,
+}
+
+/// What one tick sends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DriveOut {
+    /// The virtual pad.
+    pub pad: PadOut,
+    /// The triggers for the gearbox's finder: LT as the game gets it, RT the throttle pedal (NaN in reverse,
+    /// where the throttle is the game's LT: no evidence).
+    pub game_lt: f32,
+    pub finder_rt: f32,
+    /// The gear the pedals are routed for (None: stock).
+    pub gear: Option<i32>,
+    /// The pedals routed by gear, with the speed from this source (None: stock).
+    pub routing: Option<SpeedSource>,
+}
+
+/// One tick.
+pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
+    let _ = (d.command, d.car, d.matrix, d.fake_real, GearMode::Automatic);
+    let _ = (pedals::STOPPED_KMH, fakewheel::pass_through as fn(PadOut, PadOut) -> PadOut);
+    DriveOut {
+        pad: to_pad(d.input, d.s, d.in_car, d.out.consumed),
+        game_lt: d.input.brake,
+        finder_rt: d.input.gas,
+        gear: None,
+        routing: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const XI_LB: u16 = 0x0100;
+    const XI_A: u16 = 0x1000;
+
+    fn input(gas: f32, brake: f32) -> WheelInput {
+        WheelInput { steer: 0.0, gas, brake, clutch: 0.0, buttons: 0, pov: None }
+    }
+
+    fn shifter(mode: GearMode, command: GearCommand) -> ShifterOut {
+        ShifterOut { command, clutch_disengaged: false, mode, consumed: 0, mode_changed: false }
+    }
+
+    fn car(gear: i32) -> Option<CarState> {
+        Some(CarState { gear, speed_fraction: 0.05, idle_fraction: 0.05, ..CarState::default() })
+    }
+
+    /// One tick in a car (real wheel) with these pedals, command, car and matrix speed.
+    fn tick(
+        gas: f32,
+        brake: f32,
+        mode: GearMode,
+        command: GearCommand,
+        car: Option<CarState>,
+        matrix: Option<(f32, f32)>,
+    ) -> DriveOut {
+        let s = Settings::default();
+        let i = input(gas, brake);
+        let out = shifter(mode, command);
+        drive_pad(&Driving { input: &i, s: &s, out: &out, command, in_car: true, car, matrix, fake_real: None })
+    }
+
+    #[test]
+    fn reverse_drives_on_lt_and_the_finder_gets_no_trigger() {
+        let d = tick(0.6, 0.0, GearMode::HPattern, GearCommand::Hold(-1), car(1), Some((0.0, 0.0)));
+        assert_eq!((d.pad.lt, d.pad.rt), (trigger(0.6), 0));
+        assert!(d.finder_rt.is_nan());
+        assert_eq!(d.game_lt, 0.6);
+        assert_eq!((d.gear, d.routing), (Some(-1), Some(SpeedSource::Matrix)));
+    }
+
+    #[test]
+    fn braking_in_a_forward_gear_stops_at_the_predicted_stop() {
+        let moving = tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(2), car(2), Some((20.0, -10.0)));
+        assert_eq!((moving.pad.lt, moving.pad.rt), (trigger(0.8), 0));
+        assert_eq!(moving.finder_rt, 0.0);
+        // 4 km/h, braking at 30 km/h per s: 1 km/h a tenth of a second ahead: let go.
+        let almost = tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(2), car(2), Some((4.0, -30.0)));
+        assert_eq!((almost.pad.lt, almost.pad.rt), (0, 0));
+        assert_eq!(almost.game_lt, 0.0);
+        // Rolling back in first (R11): the brake is RT.
+        let back = tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(1), car(1), Some((-6.0, 0.0)));
+        assert_eq!((back.pad.lt, back.pad.rt), (0, trigger(0.8)));
+    }
+
+    #[test]
+    fn stock_in_automatic_without_a_gearbox_or_on_foot() {
+        let auto = tick(0.3, 0.7, GearMode::Automatic, GearCommand::Automatic, car(1), Some((0.0, 0.0)));
+        assert_eq!((auto.pad.lt, auto.pad.rt, auto.routing), (trigger(0.7), trigger(0.3), None));
+        let electric = tick(0.3, 0.7, GearMode::HPattern, GearCommand::Hold(-1), None, None);
+        assert_eq!((electric.pad.lt, electric.pad.rt, electric.routing), (trigger(0.7), trigger(0.3), None));
+        assert_eq!(electric.finder_rt, 0.3);
+        // On foot: a neutral pad; the routing is off.
+        let s = Settings::default();
+        let i = input(0.3, 0.7);
+        let out = shifter(GearMode::HPattern, GearCommand::Hold(-1));
+        let d = drive_pad(&Driving {
+            input: &i,
+            s: &s,
+            out: &out,
+            command: GearCommand::Hold(-1),
+            in_car: false,
+            car: None,
+            matrix: None,
+            fake_real: None,
+        });
+        assert_eq!((d.pad, d.routing), (PadOut::default(), None));
+    }
+
+    #[test]
+    fn without_the_matrix_the_gearbox_estimate_and_the_gear_give_the_speed() {
+        // Rolling back in R per the gearbox (well above idle): the brake is RT.
+        let mut c = car(-1);
+        if let Some(c) = c.as_mut() {
+            c.speed_fraction = 0.1;
+        }
+        let d = tick(0.0, 0.9, GearMode::HPattern, GearCommand::Hold(-1), c, None);
+        assert_eq!((d.pad.lt, d.pad.rt, d.routing), (0, trigger(0.9), Some(SpeedSource::Gearbox)));
+        // At idle: stopped, the brake does nothing.
+        let d = tick(0.0, 0.9, GearMode::HPattern, GearCommand::Hold(2), car(2), None);
+        assert_eq!((d.pad.lt, d.pad.rt), (0, 0));
+    }
+
+    #[test]
+    fn sequential_routes_by_the_held_gear() {
+        // Shifted down to R: the game still shows 1, the throttle already backs up.
+        let mut c = car(1);
+        if let Some(c) = c.as_mut() {
+            c.seq_held = Some(-1);
+        }
+        let d = tick(0.5, 0.0, GearMode::Sequential, GearCommand::Sequential(0), c, Some((0.0, 0.0)));
+        assert_eq!((d.pad.lt, d.pad.rt, d.gear), (trigger(0.5), 0, Some(-1)));
+    }
+
+    #[test]
+    fn fake_wheel_passes_the_real_pad_through_with_routed_triggers() {
+        let s = Settings::default();
+        let i = input(0.6, 0.0);
+        let out = shifter(GearMode::HPattern, GearCommand::Hold(-1));
+        let real = PadOut { buttons: XI_A | XI_LB, lt: 0, rt: 153, lx: 0, ly: -9000, rx: 400, ry: 32767 };
+        let d = drive_pad(&Driving {
+            input: &i,
+            s: &s,
+            out: &out,
+            command: GearCommand::Hold(-1),
+            in_car: true,
+            car: car(1),
+            matrix: Some((0.0, 0.0)),
+            fake_real: Some(real),
+        });
+        // Routed (reverse: the throttle on LT), then passed through: LB cleared, the other sticks kept.
+        assert_eq!((d.pad.lt, d.pad.rt), (trigger(0.6), 0));
+        assert_eq!((d.pad.buttons, d.pad.ly, d.pad.rx, d.pad.ry), (XI_A, -9000, 400, 32767));
+    }
+}
