@@ -134,14 +134,16 @@ pub fn vehicle_steer(raw_lock: Option<f32>, mass_kg: Option<f32>, s: &Settings) 
 }
 
 /// The wheel rotation from the centre (degrees, each side, as in real cars) that gives the game's full lock:
-/// `lock_deg × ratio`, at least 90 and at most half of `wheel_range` (then the full lock comes at the wheel's own
-/// stop).
+/// `lock_deg × ratio`, at least 90 (or the whole half-range of a smaller wheel) and at most half of `wheel_range`
+/// (then the full lock comes at the wheel's own stop).
 pub fn full_lock_wheel_deg(lock_deg: f32, ratio: f32, wheel_range: f32) -> f32 {
-    let hi = if wheel_range.is_finite() { (wheel_range / 2.0).max(90.0) } else { 90.0 };
+    let hi = if wheel_range.is_finite() && wheel_range > 0.0 { wheel_range / 2.0 } else { 90.0 };
+    // The 90-degree floor only where the wheel turns that far: the physical half-range wins.
+    let lo = hi.min(90.0);
     let want = lock_deg * ratio;
     // NaN or infinite: the wheel's whole range.
     if want.is_finite() {
-        want.clamp(90.0, hi)
+        want.clamp(lo, hi)
     } else {
         hi
     }
@@ -395,6 +397,16 @@ mod tests {
         // 5 x 15 = 75 < 90: at least 90 deg each side.
         assert!(close(full_lock_wheel_deg(5.0, 15.0, 900.0), 90.0));
         assert!(close(steer_from_wheel(45.0, 5.0, 15.0, 900.0), 0.5));
+    }
+
+    #[test]
+    fn a_wheel_under_180_degrees_keeps_its_own_half_range() {
+        // A 120-deg wheel turns 60 each side: the 90-deg floor would put full lock beyond its stop.
+        assert!(close(full_lock_wheel_deg(5.0, 15.0, 120.0), 60.0));
+        assert!(close(full_lock_wheel_deg(2.0, 15.0, 120.0), 60.0));
+        assert!(close(full_lock_wheel_deg(40.0, 15.0, 120.0), 60.0));
+        assert!(close(steer_from_wheel(60.0, 5.0, 15.0, 120.0), 1.0), "full lock reachable");
+        assert!(close(steer_from_wheel(30.0, 5.0, 15.0, 120.0), 0.5));
     }
 
     #[test]

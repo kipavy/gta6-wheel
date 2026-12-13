@@ -101,7 +101,8 @@ fn apply_research(s: &Settings) {
 fn log_speed_reduction(s: &Settings) {
     if !s.speed_steer_reduction {
         log::line(
-            "speed_steer_reduction = 0: not active yet in this build (needs a player-only hook); the game's own              speed-sensitive steering reduction stays",
+            "speed_steer_reduction = 0: not active yet in this build (needs a player-only hook); the game's own \
+             speed-sensitive steering reduction stays",
         );
     }
 }

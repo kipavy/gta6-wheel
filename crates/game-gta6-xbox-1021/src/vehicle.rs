@@ -43,14 +43,19 @@ pub(crate) fn unpack_lock(word: u64, handle: u32) -> Option<f32> {
 pub(crate) struct LockTrack {
     veh: u64,
     handle: u32,
+    /// A reading the wheel code accepts (radians or degrees range): kept for the vehicle's life.
     raw: Option<f32>,
+    /// The last reading out of range (the default lock applies): read again each poll.
+    pending: Option<f32>,
     told_miss: bool,
+    told_default: bool,
 }
 
 impl LockTrack {
     /// One poll: `veh`/`handle` the vehicle the wheel drives (0: none), `sim` its drivetrain sim as the link walked
-    /// it this poll (0: none). Read once per vehicle (tried again each poll until it reads). Returns the word to
-    /// publish and a line to log (a miss, once per vehicle).
+    /// it this poll (0: none). Read until a reading in range is kept (an out-of-range or zero one, such as an
+    /// uninitialised value right after getting in, is published, so the default lock applies, and read again each
+    /// poll). Returns the word to publish and a line to log (once per vehicle each: a miss, an out-of-range reading).
     pub(crate) fn feed(&mut self, m: &Mem, veh: u64, handle: u32, sim: u64) -> (u64, Option<String>) {
         if (veh, handle) != (self.veh, self.handle) {
             *self = LockTrack { veh, handle, ..LockTrack::default() };
@@ -61,7 +66,19 @@ impl LockTrack {
         let mut line = None;
         if self.raw.is_none() && sim != 0 {
             match read_lock(m, sim) {
-                Ok(v) => self.raw = Some(v),
+                Ok(v) => {
+                    if wheel_core::shaping::game_lock_deg(v, 0.0).1 != wheel_core::shaping::LockUnit::Default {
+                        self.raw = Some(v);
+                    } else {
+                        self.pending = Some(v);
+                        if !std::mem::replace(&mut self.told_default, true) {
+                            line = Some(format!(
+                                "steering lock: reads {v} for vehicle {veh:#x}, out of range; steer_lock_default_deg \
+                                 applies, read again until it is in range"
+                            ));
+                        }
+                    }
+                }
                 Err(why) => {
                     if !std::mem::replace(&mut self.told_miss, true) {
                         line = Some(format!(
@@ -71,7 +88,7 @@ impl LockTrack {
                 }
             }
         }
-        (pack_lock(handle, self.raw), line)
+        (pack_lock(handle, self.raw.or(self.pending)), line)
     }
 }
 
@@ -154,6 +171,35 @@ mod tests {
         assert_eq!(unpack_lock(0, HANDLE), None);
         assert_eq!(unpack_lock(pack_lock(HANDLE, Some(0.0)), HANDLE), Some(0.0), "a zero reading is still a reading");
         assert!(unpack_lock(pack_lock(HANDLE, Some(f32::NAN)), HANDLE).is_some_and(f32::is_nan));
+    }
+
+    #[test]
+    fn an_out_of_range_reading_is_published_but_read_again_until_in_range() {
+        let mut t = LockTrack::default();
+        let zero = car(0.0);
+        let read = |at, len| zero.read(at, len);
+        let (w, line) = t.feed(&Mem(&read), VEH, HANDLE, SIM);
+        assert_eq!(unpack_lock(w, HANDLE), Some(0.0), "published: the default lock applies");
+        assert!(line.is_some_and(|l| l.contains("out of range")));
+        let (w, line) = t.feed(&Mem(&read), VEH, HANDLE, SIM);
+        assert_eq!((unpack_lock(w, HANDLE), line), (Some(0.0), None), "told once");
+        // Unreadable meanwhile: the last reading stays published.
+        let empty = Fake::default();
+        let read_none = |at, len| empty.read(at, len);
+        assert_eq!(unpack_lock(t.feed(&Mem(&read_none), VEH, HANDLE, SIM).0, HANDLE), Some(0.0));
+        // The game fills it in: kept from then on, even if it reads garbage again.
+        let good = car(0.6981);
+        let read_good = |at, len| good.read(at, len);
+        assert_eq!(unpack_lock(t.feed(&Mem(&read_good), VEH, HANDLE, SIM).0, HANDLE), Some(0.6981));
+        let junk = car(500.0);
+        let read_junk = |at, len| junk.read(at, len);
+        assert_eq!(unpack_lock(t.feed(&Mem(&read_junk), VEH, HANDLE, SIM).0, HANDLE), Some(0.6981));
+        // Degrees are accepted too.
+        let mut t = LockTrack::default();
+        let deg = car(35.0);
+        let read_deg = |at, len| deg.read(at, len);
+        assert_eq!(unpack_lock(t.feed(&Mem(&read_deg), VEH, HANDLE, SIM).0, HANDLE), Some(35.0));
+        assert_eq!(unpack_lock(t.feed(&Mem(&read_junk), VEH, HANDLE, SIM).0, HANDLE), Some(35.0));
     }
 
     #[test]
