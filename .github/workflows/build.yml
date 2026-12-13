@@ -1,0 +1,19 @@
+name: build
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - run: cargo build --release -p port-vodka
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gta6_wheel
+          path: target/release/gta6_wheel.dll
+          if-no-files-found: error
