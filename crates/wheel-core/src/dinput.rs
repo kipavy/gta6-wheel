@@ -45,6 +45,23 @@ pub fn pick(devs: &[Dev], wanted: &str) -> Option<usize> {
     devs.iter().position(|d| d.name.to_lowercase().contains(&w))
 }
 
+/// What discovery opens: the wheel, or (probe mode only) a controller opened for input logging only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// The wheel ([`pick`]): its input drives the car, its effects are created.
+    Wheel(usize),
+    /// Probe mode found no wheel ([`pick`] none, e.g. DirectInput does not flag the wheel's force feedback): the
+    /// first game controller that is not an Xbox/XInput pad, opened only so the probe logs its axes and buttons.
+    /// Never used as the wheel, no effects.
+    ProbeOnly(usize),
+}
+
+/// The device discovery opens: [`pick`]'s, else with `probe` on the first non-Xbox, non-XInput controller.
+pub fn choose(devs: &[Dev], wanted: &str, probe: bool) -> Option<Choice> {
+    let _ = probe;
+    pick(devs, wanted).map(Choice::Wheel)
+}
+
 const AXIS_NAMES: [&str; 8] = ["X", "Y", "Z", "Rx", "Ry", "Rz", "Slider0", "Slider1"];
 
 fn pov_text(p: Option<u16>) -> String {
@@ -76,6 +93,45 @@ pub fn probe_diff(a: &RawWheel, b: &RawWheel) -> Vec<String> {
 #[cfg(windows)]
 fn probe_state(r: &RawWheel) -> String {
     format!("axes {:?} buttons {:#x} pov {}", r.axes, r.buttons, pov_text(r.pov))
+}
+
+/// The probe logs an axis only when it has moved more than this (about 2% of 0..65535) from the value last logged
+/// for it: a 1-count jitter at 250 Hz would flood the log.
+pub const PROBE_AXIS_STEP: i64 = 1300;
+/// Every this long (ms) while probing, one summary line per axis (rest, min, max).
+pub const PROBE_SUMMARY_MS: u64 = 5000;
+
+/// Probe-mode logging for one opened device: the lines (without the `probe: ` prefix) for each read.
+#[derive(Debug, Default)]
+pub struct Probe {
+    /// The previous read (None: nothing read yet).
+    prev: Option<RawWheel>,
+    /// Per axis: the value last logged, the first value read (rest), the extremes seen.
+    logged: [i32; 8],
+    rest: [i32; 8],
+    min: [i32; 8],
+    max: [i32; 8],
+    next_summary_ms: u64,
+}
+
+impl Probe {
+    /// The lines for one read at `now_ms`: the full state on the first read; then an axis that moved more than
+    /// [`PROBE_AXIS_STEP`] from its last logged value, each button and hat change, and every [`PROBE_SUMMARY_MS`]
+    /// one summary line per axis.
+    pub fn update(&mut self, raw: &RawWheel, now_ms: u64) -> Vec<String> {
+        let _ = (raw, now_ms);
+        Vec::new()
+    }
+
+    /// Probing ends (turned off, device gone): the summary lines if anything was read, then from scratch.
+    pub fn finish(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Something has been read since the start (or the last [`Probe::finish`]).
+    pub fn active(&self) -> bool {
+        self.prev.is_some()
+    }
 }
 
 #[cfg(windows)]
@@ -794,6 +850,92 @@ mod tests {
         assert_eq!(pick(&[dev("PXN-V99", false, (0x11ff, 0x1211))], ""), None);
         assert_eq!(pick(&[dev("Controller (XInput)", true, (0x1234, 0x0001))], ""), None);
         assert_eq!(pick(&[], ""), None);
+    }
+
+    #[test]
+    fn choose_falls_back_to_a_non_xbox_controller_only_when_probing() {
+        let pxn = dev("PXN-V99", false, (0x11ff, 0x1211));
+        let xbox = dev("Xbox Controller", true, (0x045e, 0x02ff));
+        let xin = dev("Controller (XINPUT STANDARD GAMEPAD)", false, (0x1234, 0x0001));
+        let devs = [xbox.clone(), xin.clone(), pxn.clone()];
+        // Normal play: a wheel without the FFB flag is never picked.
+        assert_eq!(choose(&devs, "", false), None);
+        // Probe: input logging only, skipping Xbox / XInput pads (any case).
+        assert_eq!(choose(&devs, "", true), Some(Choice::ProbeOnly(2)));
+        assert_eq!(choose(&devs, "nomatch", true), Some(Choice::ProbeOnly(2)));
+        assert_eq!(choose(&[xbox.clone(), xin.clone()], "", true), None);
+        assert_eq!(choose(&[], "", true), None);
+        // A wheel that pick finds stays the wheel, probe or not.
+        let ffb = dev("PXN-V99", true, (0x11ff, 0x1211));
+        assert_eq!(choose(&[xbox.clone(), ffb.clone()], "", true), Some(Choice::Wheel(1)));
+        assert_eq!(choose(&[xbox.clone(), ffb], "", false), Some(Choice::Wheel(1)));
+        assert_eq!(choose(&[xbox, pxn], "pxn", false), Some(Choice::Wheel(1)));
+    }
+
+    fn rest() -> RawWheel {
+        RawWheel { axes: [32768; 8], buttons: 0, pov: None }
+    }
+
+    #[test]
+    fn probe_logs_the_full_state_first_then_only_axes_past_the_step() {
+        let mut p = Probe::default();
+        assert!(!p.active());
+        let first = p.update(&rest(), 0);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].starts_with("axes "), "{first:?}");
+        assert!(p.active());
+        // Jitter and small moves: nothing (250 Hz of them would flood the log).
+        let mut r = rest();
+        for (t, v) in [(4, 32769), (8, 32767), (12, 33768), (16, 34068)] {
+            r.axes[0] = v;
+            assert!(p.update(&r, t).is_empty(), "{v}");
+        }
+        // Past 1300 from the value last logged (32768): logged, from that value.
+        r.axes[0] = 34069;
+        assert_eq!(p.update(&r, 20), vec!["axis 0 X: 32768 -> 34069".to_owned()]);
+        // The next step counts from 34069, either way.
+        r.axes[0] = 33000;
+        assert!(p.update(&r, 24).is_empty());
+        r.axes[0] = 32768;
+        assert_eq!(p.update(&r, 28), vec!["axis 0 X: 34069 -> 32768".to_owned()]);
+        // Buttons and the hat: every change, as before.
+        r.buttons |= 1 << 4;
+        assert_eq!(p.update(&r, 32), vec!["button 5: on".to_owned()]);
+        r.pov = Some(9000);
+        assert_eq!(p.update(&r, 36), vec!["pov: centre -> 9000".to_owned()]);
+        r.buttons = 0;
+        r.pov = None;
+        assert_eq!(p.update(&r, 40), vec!["button 5: off".to_owned(), "pov: 9000 -> centre".to_owned()]);
+        assert!(p.update(&r, 44).is_empty());
+    }
+
+    #[test]
+    fn probe_summarises_each_axis_every_five_seconds_and_at_the_end() {
+        let mut p = Probe::default();
+        assert!(p.finish().is_empty(), "nothing read: no summary");
+        let mut r = rest();
+        r.axes[1] = 65535;
+        p.update(&r, 1000);
+        r.axes[1] = 60000;
+        r.axes[2] = 100;
+        assert_eq!(p.update(&r, 5999).len(), 2, "two axis lines, no summary yet");
+        r.axes[2] = 40000;
+        let lines = p.update(&r, 6000);
+        let summary: Vec<&String> = lines.iter().filter(|l| l.contains("summary")).collect();
+        assert_eq!(summary.len(), 8, "{lines:?}");
+        assert_eq!(summary[0], "axis 0 X summary: rest 32768 min 32768 max 32768");
+        assert_eq!(summary[1], "axis 1 Y summary: rest 65535 min 60000 max 65535");
+        assert_eq!(summary[2], "axis 2 Z summary: rest 32768 min 100 max 40000");
+        assert!(p.update(&r, 6004).is_empty(), "next one 5 s later");
+        assert!(p.update(&r, 10_999).is_empty());
+        assert_eq!(p.update(&r, 11_000).len(), 8);
+        // Probe turned off: one last summary, then from scratch.
+        let end = p.finish();
+        assert_eq!(end.len(), 8);
+        assert_eq!(end[1], "axis 1 Y summary: rest 65535 min 60000 max 65535");
+        assert!(!p.active());
+        assert!(p.finish().is_empty());
+        assert!(p.update(&rest(), 12_000)[0].starts_with("axes "), "starts over with the full state");
     }
 
     #[test]

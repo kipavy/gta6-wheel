@@ -44,9 +44,115 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
     }
 }
 
+/// The shortest time (ms) between two updates of one effect (about 50 Hz): a value that keeps changing (the spring
+/// following the speed) must not send SetParameters at the gearbox's update rate.
+pub const MIN_UPDATE_MS: u64 = 20;
+
+/// The sine period (µs) sent before any rumble.
+pub const DEFAULT_SHAKE_PERIOD_US: u32 = 60_000;
+
+/// One effect's sending record: the value the device last accepted and when it was last sent.
+#[derive(Clone, Copy, Debug)]
+pub struct Paced<T> {
+    applied: Option<T>,
+    sent_ms: Option<u64>,
+}
+
+impl<T> Default for Paced<T> {
+    fn default() -> Self {
+        Paced { applied: None, sent_ms: None }
+    }
+}
+
+impl<T: PartialEq + Copy> Paced<T> {
+    /// Whether `v` is to be sent at `now_ms`: it differs from the value applied, and the last send is at least
+    /// [`MIN_UPDATE_MS`] old.
+    pub fn due(&self, v: T, now_ms: u64) -> bool {
+        let _ = (v, now_ms);
+        true
+    }
+
+    /// `v` was sent at `now_ms`; `ok`: the device accepted it (a refusal is sent again, at the same pace).
+    pub fn record(&mut self, v: T, ok: bool, now_ms: u64) {
+        let _ = (v, ok, now_ms);
+    }
+
+    /// Everything to be sent again (effects restarted).
+    pub fn reset(&mut self) {
+        *self = Paced::default();
+    }
+}
+
+/// The sine period to send: with a zero magnitude (or no period) the last one sent (`last`, at first
+/// [`DEFAULT_SHAKE_PERIOD_US`]), so silence is never a period change nor a 1 µs period.
+pub fn shake_period(magnitude: u32, period_us: u32, last: &mut u32) -> u32 {
+    let _ = (magnitude, last);
+    period_us
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_spring_moves_in_steps_of_100() {
+        let mut s = d();
+        s.ffb = true;
+        s.spring = 30;
+        s.spring_speed = 40;
+        // 34.92% -> 3492 -> 3500; 34.8% -> 3500; 34.4% -> 3400.
+        assert_eq!(compute(Some(&car(0.123)), (0, 0), &s).spring_coeff, 3500);
+        assert_eq!(compute(Some(&car(0.12)), (0, 0), &s).spring_coeff, 3500);
+        assert_eq!(compute(Some(&car(0.11)), (0, 0), &s).spring_coeff, 3400);
+        // A slowly changing speed: a handful of distinct values, not one per tick.
+        let mut values: Vec<i32> = (0..=1000).map(|i| compute(Some(&car(i as f32 / 1000.0)), (0, 0), &s).spring_coeff).collect();
+        values.dedup();
+        assert_eq!(values.len(), 41, "30% to 70%, steps of 1%");
+        assert!(values.iter().all(|v| v % 100 == 0));
+    }
+
+    #[test]
+    fn an_effect_is_sent_when_changed_at_most_every_20_ms() {
+        let mut p: Paced<i32> = Paced::default();
+        assert!(p.due(3000, 0), "never sent");
+        p.record(3000, true, 0);
+        assert!(!p.due(3000, 100), "unchanged: not again");
+        assert!(!p.due(3100, 10), "changed 10 ms later: waits");
+        assert!(!p.due(3100, 19));
+        assert!(p.due(3100, 20));
+        // Refused: sent again, but at the same pace.
+        p.record(3100, false, 20);
+        assert!(!p.due(3100, 30));
+        assert!(p.due(3100, 40));
+        p.record(3100, true, 40);
+        assert!(!p.due(3100, 1000));
+        p.reset();
+        assert!(p.due(3100, 1000), "restarted: everything again");
+    }
+
+    #[test]
+    fn a_refused_effect_does_not_resend_the_others() {
+        let (mut spring, mut damper) = (Paced::<i32>::default(), Paced::<i32>::default());
+        spring.record(3000, false, 0);
+        damper.record(1500, true, 0);
+        for t in [20, 40, 60] {
+            assert!(spring.due(3000, t), "{t}: the refused one is retried");
+            spring.record(3000, false, t);
+            assert!(!damper.due(1500, t), "{t}: the accepted one is not resent");
+        }
+    }
+
+    #[test]
+    fn silence_keeps_the_last_shake_period() {
+        let mut last = DEFAULT_SHAKE_PERIOD_US;
+        assert_eq!(shake_period(0, 0, &mut last), 60_000, "never a 0 (sent as 1 µs) period");
+        assert_eq!(shake_period(5000, 25_000, &mut last), 25_000);
+        assert_eq!(last, 25_000);
+        assert_eq!(shake_period(0, 0, &mut last), 25_000, "silence: unchanged, no SetParameters for the period");
+        assert_eq!(shake_period(0, 60_000, &mut last), 25_000);
+        assert_eq!(shake_period(3000, 60_000, &mut last), 60_000);
+        assert_eq!(shake_period(3000, 0, &mut last), 60_000);
+    }
 
     fn d() -> Settings {
         Settings::default()

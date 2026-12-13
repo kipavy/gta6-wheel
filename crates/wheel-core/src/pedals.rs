@@ -264,10 +264,15 @@ mod tests {
             assert_eq!(map_pedals(Some(-1), mode, -10.0, 0.0, 0.8), (0.0, 0.8), "rolling back: brakes");
             assert_eq!(map_pedals(Some(-1), mode, -1.0, 0.0, 0.8), (0.0, 0.0), "stopped: nothing");
             assert_eq!(map_pedals(Some(-1), mode, 0.0, 0.0, 0.8), (0.0, 0.0));
-            assert_eq!(map_pedals(Some(-1), mode, 10.0, 0.0, 0.8), (0.0, 0.0), "rolling forward: nothing");
+            // Rolling forward in R (a trusted matrix speed): the game's LT brakes a car moving forward (mirror of R11).
+            assert_eq!(map_pedals(Some(-1), mode, 30.0, 0.0, 0.8), (0.8, 0.0), "rolling forward: LT brakes");
+            assert_eq!(map_pedals(Some(-1), mode, 1.5, 0.0, 0.8), (0.0, 0.0), "barely rolling forward: nothing");
         }
         // Both pedals: throttle backward, brake on RT while rolling back.
         assert_eq!(map_pedals(Some(-1), H, -10.0, 0.5, 0.4), (0.5, 0.4));
+        // Both pedals rolling forward in R: both on LT, the stronger.
+        assert_eq!(map_pedals(Some(-1), H, 10.0, 0.5, 0.8), (0.8, 0.0));
+        assert_eq!(map_pedals(Some(-1), H, 10.0, 0.9, 0.3), (0.9, 0.0));
     }
 
     #[test]
@@ -302,6 +307,8 @@ mod tests {
         assert_eq!(map_pedals(Some(1), H, STOPPED_KMH + 0.1, 0.0, 1.0), (1.0, 0.0));
         assert_eq!(map_pedals(Some(-1), H, -STOPPED_KMH, 0.0, 1.0), (0.0, 0.0));
         assert_eq!(map_pedals(Some(-1), H, -STOPPED_KMH - 0.1, 0.0, 1.0), (0.0, 1.0));
+        assert_eq!(map_pedals(Some(-1), H, STOPPED_KMH, 0.0, 1.0), (0.0, 0.0));
+        assert_eq!(map_pedals(Some(-1), H, STOPPED_KMH + 0.1, 0.0, 1.0), (1.0, 0.0));
     }
 
     #[test]
