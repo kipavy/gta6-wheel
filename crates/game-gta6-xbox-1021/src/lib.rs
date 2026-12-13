@@ -1,11 +1,14 @@
-//! Gearbox hook and car state for GTA VI, Xbox Series build 1.0.2.1.
+//! Gearbox hook, car state and the player's vehicle for GTA VI, Xbox Series build 1.0.2.1.
 //!
 //! The gearbox code is adapted from Manual-6 (https://github.com/jackonick/Manual-6),
-//! GPL-3.0-or-later; see `gearbox/mod.rs` and `gearbox/hook.rs`.
+//! GPL-3.0-or-later; see `gearbox/mod.rs` and `gearbox/hook.rs`. The player-vehicle detection is ported from
+//! VODKA (https://github.com/skuza-oss/vodka), GPL-3.0; see `player.rs`.
 
 pub mod gearbox;
 pub mod image;
+pub mod player;
 
 #[cfg(windows)]
 pub use gearbox::install;
 pub use gearbox::{drain_log, player_car, set_driver};
+pub use player::{player_vehicle, PlayerVehicle, VehicleKind};

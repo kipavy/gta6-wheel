@@ -23,7 +23,8 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 - Adjustable wheel rotation (900° by default) and steering lock.
 - **Three analog pedals**: throttle, brake, clutch; a small rest dead zone ignores Hall-sensor noise.
 - Wheel buttons can be mapped to any pad button (horn, camera, exit vehicle…).
-- **Active only in a car**: on foot the wheel sends nothing, and your pad / keyboard work as usual.
+- **Active only in the driver's seat of a car** (read from game memory, as VODKA does): on foot, as a passenger,
+  on a bike, boat or aircraft the wheel sends nothing, and your pad / keyboard work as usual.
 
 ### Gearbox (phase 1, built on [Manual-6](https://github.com/jackonick/Manual-6))
 - Drives the **game's own gearbox**: its shift timing, torque cut, rev limiter and engine braking.
@@ -45,13 +46,14 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
   Invalid values fall back to defaults with a warning in the log.
 - **Probe mode** logs every axis and button, to set up any wheel without code.
 - `gta6_wheel.log`: car found, gears, wheel found/lost…
-- **Fake wheel mode**: a pad + keyboard stand in for a wheel, for testing without one.
+- **Fake wheel mode**: a pad + keyboard stand in for a wheel, for testing without one (gear-mode key: `fake_mode_key`,
+  Insert by default; the H-pattern drives as an automatic until you press a gear key 0-6 or 9).
 
 ### Known phase 1 limits
 - Steering still goes through the game's virtual stick (with its smoothing): not 1:1 yet.
 - Pedals have 256 steps.
-- No steering in electric cars; the wheel turns on once the car is detected (first touch of the throttle); the wheel
-  may stay active on motorbikes.
+- Electric cars: steering, pedals and force feedback work, but no gearbox (they have none). In other cars the gearbox
+  is taken over once your car is identified: about a quarter second of part throttle after getting in.
 - No in-game menu.
 
 ### Phase 2 (reverse engineering, not guaranteed)
@@ -74,7 +76,8 @@ hooks), `crates/port-vodka` (the DLL).
 - [Manual-6](https://github.com/jackonick/Manual-6) by jackonick: gearbox hook and game research (GPL-3.0).
 - [wheel-support](https://github.com/ChuangHoward902/wheel-support) by ChuangHoward902: DirectInput force feedback
   (GPL-3.0).
-- [VODKA](https://github.com/skuza-oss/vodka) and the VIctory family of runtimes.
+- [VODKA](https://github.com/skuza-oss/vodka) and the VIctory family of runtimes; the player-vehicle detection is
+  ported from VODKA's seat detection (GPL-3.0).
 - ikt's *Manual Transmission & Steering Wheel Support* for GTA V, as the model for force feedback.
 
 ## License

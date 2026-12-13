@@ -1,11 +1,12 @@
 //! XInput import hooks on `vodka.exe`: a virtual pad slot, a hidden slot, rumble capture.
 //!
 //! The hooks chain to whatever the import slots held when patched (the system DLL, or Kerosene's
-//! `xinput1_4.dll` proxy). Someone patching the slots after us (ViceHook) is detected and logged, not fought.
-//! Whether that hook still chains through ours is then checked with a call counter on `XInputGetState` and
-//! logged once either way (still chained, or no longer called).
+//! `xinput1_4.dll` proxy). A module re-patching a slot after us (Kerosene/ViceHook, which does not chain through
+//! ours) is put back behind our hook, at most 5 times per slot ([`Hook`]). A call counter on `XInputGetState`
+//! then says, once, whether our hook is still called.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use wheel_core::log;
@@ -49,14 +50,11 @@ struct Vibration {
 type GetFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 type SetFn = unsafe extern "system" fn(u32, *mut Vibration) -> u32;
 
-/// What the import slots held when patched (0 until then; set before the slot is swapped).
-static ORIG_GET: AtomicUsize = AtomicUsize::new(0);
-static ORIG_SET: AtomicUsize = AtomicUsize::new(0);
-/// Addresses of the patched import slots (0 if not patched).
-static GET_SLOT: AtomicUsize = AtomicUsize::new(0);
-static SET_SLOT: AtomicUsize = AtomicUsize::new(0);
-static GET_REPATCH_LOGGED: AtomicBool = AtomicBool::new(false);
-static SET_REPATCH_LOGGED: AtomicBool = AtomicBool::new(false);
+/// The `XInputGetState` / `XInputSetState` import slots and what our hooks chain to.
+static GET: Hook = Hook::new();
+static SET: Hook = Hook::new();
+/// Re-patches of one slot after another module took it, per session.
+pub(crate) const MAX_REPATCH: usize = 5;
 /// Calls into our `XInputGetState` hook.
 static GET_CALLS: AtomicU64 = AtomicU64::new(0);
 /// Whether the hook still chains after a re-patch (runtime thread only).
@@ -103,6 +101,127 @@ impl Packet {
         }
         self.n
     }
+}
+
+/// One hooked import slot: the slot, and the functions our hook chains to.
+///
+/// When another module re-patches the slot (Kerosene/ViceHook did, without chaining through ours), the 2 s
+/// check stores what the slot now holds as our new original and puts our hook back on top: game → ours →
+/// theirs → … → the real function. At most [`MAX_REPATCH`] times per slot, then the slot is left to them.
+///
+/// The originals of every level are kept: a module that chains to what it found in the slot (ours) calls back
+/// into our hook from inside it; that nested call (counted per thread, [`enter`]) goes to the original of the
+/// level below, so the chain never loops.
+pub(crate) struct Hook {
+    /// The import slot's address (0: not hooked).
+    slot: AtomicUsize,
+    /// `origs[0]` what the slot held when first patched, `origs[n]` what it held at the n-th re-patch.
+    origs: [AtomicUsize; MAX_REPATCH + 1],
+    /// The current level (index into `origs`).
+    level: AtomicUsize,
+    /// Re-patches tried.
+    attempts: AtomicUsize,
+    /// The slot was found taken at least once (starts the chain watch).
+    stolen: AtomicBool,
+    /// Gave up after [`MAX_REPATCH`] (logged once).
+    gave_up: AtomicBool,
+}
+
+/// What a check of a hooked slot did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Steal {
+    /// Not hooked, or still ours.
+    Ours,
+    /// Taken by another module (now holding `target`): our hook is back on top, chaining to `target`; re-patch
+    /// `n` of [`MAX_REPATCH`].
+    Repatched { n: usize, target: usize },
+    /// Taken, and putting our hook back failed.
+    Failed(String),
+    /// Taken again after [`MAX_REPATCH`] re-patches (now holding the value): left to the other module.
+    GaveUp(usize),
+    /// Still taken, already given up.
+    GivenUp,
+}
+
+impl Hook {
+    pub(crate) const fn new() -> Self {
+        Hook {
+            slot: AtomicUsize::new(0),
+            origs: [const { AtomicUsize::new(0) }; MAX_REPATCH + 1],
+            level: AtomicUsize::new(0),
+            attempts: AtomicUsize::new(0),
+            stolen: AtomicBool::new(false),
+            gave_up: AtomicBool::new(false),
+        }
+    }
+
+    /// The original for a call `depth` levels deep in our own hook on this thread (0: the outermost call).
+    pub(crate) fn orig(&self, depth: usize) -> usize {
+        let level = self.level.load(SeqCst).min(MAX_REPATCH);
+        self.origs[level.saturating_sub(depth)].load(SeqCst)
+    }
+
+    /// Patches `slot` to `ours` (saving what it held as the first original); returns that original.
+    pub(crate) fn install(&self, slot: usize, ours: usize) -> Result<usize, String> {
+        let prev = iat::patch_slot(slot, ours, &|p| self.origs[0].store(p, SeqCst))?;
+        self.slot.store(slot, SeqCst);
+        Ok(prev)
+    }
+
+    /// The 2 s check: whether the slot still holds `ours`, re-patching it if not.
+    pub(crate) fn check(&self, ours: usize) -> Steal {
+        if ours != 0 {
+            return Steal::Ours;
+        }
+        let slot = self.slot.load(SeqCst);
+        if slot == 0 {
+            return Steal::Ours;
+        }
+        let now = iat::read(slot);
+        if now == ours {
+            return Steal::Ours;
+        }
+        self.stolen.store(true, SeqCst);
+        if self.attempts.load(SeqCst) >= MAX_REPATCH {
+            return if self.gave_up.swap(true, SeqCst) { Steal::GivenUp } else { Steal::GaveUp(now) };
+        }
+        let n = self.attempts.fetch_add(1, SeqCst) + 1;
+        // The new original is stored (and the level raised) before the swap: the first call through our hook
+        // already chains to it.
+        match iat::patch_slot(slot, ours, &|p| {
+            self.origs[n].store(p, SeqCst);
+            self.level.store(n, SeqCst);
+        }) {
+            Ok(target) => Steal::Repatched { n, target },
+            Err(e) => Steal::Failed(e),
+        }
+    }
+
+    fn stolen(&self) -> bool {
+        self.stolen.load(SeqCst)
+    }
+}
+
+thread_local! {
+    /// How deep this thread is in our XInput hooks (or [`real_state`]).
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Calls deeper than this in our own hooks are refused (a chain that loops anyway).
+const MAX_DEPTH: usize = MAX_REPATCH + 2;
+
+/// Enters one of our hooks on this thread: the depth before (0: the outermost call).
+fn enter() -> usize {
+    DEPTH.try_with(|d| {
+        let v = d.get();
+        d.set(v.saturating_add(1));
+        v
+    })
+    .unwrap_or(MAX_DEPTH)
+}
+
+fn leave() {
+    let _ = DEPTH.try_with(|d| d.set(d.get().saturating_sub(1)));
 }
 
 /// What the call counter says about a hook that re-patched our import slot.
@@ -188,18 +307,44 @@ fn slot_atomic(a: &AtomicU32) -> Option<u32> {
 
 /// The original `XInputGetState` for `slot` (bypassing our hook): `None` when not connected or not hooked.
 pub fn real_state(slot: u32) -> Option<XInputState> {
-    let f = ORIG_GET.load(Relaxed);
-    if f == 0 {
-        return None;
-    }
-    let mut st = XInputState::default();
-    // SAFETY: `f` is the pointer the import slot held before our patch: an `XInputGetState` with this ABI;
-    // `st` is a valid XINPUT_STATE.
-    let r = unsafe { core::mem::transmute::<usize, GetFn>(f)(slot, &mut st) };
-    (r == ERROR_SUCCESS).then_some(st)
+    // Counted as a call into our hook: a chained module calling back into ours goes on down the chain.
+    let depth = enter();
+    let f = if depth < MAX_DEPTH { GET.orig(depth) } else { 0 };
+    let r = if f == 0 {
+        None
+    } else {
+        let mut st = XInputState::default();
+        // SAFETY: `f` is a pointer an import slot held before our patch (the real function or the module that
+        // re-patched the slot): an `XInputGetState` with this ABI; `st` is a valid XINPUT_STATE.
+        let r = unsafe { core::mem::transmute::<usize, GetFn>(f)(slot, &mut st) };
+        (r == ERROR_SUCCESS).then_some(st)
+    };
+    leave();
+    r
 }
 
 unsafe extern "system" fn get_state(slot: u32, out: *mut XInputState) -> u32 {
+    let depth = enter();
+    let r = if depth == 0 {
+        // SAFETY: the caller's arguments, as XInputGetState gets them.
+        unsafe { get_state_outer(slot, out) }
+    } else if depth < MAX_DEPTH {
+        // Called back by a module that chains to what it found in the slot (our hook): on down the chain.
+        match GET.orig(depth) {
+            0 => ERROR_DEVICE_NOT_CONNECTED,
+            // SAFETY: a saved original `XInputGetState`; arguments passed through unchanged.
+            f => unsafe { core::mem::transmute::<usize, GetFn>(f)(slot, out) },
+        }
+    } else {
+        ERROR_DEVICE_NOT_CONNECTED
+    };
+    leave();
+    r
+}
+
+/// # Safety
+/// As `XInputGetState`: `out` null or a writable XINPUT_STATE.
+unsafe fn get_state_outer(slot: u32, out: *mut XInputState) -> u32 {
     GET_CALLS.fetch_add(1, Relaxed);
     if slot_atomic(&HIDDEN) == Some(slot) {
         return ERROR_DEVICE_NOT_CONNECTED;
@@ -216,7 +361,7 @@ unsafe extern "system" fn get_state(slot: u32, out: *mut XInputState) -> u32 {
         unsafe { out.write_unaligned(unpack(v)) };
         return ERROR_SUCCESS;
     }
-    match ORIG_GET.load(Relaxed) {
+    match GET.orig(0) {
         0 => ERROR_DEVICE_NOT_CONNECTED,
         // SAFETY: the saved original `XInputGetState`; arguments passed through unchanged.
         f => unsafe { core::mem::transmute::<usize, GetFn>(f)(slot, out) },
@@ -224,6 +369,26 @@ unsafe extern "system" fn get_state(slot: u32, out: *mut XInputState) -> u32 {
 }
 
 unsafe extern "system" fn set_state(slot: u32, vib: *mut Vibration) -> u32 {
+    let depth = enter();
+    let r = if depth == 0 {
+        // SAFETY: the caller's arguments, as XInputSetState gets them.
+        unsafe { set_state_outer(slot, vib) }
+    } else if depth < MAX_DEPTH {
+        match SET.orig(depth) {
+            0 => ERROR_DEVICE_NOT_CONNECTED,
+            // SAFETY: a saved original `XInputSetState`; arguments passed through unchanged.
+            f => unsafe { core::mem::transmute::<usize, SetFn>(f)(slot, vib) },
+        }
+    } else {
+        ERROR_DEVICE_NOT_CONNECTED
+    };
+    leave();
+    r
+}
+
+/// # Safety
+/// As `XInputSetState`: `vib` null or a readable XINPUT_VIBRATION.
+unsafe fn set_state_outer(slot: u32, vib: *mut Vibration) -> u32 {
     if slot_atomic(&VIRTUAL) == Some(slot) {
         if PAD.load(Relaxed) & PRESENT == 0 {
             return ERROR_DEVICE_NOT_CONNECTED;
@@ -236,7 +401,7 @@ unsafe extern "system" fn set_state(slot: u32, vib: *mut Vibration) -> u32 {
         RUMBLE.store((u32::from(v.left) << 16) | u32::from(v.right), Relaxed);
         return ERROR_SUCCESS;
     }
-    match ORIG_SET.load(Relaxed) {
+    match SET.orig(0) {
         0 => ERROR_DEVICE_NOT_CONNECTED,
         // SAFETY: the saved original `XInputSetState`; arguments passed through unchanged.
         f => unsafe { core::mem::transmute::<usize, SetFn>(f)(slot, vib) },
@@ -276,55 +441,58 @@ pub fn install() -> Result<(), String> {
     let exe = unsafe { GetModuleHandleW(core::ptr::null()) };
     let get_slot = iat::find(exe, "xinput", "XInputGetState")?;
     // The original first, then the virtual slot, then the swap: no call reaches our hook before both are set.
-    ORIG_GET.store(iat::read(get_slot), Relaxed);
+    GET.origs[0].store(iat::read(get_slot), SeqCst);
     let c = connected();
     log::line(format!("xinput: pads connected at install: {c:?}"));
     set_virtual_slot(pick_virtual(c, slot_atomic(&RESERVED)));
-    let prev = iat::patch_slot(get_slot, get_state as GetFn as usize, &|p| ORIG_GET.store(p, Relaxed))?;
-    GET_SLOT.store(get_slot, Relaxed);
+    let prev = GET.install(get_slot, get_state as GetFn as usize)?;
     log::line(format!("xinput hooked: XInputGetState import at {get_slot:#x}, chaining to {prev:#x}"));
-    match iat::patch(exe, "xinput", "XInputSetState", set_state as SetFn as usize, &|p| ORIG_SET.store(p, Relaxed)) {
-        Ok(p) => {
-            SET_SLOT.store(p.slot, Relaxed);
-            log::line(format!("xinput hooked: XInputSetState import at {:#x}, chaining to {:#x}", p.slot, p.prev));
+    let set = iat::find(exe, "xinput", "XInputSetState").and_then(|slot| {
+        SET.install(slot, set_state as SetFn as usize).map(|prev| (slot, prev)).map_err(|e| format!("XInputSetState: {e}"))
+    });
+    match set {
+        Ok((slot, prev)) => {
+            log::line(format!("xinput hooked: XInputSetState import at {slot:#x}, chaining to {prev:#x}"))
         }
         Err(e) => log::line(format!("xinput: XInputSetState not hooked ({e}), no game rumble on the wheel")),
     }
     Ok(())
 }
 
-/// Logs once if the slot no longer holds our hook; returns whether it was re-patched.
-fn check_slot(slot: &AtomicUsize, ours: usize, name: &str, logged: &AtomicBool) -> bool {
-    let addr = slot.load(Relaxed);
-    if addr == 0 {
-        return false;
+/// Checks one hooked slot (re-patching it if another module took it) and logs what happened.
+fn check_slot(hook: &Hook, ours: usize, name: &str) {
+    match hook.check(ours) {
+        Steal::Ours | Steal::GivenUp => {}
+        Steal::Repatched { n, target } => log::line(format!(
+            "xinput: {name} import re-patched by another module; our hook put back on top, chaining to {target:#x} (re-patch {n}/{MAX_REPATCH})"
+        )),
+        Steal::Failed(e) => log::line(format!("xinput: {name} import re-patched by another module; putting ours back failed: {e}")),
+        Steal::GaveUp(now) => log::line(format!(
+            "xinput: {name} import re-patched again (now {now:#x}); gave up after {MAX_REPATCH} re-patches, the other module comes first"
+        )),
     }
-    let now = iat::read(addr);
-    if now != ours && !logged.swap(true, Relaxed) {
-        log::line(format!(
-            "xinput: {name} import re-patched by another module (now {now:#x}); not re-patching, checking it chains through ours"
-        ));
-    }
-    logged.load(Relaxed)
 }
 
-/// Every 2 s from the runtime: re-patch detection, the chain check (`focused` = the game window exists and is
-/// focused) and the virtual slot re-check (a real pad that appeared in it, or fake-wheel mode reserving it,
-/// moves the virtual pad to the next free slot).
+/// Every 2 s from the runtime: re-patch detection and re-patching, the chain check (`focused` = the game window
+/// exists and is focused) and the virtual slot re-check (a real pad that appeared in it, or fake-wheel mode
+/// reserving it, moves the virtual pad to the next free slot).
 pub fn check(focused: bool) {
-    if check_slot(&GET_SLOT, get_state as GetFn as usize, "XInputGetState", &GET_REPATCH_LOGGED) {
+    check_slot(&GET, get_state as GetFn as usize, "XInputGetState");
+    if GET.stolen() {
         let verdict =
             CHAIN.lock().unwrap_or_else(PoisonError::into_inner).update(GET_CALLS.load(Relaxed), Instant::now(), focused);
         match verdict {
-            Some(Chain::StillChained) => log::line("xinput: XInputGetState re-patched by another module, still chained through ours"),
-            Some(Chain::NotCalled) => {
-                log::line("xinput: XInputGetState hook no longer called (the other hook does not chain through ours)")
+            Some(Chain::StillChained) => {
+                log::line("xinput: XInputGetState hook still called after another module re-patched the import")
             }
+            Some(Chain::NotCalled) => log::line(
+                "xinput: XInputGetState hook no longer called (the game reaches XInput without going through ours)",
+            ),
             None => {}
         }
     }
-    check_slot(&SET_SLOT, set_state as SetFn as usize, "XInputSetState", &SET_REPATCH_LOGGED);
-    if ORIG_GET.load(Relaxed) != 0 {
+    check_slot(&SET, set_state as SetFn as usize, "XInputSetState");
+    if GET.orig(0) != 0 {
         set_virtual_slot(next_virtual(slot_atomic(&VIRTUAL), connected(), slot_atomic(&RESERVED)));
     }
 }
@@ -431,5 +599,51 @@ mod tests {
         assert_eq!(w.update(100, at(t0, 8), true), None);
         assert_eq!(w.update(100, at(t0, 10), true), Some(Chain::NotCalled));
         assert_eq!(w.update(100, at(t0, 12), true), None);
+    }
+
+    #[test]
+    fn repatch_on_steal_updates_orig_and_stops_after_5() {
+        const OURS: usize = 0x5000;
+        const REAL: usize = 0x1000;
+        // A heap cell standing in for the import slot.
+        let cell = Box::new(AtomicUsize::new(REAL));
+        let slot = &*cell as *const AtomicUsize as usize;
+        let hook = Hook::new();
+        assert_eq!(hook.check(OURS), Steal::Ours, "not hooked yet");
+        assert_eq!(hook.install(slot, OURS), Ok(REAL));
+        assert_eq!((cell.load(SeqCst), hook.orig(0)), (OURS, REAL));
+        assert_eq!(hook.check(OURS), Steal::Ours);
+        assert!(!hook.stolen());
+        for n in 1..=MAX_REPATCH {
+            let theirs = 0x2000 + n * 0x100;
+            cell.store(theirs, SeqCst);
+            assert_eq!(hook.check(OURS), Steal::Repatched { n, target: theirs });
+            assert_eq!(cell.load(SeqCst), OURS, "ours on top again");
+            assert_eq!(hook.orig(0), theirs, "the outermost call chains to theirs");
+            // A module that chains to what it found (ours) calls back in: one level down each time.
+            assert_eq!(hook.orig(1), if n == 1 { REAL } else { theirs - 0x100 });
+            assert_eq!(hook.orig(n), REAL);
+            assert_eq!(hook.orig(n + 5), REAL, "deeper than the levels: the real function");
+        }
+        assert!(hook.stolen());
+        // A sixth steal is left alone, logged once.
+        cell.store(0x9000, SeqCst);
+        assert_eq!(hook.check(OURS), Steal::GaveUp(0x9000));
+        assert_eq!(cell.load(SeqCst), 0x9000, "not re-patched");
+        assert_eq!(hook.check(OURS), Steal::GivenUp);
+        assert_eq!(hook.orig(0), 0x2000 + MAX_REPATCH * 0x100);
+    }
+
+    #[test]
+    fn nested_calls_count_depth_per_thread() {
+        assert_eq!(enter(), 0);
+        assert_eq!(enter(), 1);
+        leave();
+        leave();
+        assert_eq!(enter(), 0);
+        leave();
+        leave();
+        assert_eq!(enter(), 0, "never below zero");
+        leave();
     }
 }

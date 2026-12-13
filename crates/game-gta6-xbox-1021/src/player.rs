@@ -1,0 +1,738 @@
+//! The player's vehicle: whether the player is seated in one, which one, in which seat, and its type.
+//!
+//! Ported from VODKA (https://github.com/skuza-oss/vodka) `crates/larp-hle/src/vehicle.rs` (`seat()`,
+//! `in_play()`, `vehicle_ped_is_in()`, `is_driver_of()`, `veh_seat_comp()`, `ped_from_pool_ref()`,
+//! `ecs_slot_with_size()`, `veh_has_tag()`, `vehicle_model_type()`), upstream commit
+//! ad61e45734ef790fe2de3f16e425eb566e48fc2d, by its authors. License: GPL-3.0 (this crate is GPL-3.0-or-later).
+//! The chain is VODKA's, offset for offset and check for check (every `ptr_ok`, bound and type-byte check);
+//! what differs: every read goes through a reader that refuses memory that is not committed and readable
+//! (VirtualQuery), so a freed entity gives "unknown" instead of a fault, and any failed read means "not in a
+//! vehicle". VODKA's map-screen check (`mouselook::map_active`) is VODKA's own state and is not ported.
+//!
+//! Memory reads only, no natives, no hook: [`start`] runs a poller on our own thread (every 50 ms, like VODKA's
+//! pad thread) that publishes the result to atomics; [`player_vehicle`] reads them (cheap, from any thread,
+//! the gearbox hook included). A change is published after 2 consecutive identical samples. While the game is
+//! paused or in its frontend the last published value is kept.
+//!
+//! (RVAs from the preferred base 0x140000000; every address is the mapped base + RVA.)
+
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Release};
+
+const UI_FRONTEND_ACTIVE: u64 = 0x0984_8c01;
+const USER_PAUSE: u64 = 0x0abb_e2e0;
+const MENU_PAUSE: u64 = 0x0abb_e2e1;
+const SYS_PAUSE: u64 = 0x0744_6278;
+const LOCAL_PLAYER: u64 = 0x0ab5_6e38;
+
+const ENTITY_TYPE_VEHICLE: u8 = 2;
+const ENTITY_TYPE_PED: u8 = 3;
+const INVALID_HANDLE_IDX: u32 = 0x0001_ffff;
+/// Vehicle model info (`[veh + 0x20]`): `(u8 [+0x99] & 7) == 5` is a vehicle; `u32 [+0x1dc]` is `eVehicleType`.
+const MODEL_TYPE_MASK: u8 = 0x07;
+const MODEL_TYPE_VEHICLE: u8 = 5;
+const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
+
+const PED_COMP_STRIDE: u64 = 0x0abb_eecc;
+const PED_COMP_MAP: u64 = 0x0abb_eed8;
+const PED_COMP_POOLS: u64 = 0x0abb_eee8;
+const PED_COMP_VEH_ALT: u64 = 0x46;
+const PED_COMP_VEHICLE: u64 = 0x47;
+const PED_IN_VEHICLE_BIT: u32 = 0x20;
+const PED_POOL: u64 = 0x0abb_6918;
+const ENTITY_POOL_PED: u64 = 0x0abb_e7d8;
+const GLOBAL_COMP_REGISTRY: u64 = 0x0abb_f3b0;
+const GLOBAL_COMP_REG_STRIDE: u64 = 0x238;
+const VEH_SEAT_COMP_SLOT_OFF: u64 = 0x77;
+const VEH_COMP_STRIDE: u64 = 0x0abb_dfe4;
+const VEH_COMP_MAP: u64 = 0x0abb_dff0;
+const VEH_COMP_POOLS: u64 = 0x0abb_e000;
+const VEH_COMP_TAGS: u64 = 0x0d;
+const VEH_TAGS_BITSET_OFF: u64 = 0x680;
+const VEH_TAG_MGR: u64 = 0x0856_6280;
+const VEH_TAG_WHEELCHAIR: u32 = 0xb9c8_d333;
+
+/// The poller's period.
+const POLL_MS: u64 = 50;
+
+/// `eVehicleType` of the player's vehicle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VehicleKind {
+    /// Type 0: cars, and trucks, vans and buses too.
+    Car,
+    Quad,
+    Bike,
+    Bicycle,
+    Boat,
+    Plane,
+    Heli,
+    Blimp,
+    Train,
+    /// Any other type (`u32::MAX`: the model info could not be read).
+    Other(u32),
+}
+
+impl VehicleKind {
+    /// From `eVehicleType`: 0 car, 1 plane, 2 quad, 5 heli, 6 blimp, 7 bike, 8 bicycle, 9-11 boat, 12-13 train.
+    pub fn from_type(t: u32) -> Self {
+        match t {
+            0 => VehicleKind::Car,
+            1 => VehicleKind::Plane,
+            2 => VehicleKind::Quad,
+            5 => VehicleKind::Heli,
+            6 => VehicleKind::Blimp,
+            7 => VehicleKind::Bike,
+            8 => VehicleKind::Bicycle,
+            9..=11 => VehicleKind::Boat,
+            12 | 13 => VehicleKind::Train,
+            t => VehicleKind::Other(t),
+        }
+    }
+
+    /// The kinds the wheel drives (a gearbox, four wheels).
+    pub fn drivable(self) -> bool {
+        matches!(self, VehicleKind::Car | VehicleKind::Quad)
+    }
+
+    /// `(code, raw)` for the atomics: code 0..=9, raw only for `Other`.
+    fn code(self) -> (u8, u32) {
+        match self {
+            VehicleKind::Car => (0, 0),
+            VehicleKind::Quad => (1, 0),
+            VehicleKind::Bike => (2, 0),
+            VehicleKind::Bicycle => (3, 0),
+            VehicleKind::Boat => (4, 0),
+            VehicleKind::Plane => (5, 0),
+            VehicleKind::Heli => (6, 0),
+            VehicleKind::Blimp => (7, 0),
+            VehicleKind::Train => (8, 0),
+            VehicleKind::Other(t) => (9, t),
+        }
+    }
+
+    fn from_code(code: u8, raw: u32) -> Self {
+        match code {
+            0 => VehicleKind::Car,
+            1 => VehicleKind::Quad,
+            2 => VehicleKind::Bike,
+            3 => VehicleKind::Bicycle,
+            4 => VehicleKind::Boat,
+            5 => VehicleKind::Plane,
+            6 => VehicleKind::Heli,
+            7 => VehicleKind::Blimp,
+            8 => VehicleKind::Train,
+            _ => VehicleKind::Other(raw),
+        }
+    }
+}
+
+/// The vehicle the player is seated in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayerVehicle {
+    /// The `CVehicle`.
+    pub ptr: usize,
+    /// Its ECS handle (`+0x9c`).
+    pub handle: u32,
+    /// In the driver's seat (a wheelchair counts as a passenger, as in VODKA).
+    pub driver: bool,
+    pub kind: VehicleKind,
+}
+
+impl PlayerVehicle {
+    /// Whether the wheel drives it: the player is the driver of a car or a quad.
+    pub fn wheel(&self) -> bool {
+        self.driver && self.kind.drivable()
+    }
+}
+
+/// A memory reader: `len` bytes at an address, `None` when they cannot be read.
+pub(crate) type Read<'a> = &'a dyn Fn(u64, usize) -> Option<Vec<u8>>;
+
+/// Little-endian reads through a [`Read`].
+struct Mem<'a>(Read<'a>);
+
+impl Mem<'_> {
+    fn bytes<const N: usize>(&self, at: u64) -> Option<[u8; N]> {
+        let v = (self.0)(at, N)?;
+        v.get(..N)?.try_into().ok()
+    }
+    fn u8(&self, at: u64) -> Option<u8> {
+        self.bytes::<1>(at).map(|b| b[0])
+    }
+    fn u16(&self, at: u64) -> Option<u16> {
+        self.bytes(at).map(u16::from_le_bytes)
+    }
+    fn u32(&self, at: u64) -> Option<u32> {
+        self.bytes(at).map(u32::from_le_bytes)
+    }
+    fn u64(&self, at: u64) -> Option<u64> {
+        self.bytes(at).map(u64::from_le_bytes)
+    }
+}
+
+fn ptr_ok(at: u64) -> bool {
+    at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
+}
+
+fn ptr_ok_u16(at: u64) -> bool {
+    at >= 0x1_0000 && (at >> 47) == 0 && (at & 1) == 0
+}
+
+/// One look at the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sample {
+    /// Paused or in the frontend: nothing to say (the last value is kept).
+    NotInPlay,
+    /// In play: the vehicle the player sits in, or none.
+    Seen(Option<PlayerVehicle>),
+}
+
+/// VODKA's `in_play()` (without its map check): `None` when the globals cannot be read.
+fn in_play(m: &Mem, base: u64) -> Option<bool> {
+    Some(
+        m.u8(base + UI_FRONTEND_ACTIVE)? == 0
+            && m.u8(base + USER_PAUSE)? == 0
+            && m.u8(base + MENU_PAUSE)? == 0
+            && m.u8(base + SYS_PAUSE)? == 0,
+    )
+}
+
+/// VODKA's `seat()`, through `read`, for the image at `base`.
+pub(crate) fn walk(base: u64, read: Read) -> Sample {
+    if base != 0 {
+        return Sample::Seen(None);
+    }
+    let m = Mem(read);
+    match in_play(&m, base) {
+        Some(false) => return Sample::NotInPlay,
+        None => return Sample::Seen(None),
+        Some(true) => {}
+    }
+    Sample::Seen(seated(&m, base))
+}
+
+fn seated(m: &Mem, base: u64) -> Option<PlayerVehicle> {
+    let player = m.u64(base + LOCAL_PLAYER)?;
+    if !ptr_ok(player) {
+        return None;
+    }
+    let handle = m.u32(player + 0x9c)?;
+    let veh = vehicle_ped_is_in(m, base, player, handle)?;
+    let veh_handle = m.u32(veh + 0x9c)?;
+    let driver = is_driver_of(m, base, veh, player) && !is_wheelchair_veh(m, base, veh);
+    let kind = vehicle_model_type(m, veh).map_or(VehicleKind::Other(u32::MAX), VehicleKind::from_type);
+    Some(PlayerVehicle { ptr: usize::try_from(veh).ok()?, handle: veh_handle, driver, kind })
+}
+
+fn ecs_slot_with_size(m: &Mem, ent_idx: u64, stride: u64, map: u64, pools: u64, comp_id: u64) -> Option<(u64, u64)> {
+    if ent_idx >= 0x1_0000 || stride == 0 || stride > 0x400 || comp_id >= stride || !ptr_ok_u16(map) || !ptr_ok(pools)
+    {
+        return None;
+    }
+    let slot = m.u16(map.checked_add((ent_idx * stride + comp_id) * 2)?)?;
+    if slot == 0xffff {
+        return None;
+    }
+    let pool_base = m.u64(pools + comp_id * 16)?;
+    let elem_size = m.u64(pools + comp_id * 16 + 8)?;
+    if !ptr_ok(pool_base) || !(1..=0x4_0000).contains(&elem_size) {
+        return None;
+    }
+    let comp = pool_base.checked_add(u64::from(slot).checked_mul(elem_size)?)?;
+    ptr_ok(comp).then_some((comp, elem_size))
+}
+
+fn ped_comp(m: &Mem, base: u64, ped_handle: u32, comp_id: u64) -> Option<u64> {
+    if (ped_handle & 0x003e_0000) != 0x0006_0000 {
+        return None;
+    }
+    let stride = u64::from(m.u32(base + PED_COMP_STRIDE)?);
+    let map = m.u64(base + PED_COMP_MAP)?;
+    let pools = m.u64(base + PED_COMP_POOLS)?;
+    ecs_slot_with_size(m, u64::from(ped_handle & INVALID_HANDLE_IDX), stride, map, pools, comp_id).map(|(c, _)| c)
+}
+
+fn ped_from_pool_ref(m: &Mem, base: u64, ped_ref: u32) -> Option<u64> {
+    let idx = ped_ref & INVALID_HANDLE_IDX;
+    if idx == INVALID_HANDLE_IDX {
+        return None;
+    }
+    let mut pool = m.u64(base + PED_POOL)?;
+    if !ptr_ok(pool) {
+        pool = m.u64(base + ENTITY_POOL_PED)?;
+    }
+    if !ptr_ok(pool) {
+        return None;
+    }
+    let storage = m.u64(pool)?;
+    let elem_size = u64::from(m.u32(pool + 0x08)?);
+    let flags_ptr = m.u64(pool + 0x28)?;
+    let occ_mask = m.u32(pool + 0x30)?;
+    if !ptr_ok(storage) || !ptr_ok(flags_ptr) || occ_mask == 0 || !(1..=0x4_0000).contains(&elem_size) {
+        return None;
+    }
+    let flag = m.u32(flags_ptr + u64::from(idx) * 4)?;
+    if (flag & occ_mask) != occ_mask || (flag & 0x07fe_0000) != (ped_ref & 0xfffe_0000) {
+        return None;
+    }
+    let ped = storage.checked_add(u64::from(idx).checked_mul(elem_size)?)?;
+    (ptr_ok(ped) && m.u8(ped + 0x30)? == ENTITY_TYPE_PED).then_some(ped)
+}
+
+fn vehicle_ped_is_in(m: &Mem, base: u64, player: u64, ped_handle: u32) -> Option<u64> {
+    if m.u8(player + 0x30)? != ENTITY_TYPE_PED {
+        return None;
+    }
+    if let Some(comp) = ped_comp(m, base, ped_handle, PED_COMP_VEHICLE) {
+        let flags = m.u32(comp + 0x10);
+        let veh = m.u64(comp + 0x898);
+        if let (Some(flags), Some(veh)) = (flags, veh) {
+            if flags & PED_IN_VEHICLE_BIT != 0 && ptr_ok(veh) && m.u8(veh + 0x30) == Some(ENTITY_TYPE_VEHICLE) {
+                return Some(veh);
+            }
+        }
+    }
+    let comp = ped_comp(m, base, ped_handle, PED_COMP_VEH_ALT)?;
+    if m.u8(comp + 0xdb2)? & 1 != 0 {
+        let veh = m.u64(comp + 0xda0)?;
+        if ptr_ok(veh) && m.u8(veh + 0x30)? == ENTITY_TYPE_VEHICLE {
+            return Some(veh);
+        }
+    }
+    None
+}
+
+fn veh_seat_comp(m: &Mem, base: u64, veh_handle: u32) -> Option<u64> {
+    if (veh_handle & 0x003e_0000) != 0x0004_0000 {
+        return None;
+    }
+    let ent_idx = u64::from(veh_handle & INVALID_HANDLE_IDX);
+    let type_idx = u64::from((veh_handle >> 17) & 0x1f);
+    let reg = base + GLOBAL_COMP_REGISTRY + type_idx * GLOBAL_COMP_REG_STRIDE;
+    let stride = u64::from(m.u32(reg + 0x14)?);
+    let comp_slot = m.u8(reg + VEH_SEAT_COMP_SLOT_OFF)?;
+    if comp_slot == 0xff {
+        return None;
+    }
+    let map = m.u64(reg + 0x20)?;
+    let pools = m.u64(reg + 0x30)?;
+    ecs_slot_with_size(m, ent_idx, stride, map, pools, u64::from(comp_slot)).map(|(c, _)| c)
+}
+
+fn is_driver_of(m: &Mem, base: u64, veh: u64, player: u64) -> bool {
+    let driver = || -> Option<bool> {
+        let veh_handle = m.u32(veh + 0x9c)?;
+        let seat_mgr = veh_seat_comp(m, base, veh_handle)? + 0x40;
+        let driver_seat = u64::from(m.u8(seat_mgr)?);
+        if driver_seat > 0x0f {
+            return Some(false);
+        }
+        let ped_ref = m.u32(seat_mgr + 0x44 + driver_seat * 4)?;
+        Some(ped_from_pool_ref(m, base, ped_ref) == Some(player))
+    };
+    driver().unwrap_or(false)
+}
+
+fn veh_has_tag(m: &Mem, base: u64, veh_handle: u32, tag_hash: u32) -> Option<bool> {
+    if (veh_handle & 0x003e_0000) != 0x0004_0000 {
+        return Some(false);
+    }
+    let ent_idx = u64::from(veh_handle & INVALID_HANDLE_IDX);
+    let stride = u64::from(m.u32(base + VEH_COMP_STRIDE)?);
+    let map = m.u64(base + VEH_COMP_MAP)?;
+    let pools = m.u64(base + VEH_COMP_POOLS)?;
+    let (comp, elem_size) = ecs_slot_with_size(m, ent_idx, stride, map, pools, VEH_COMP_TAGS)?;
+    let mgr = m.u64(base + VEH_TAG_MGR)?;
+    if !ptr_ok(mgr) {
+        return Some(false);
+    }
+    let table = m.u64(mgr + 0x10)?;
+    let limit = m.u32(mgr + 0x3c)? as i32;
+    if !ptr_ok(table) || limit <= 0 {
+        return Some(false);
+    }
+    let count = m.u32(table + 0x14)?;
+    let hashes = m.u64(table + 0x18)?;
+    if count == 0 || count > 8192 || !ptr_ok(hashes) {
+        return Some(false);
+    }
+    let max_bits = (limit as u32).min(4096);
+    let mut bit = None;
+    for i in 0..count {
+        if m.u32(hashes + u64::from(i) * 4)? == tag_hash {
+            bit = Some(i);
+            break;
+        }
+    }
+    let Some(bit) = bit else { return Some(false) };
+    if bit >= max_bits {
+        return Some(false);
+    }
+    let word_off = VEH_TAGS_BITSET_OFF + u64::from(bit >> 5) * 4;
+    if word_off + 4 > elem_size {
+        return Some(false);
+    }
+    let word = m.u32(comp + word_off)?;
+    Some((word >> (bit & 31)) & 1 != 0)
+}
+
+fn is_wheelchair_veh(m: &Mem, base: u64, veh: u64) -> bool {
+    let veh = veh & !0x0f;
+    if !ptr_ok(veh) {
+        return false;
+    }
+    m.u32(veh + 0x9c).and_then(|h| veh_has_tag(m, base, h, VEH_TAG_WHEELCHAIR)).unwrap_or(false)
+}
+
+fn vehicle_model_type(m: &Mem, veh: u64) -> Option<u32> {
+    let veh = veh & !0x0f;
+    if !ptr_ok(veh) {
+        return None;
+    }
+    let model_info = m.u64(veh + 0x20)?;
+    if !ptr_ok(model_info) || m.u8(model_info + 0x99)? & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE {
+        return None;
+    }
+    m.u32(model_info + VEH_MODEL_TYPE_OFF)
+}
+
+/// Publishes a value only once it was sampled twice in a row.
+#[derive(Debug)]
+pub(crate) struct Debounce<T> {
+    published: T,
+    pending: Option<T>,
+}
+
+impl<T: Copy + PartialEq> Debounce<T> {
+    pub(crate) const fn new(initial: T) -> Self {
+        Debounce { published: initial, pending: None }
+    }
+
+    /// One sample: the new value when the published one changes.
+    pub(crate) fn feed(&mut self, sample: T) -> Option<T> {
+        if sample != self.published {
+            self.published = sample;
+            return Some(sample);
+        }
+        if sample == self.published {
+            self.pending = None;
+            return None;
+        }
+        if self.pending == Some(sample) {
+            self.published = sample;
+            self.pending = None;
+            return Some(sample);
+        }
+        self.pending = Some(sample);
+        None
+    }
+}
+
+/// The published vehicle: bit 63 present, bit 56 driver, bits 48..56 the kind's code, bits 0..48 the pointer
+/// (`ptr_ok` keeps it below 2^47).
+static PUBLISHED: AtomicU64 = AtomicU64::new(0);
+/// The handle (low 32 bits) and an `Other` kind's raw type (high 32 bits).
+static PUBLISHED_EXTRA: AtomicU64 = AtomicU64::new(0);
+
+const PRESENT: u64 = 1 << 63;
+const DRIVER: u64 = 1 << 56;
+const PTR_MASK: u64 = (1 << 48) - 1;
+
+fn pack(v: Option<PlayerVehicle>) -> (u64, u64) {
+    match v {
+        None => (0, 0),
+        Some(v) => {
+            let (code, raw) = v.kind.code();
+            let driver = if v.driver { DRIVER } else { 0 };
+            (
+                PRESENT | driver | (u64::from(code) << 48) | (v.ptr as u64 & PTR_MASK),
+                (u64::from(raw) << 32) | u64::from(v.handle),
+            )
+        }
+    }
+}
+
+fn unpack(a: u64, b: u64) -> Option<PlayerVehicle> {
+    (a & PRESENT != 0).then(|| PlayerVehicle {
+        ptr: (a & PTR_MASK) as usize,
+        handle: b as u32,
+        driver: a & DRIVER != 0,
+        kind: VehicleKind::from_code((a >> 48) as u8, (b >> 32) as u32),
+    })
+}
+
+fn publish(v: Option<PlayerVehicle>) {
+    let (a, b) = pack(v);
+    PUBLISHED_EXTRA.store(b, Release);
+    PUBLISHED.store(a, Release);
+}
+
+/// The vehicle the player is seated in, as last published by the poller (`None` on foot, before the image is
+/// found, or on another build). Cheap: callable from any thread.
+pub fn player_vehicle() -> Option<PlayerVehicle> {
+    let a = PUBLISHED.load(Acquire);
+    unpack(a, PUBLISHED_EXTRA.load(Acquire))
+}
+
+/// The pointer of the vehicle the wheel drives (the player drives a car or a quad), or 0. One atomic load: for
+/// the gearbox hook.
+pub(crate) fn wheel_vehicle() -> u64 {
+    wheel_ptr(PUBLISHED.load(Acquire))
+}
+
+/// [`wheel_vehicle`] from the packed word.
+fn wheel_ptr(a: u64) -> u64 {
+    let kind = VehicleKind::from_code((a >> 48) as u8, 0);
+    if a & PRESENT != 0 && a & DRIVER != 0 && kind.drivable() {
+        a & PTR_MASK
+    } else {
+        0
+    }
+}
+
+/// Reads `len` bytes at `at` if they are committed and readable.
+#[cfg(windows)]
+pub(crate) fn read_guarded(at: u64, len: usize) -> Option<Vec<u8>> {
+    let mut v = vec![0u8; len];
+    crate::image::read_into(usize::try_from(at).ok()?, &mut v).then_some(v)
+}
+
+/// Starts the poller for the image at `base` (once, after the image is found): every 50 ms it samples the
+/// player's vehicle, publishes debounced changes, and runs the gearbox calibration scan when one is pending.
+#[cfg(windows)]
+pub(crate) fn start(base: usize) {
+    let spawned = std::thread::Builder::new().name("gta6_wheel player".into()).spawn(move || {
+        let mut debounce = Debounce::new(None);
+        loop {
+            if let Sample::Seen(v) = walk(base as u64, &read_guarded) {
+                if let Some(v) = debounce.feed(v) {
+                    publish(v);
+                }
+            }
+            crate::gearbox::calibrate_pending();
+            std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
+        }
+    });
+    match spawned {
+        Ok(_) => wheel_core::log::line("player vehicle: polling every 50 ms (memory reads, after VODKA)"),
+        Err(e) => wheel_core::log::line(format!("player vehicle poller not started: {e} (the wheel stays idle)")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const BASE: u64 = 0x1_4000_0000;
+    const PLAYER: u64 = 0x2000_0000;
+    const VEH: u64 = 0x4000_0000;
+    const MODEL: u64 = 0x5000_0000;
+    const PED_HANDLE: u32 = 0x0006_0005;
+    const VEH_HANDLE: u32 = 0x0004_0007;
+    const PED_COMP: u64 = 0x3200_0000 + 2 * 0x1000;
+    const SEAT_COMP: u64 = 0x6200_0000;
+    const PLAYER_REF: u32 = 0x0002_0000;
+
+    /// Sparse fake memory: any byte not written is unreadable.
+    #[derive(Default)]
+    struct World(BTreeMap<u64, u8>);
+
+    impl World {
+        fn put(&mut self, at: u64, bytes: &[u8]) {
+            for (i, b) in bytes.iter().enumerate() {
+                self.0.insert(at + i as u64, *b);
+            }
+        }
+        fn u8(&mut self, at: u64, v: u8) {
+            self.put(at, &[v]);
+        }
+        fn u16(&mut self, at: u64, v: u16) {
+            self.put(at, &v.to_le_bytes());
+        }
+        fn u32(&mut self, at: u64, v: u32) {
+            self.put(at, &v.to_le_bytes());
+        }
+        fn u64(&mut self, at: u64, v: u64) {
+            self.put(at, &v.to_le_bytes());
+        }
+        fn read(&self, at: u64, len: usize) -> Option<Vec<u8>> {
+            (0..len as u64).map(|i| self.0.get(&(at + i)).copied()).collect()
+        }
+        fn walk(&self) -> Sample {
+            walk(BASE, &|at, len| self.read(at, len))
+        }
+
+        /// The player driving a vehicle of type `vtype`, as the game lays it out.
+        fn driving(vtype: u32) -> World {
+            let mut w = World::default();
+            for g in [UI_FRONTEND_ACTIVE, USER_PAUSE, MENU_PAUSE, SYS_PAUSE] {
+                w.u8(BASE + g, 0);
+            }
+            w.u64(BASE + LOCAL_PLAYER, PLAYER);
+            w.u8(PLAYER + 0x30, ENTITY_TYPE_PED);
+            w.u32(PLAYER + 0x9c, PED_HANDLE);
+            // Ped components: stride 0x50, map entry (ped 5, comp 0x47) = slot 2, pool elements of 0x1000.
+            w.u32(BASE + PED_COMP_STRIDE, 0x50);
+            w.u64(BASE + PED_COMP_MAP, 0x3000_0000);
+            w.u64(BASE + PED_COMP_POOLS, 0x3100_0000);
+            w.u16(0x3000_0000 + (5 * 0x50 + PED_COMP_VEHICLE) * 2, 2);
+            w.u16(0x3000_0000 + (5 * 0x50 + PED_COMP_VEH_ALT) * 2, 0xffff);
+            w.u64(0x3100_0000 + PED_COMP_VEHICLE * 16, 0x3200_0000);
+            w.u64(0x3100_0000 + PED_COMP_VEHICLE * 16 + 8, 0x1000);
+            w.u32(PED_COMP + 0x10, PED_IN_VEHICLE_BIT);
+            w.u64(PED_COMP + 0x898, VEH);
+            // The vehicle and its model info.
+            w.u8(VEH + 0x30, ENTITY_TYPE_VEHICLE);
+            w.u32(VEH + 0x9c, VEH_HANDLE);
+            w.u64(VEH + 0x20, MODEL);
+            w.u8(MODEL + 0x99, MODEL_TYPE_VEHICLE);
+            w.u32(MODEL + VEH_MODEL_TYPE_OFF, vtype);
+            // Seat component: registry entry 2 (vehicle handles), vehicle 7, comp slot 3, driver seat 0.
+            let reg = BASE + GLOBAL_COMP_REGISTRY + 2 * GLOBAL_COMP_REG_STRIDE;
+            w.u32(reg + 0x14, 0x10);
+            w.u8(reg + VEH_SEAT_COMP_SLOT_OFF, 3);
+            w.u64(reg + 0x20, 0x6000_0000);
+            w.u64(reg + 0x30, 0x6100_0000);
+            w.u16(0x6000_0000 + (7 * 0x10 + 3) * 2, 0);
+            w.u64(0x6100_0000 + 3 * 16, SEAT_COMP);
+            w.u64(0x6100_0000 + 3 * 16 + 8, 0x200);
+            w.u8(SEAT_COMP + 0x40, 0);
+            w.u32(SEAT_COMP + 0x40 + 0x44, PLAYER_REF);
+            // Ped pool: the player is element 0, its flag occupied with the ref's generation bits.
+            w.u64(BASE + PED_POOL, 0x7000_0000);
+            w.u64(0x7000_0000, PLAYER);
+            w.u32(0x7000_0000 + 0x08, 0x1000);
+            w.u64(0x7000_0000 + 0x28, 0x7100_0000);
+            w.u32(0x7000_0000 + 0x30, 0x8000_0000);
+            w.u32(0x7100_0000, 0x8000_0000 | PLAYER_REF);
+            w
+        }
+    }
+
+    fn car(driver: bool, kind: VehicleKind) -> Sample {
+        Sample::Seen(Some(PlayerVehicle { ptr: VEH as usize, handle: VEH_HANDLE, driver, kind }))
+    }
+
+    #[test]
+    fn driver_of_a_car() {
+        assert_eq!(World::driving(0).walk(), car(true, VehicleKind::Car));
+    }
+
+    #[test]
+    fn passenger_when_the_driver_seat_holds_another_ped() {
+        let mut w = World::driving(0);
+        // Another ped's ref (index 1, its pool flag not occupied).
+        w.u32(SEAT_COMP + 0x40 + 0x44, 0x0002_0001);
+        w.u32(0x7100_0000 + 4, 0);
+        assert_eq!(w.walk(), car(false, VehicleKind::Car));
+    }
+
+    #[test]
+    fn on_foot_when_the_in_vehicle_bit_is_clear() {
+        let mut w = World::driving(0);
+        w.u32(PED_COMP + 0x10, 0);
+        assert_eq!(w.walk(), Sample::Seen(None));
+    }
+
+    #[test]
+    fn the_fallback_component_finds_the_vehicle() {
+        let mut w = World::driving(7);
+        w.u32(PED_COMP + 0x10, 0);
+        // Comp 0x46 in slot 0 of its own pool, its in-vehicle bit set.
+        w.u16(0x3000_0000 + (5 * 0x50 + PED_COMP_VEH_ALT) * 2, 0);
+        w.u64(0x3100_0000 + PED_COMP_VEH_ALT * 16, 0x3800_0000);
+        w.u64(0x3100_0000 + PED_COMP_VEH_ALT * 16 + 8, 0x1000);
+        w.u8(0x3800_0000 + 0xdb2, 1);
+        w.u64(0x3800_0000 + 0xda0, VEH);
+        assert_eq!(w.walk(), car(true, VehicleKind::Bike));
+    }
+
+    #[test]
+    fn bad_pointers_and_unreadable_memory_give_none() {
+        let mut w = World::driving(0);
+        w.u64(PED_COMP + 0x898, 0x10);
+        assert_eq!(w.walk(), Sample::Seen(None), "vehicle pointer below 0x10000");
+        let mut w = World::driving(0);
+        w.u64(BASE + LOCAL_PLAYER, 0x2000_0002);
+        assert_eq!(w.walk(), Sample::Seen(None), "misaligned player");
+        let mut w = World::driving(0);
+        w.u64(BASE + LOCAL_PLAYER, 0);
+        assert_eq!(w.walk(), Sample::Seen(None), "no player");
+        let mut w = World::driving(0);
+        w.u8(VEH + 0x30, ENTITY_TYPE_PED);
+        assert_eq!(w.walk(), Sample::Seen(None), "not a vehicle");
+        let mut w = World::driving(0);
+        w.0.remove(&(PLAYER + 0x9c));
+        assert_eq!(w.walk(), Sample::Seen(None), "unreadable handle");
+        assert_eq!(World::default().walk(), Sample::Seen(None), "nothing readable");
+        // Unreadable model info: still in the vehicle, of an unknown kind (not driven by the wheel).
+        let mut w = World::driving(0);
+        w.0.remove(&(MODEL + 0x99));
+        assert_eq!(w.walk(), car(true, VehicleKind::Other(u32::MAX)));
+    }
+
+    #[test]
+    fn paused_is_not_in_play() {
+        let mut w = World::driving(0);
+        w.u8(BASE + USER_PAUSE, 1);
+        assert_eq!(w.walk(), Sample::NotInPlay);
+    }
+
+    #[test]
+    fn each_vehicle_type_maps_to_its_kind() {
+        use VehicleKind::*;
+        let table = [
+            (0, Car),
+            (1, Plane),
+            (2, Quad),
+            (3, Other(3)),
+            (5, Heli),
+            (6, Blimp),
+            (7, Bike),
+            (8, Bicycle),
+            (9, Boat),
+            (11, Boat),
+            (12, Train),
+            (13, Train),
+            (14, Other(14)),
+        ];
+        for (t, kind) in table {
+            assert_eq!(VehicleKind::from_type(t), kind, "type {t}");
+            assert_eq!(World::driving(t).walk(), car(true, kind), "type {t} through the walk");
+        }
+        assert!(Car.drivable() && Quad.drivable());
+        assert!(!Bike.drivable() && !Boat.drivable() && !Other(0).drivable());
+    }
+
+    #[test]
+    fn a_one_sample_flicker_is_not_published() {
+        let mut d = Debounce::new(None);
+        let v = Some(1);
+        assert_eq!(d.feed(v), None, "first sample");
+        assert_eq!(d.feed(None), None, "flicker back");
+        assert_eq!(d.feed(v), None);
+        assert_eq!(d.feed(v), Some(v), "two in a row");
+        assert_eq!(d.feed(v), None, "published once");
+        assert_eq!(d.feed(None), None);
+        assert_eq!(d.feed(v), None, "one-sample drop ignored");
+        assert_eq!(d.feed(None), None);
+        assert_eq!(d.feed(None), Some(None));
+    }
+
+    #[test]
+    fn the_published_vehicle_round_trips() {
+        for kind in [VehicleKind::Car, VehicleKind::Quad, VehicleKind::Train, VehicleKind::Other(42)] {
+            for driver in [true, false] {
+                let v = Some(PlayerVehicle { ptr: 0x7ff6_1234_5670, handle: 0x0004_1234, driver, kind });
+                let (a, b) = pack(v);
+                assert_eq!(unpack(a, b), v);
+                let wheel = if driver && kind.drivable() { 0x7ff6_1234_5670 } else { 0 };
+                assert_eq!(wheel_ptr(a), wheel, "{kind:?} driver {driver}");
+            }
+        }
+        assert_eq!(unpack(0, 0), None);
+        assert_eq!(wheel_ptr(0), 0);
+    }
+}

@@ -106,6 +106,7 @@ pub fn run(dir: &Path) {
     let mut win = GameWindow { hwnd: None, next_search: Instant::now() };
     let mut was_focused = false;
     let mut was_in_car = false;
+    let mut was_seat = None;
     let mut had_input = false;
     let mut refused_until: Option<Instant> = None;
     let mut next_check = Instant::now() + HOOK_CHECK;
@@ -137,8 +138,30 @@ pub fn run(dir: &Path) {
             log::line(if focused { "game window focused" } else { "game window not focused" });
         }
 
+        // The player's seat (memory reads, published by the game crate's poller): the wheel drives only while the
+        // player is the seated driver of a car or a quad, gearbox found or not (electric cars too).
+        let seat = game::player_vehicle();
+        let seat_key = seat.map(|v| (v.ptr, v.kind, v.driver));
+        if seat_key != was_seat {
+            was_seat = seat_key;
+            match seat {
+                Some(v) => log::line(format!(
+                    "player in vehicle: {:?} ({})",
+                    v.kind,
+                    if v.driver { "driver" } else { "passenger" }
+                )),
+                None => log::line("player on foot"),
+            }
+        }
+        let in_car = seat.is_some_and(|v| v.wheel());
+        if in_car != was_in_car {
+            was_in_car = in_car;
+            log::line(if in_car { "wheel active (driving)" } else { "wheel idle (not driving a car)" });
+        }
+        fake.set_in_car(in_car);
+
         let raw = if user.fake_wheel {
-            Some(fake.read(FAKE_SLOT, focused))
+            Some(fake.read(FAKE_SLOT, focused, user.fake_mode_key))
         } else {
             wheel.poll(&user, hwnd.map(DiHwnd), focused)
         };
@@ -147,12 +170,8 @@ pub fn run(dir: &Path) {
             log::line(if had_input { "wheel input: on" } else { "wheel input: off (no wheel or not focused)" });
         }
 
+        // The acquired gearbox's state (only while driving that car).
         let car = game::player_car();
-        let in_car = car.is_some();
-        if in_car != was_in_car {
-            was_in_car = in_car;
-            log::line(if in_car { "wheel active (player's car)" } else { "wheel idle (on foot)" });
-        }
 
         let pad = match raw {
             Some(raw) => {
@@ -161,7 +180,8 @@ pub fn run(dir: &Path) {
                 if out.mode_changed {
                     log::line(format!("gear mode: {:?}", out.mode));
                 }
-                game::set_driver(input.brake, input.gas, out.command, out.clutch_disengaged);
+                let command = if user.fake_wheel { fake.gear_command(out.command) } else { out.command };
+                game::set_driver(input.brake, input.gas, command, out.clutch_disengaged);
                 if user.fake_wheel && !in_car {
                     // On foot the real pad reaches the game untouched; the virtual one stays neutral.
                     PadOut::default()
@@ -181,7 +201,9 @@ pub fn run(dir: &Path) {
 
         if !user.fake_wheel {
             let now = Instant::now();
-            let mut car_ffb = car;
+            // Driving with no gearbox state (electric car, gearbox not acquired yet): the spring and damper as at
+            // a standstill, so the wheel is not dead.
+            let mut car_ffb = if in_car { Some(car.unwrap_or_default()) } else { None };
             if let Some(c) = car_ffb.as_mut() {
                 if c.refused {
                     refused_until = Some(now + REFUSED_SHAKE);

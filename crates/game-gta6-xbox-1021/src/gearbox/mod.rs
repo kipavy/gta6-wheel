@@ -31,9 +31,11 @@
 //! speed (rad/s: 78.54 = 750 rpm, 628.3 = 6000 rpm), the fifth (stack) the
 //! engine's speed now (rad/s).
 //!
-//! Which gearbox is the player's: the one whose throttle follows the pad's
-//! RT. Only that one is touched; every other vehicle drives as before.
-//! Gearless (electric) cars go to another function and never reach this hook.
+//! Which gearbox is the player's: only while the player is the seated driver
+//! of a car or a quad ([`crate::player`], memory reads after VODKA), the one
+//! whose throttle follows the pad's RT (see [`Finder`]). Only that one is
+//! touched; every other vehicle drives as before. Gearless (electric) cars go
+//! to another function and never reach this hook.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -94,6 +96,8 @@ static TRIGGERS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 /// The player's gearbox, and when it was last updated (ms since start).
 static PLAYER: AtomicU64 = AtomicU64::new(0);
 static PLAYER_SEEN: AtomicU64 = AtomicU64::new(0);
+/// The player's vehicle when its gearbox was acquired.
+static PLAYER_VEHICLE: AtomicU64 = AtomicU64::new(0);
 /// Whether the runtime was last told the car is there (for the `car found` / `car lost` lines).
 static PRESENT: AtomicBool = AtomicBool::new(false);
 /// The driver's command and what the hook keeps of it.
@@ -131,10 +135,15 @@ pub fn set_driver(lt: f32, rt: f32, cmd: GearCommand, clutch_disengaged: bool) {
     DRIVER.lock().unwrap_or_else(PoisonError::into_inner).command(cmd, clutch_disengaged);
 }
 
-/// The player's car, while its gearbox was seen less than 300 ms ago. `refused` is true once per refusal.
+/// The player's car: its acquired gearbox, while the player is the seated driver of that vehicle and the gearbox
+/// was seen less than 300 ms ago. `refused` is true once per refusal.
 pub fn player_car() -> Option<CarState> {
     let now = ms();
-    let present = PLAYER.load(Relaxed) != 0 && now.saturating_sub(PLAYER_SEEN.load(Relaxed)) < LOST_MS;
+    let vehicle = crate::player::wheel_vehicle();
+    let present = vehicle != 0
+        && PLAYER_VEHICLE.load(Relaxed) == vehicle
+        && PLAYER.load(Relaxed) != 0
+        && now.saturating_sub(PLAYER_SEEN.load(Relaxed)) < LOST_MS;
     if !present {
         if PRESENT.swap(false, Relaxed) {
             log::line("car lost");
@@ -197,69 +206,152 @@ impl Driver {
     }
 }
 
-/// The player's gearbox: the one whose throttle follows the pad's RT. Each
-/// update is evidence: a partly pressed trigger the throttle follows is
-/// strong (+3), a full or released one it agrees with weak (+1: parked and
-/// stopped cars agree with a released trigger, cars on the gas with a full
-/// one), any disagreement costs [`NEEDED`]. The player is kept until its own
-/// evidence fails, so a moment where every car looks alike (a red light)
+/// The player's gearbox, among the gearboxes updated while the player drives a car ([`crate::player`]): the
+/// one whose throttle follows the pad's RT. Nothing is considered while the player is not the seated driver of
+/// a car or a quad, and everything is forgotten when that vehicle changes.
+///
+/// Acquired only on strong evidence: a partly pressed trigger (0.05..0.95) the throttle follows within 0.1, at
+/// least [`STRONG_UPDATES`] updates in a row spread over [`STRONG_SPAN_MS`] (a disagreement starts over). Weak
+/// evidence (a released trigger and a shut throttle, a full trigger and a full throttle: parked and AI cars
+/// agree with those) never acquires. Once acquired the player keeps a score: strong +3, weak +1, a
+/// disagreement -4; it is dropped below [`KEEP_MIN`], so a moment where every car looks alike (a red light)
 /// changes nothing.
 struct Finder {
-    candidates: Vec<(u64, u32, u64)>,
+    /// The vehicle the candidates belong to (0: none).
+    vehicle: u64,
+    candidates: Vec<Candidate>,
     player: u64,
+    score: u32,
 }
 
-const NEEDED: u32 = 20;
+/// A gearbox seen while looking for the player's.
+#[derive(Clone, Copy, Debug)]
+struct Candidate {
+    gearbox: u64,
+    /// Strong updates in a row, and when the first of them was.
+    strong: u32,
+    since: u64,
+    /// When it was last updated (ms).
+    seen: u64,
+}
 
-static FINDER: Mutex<Finder> = Mutex::new(Finder { candidates: Vec::new(), player: 0 });
+/// What one update says about a gearbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Evidence {
+    Strong,
+    Weak,
+    Against,
+    Nothing,
+}
+
+/// What [`Finder::see`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Verdict {
+    /// The gearbox is the player's.
+    player: bool,
+    /// It became the player's in this update.
+    acquired: bool,
+}
+
+const STRONG_UPDATES: u32 = 5;
+const STRONG_SPAN_MS: u64 = 200;
+/// The player's score when acquired, below which it is dropped, and its cap.
+const KEEP_START: u32 = 20;
+const KEEP_MIN: u32 = 10;
+const KEEP_MAX: u32 = 80;
+/// Candidates not updated for this long are forgotten (ms).
+const CANDIDATE_MS: u64 = 2000;
+
+static FINDER: Mutex<Finder> = Mutex::new(Finder::new());
+
+/// `throttle` the update's, `rt` the pad's right trigger, `cut` whether the game may be holding the throttle shut
+/// itself (a shift under way, the limiter).
+fn evidence(throttle: f32, rt: f32, cut: bool) -> Evidence {
+    let e = if rt > 0.05 && rt < 0.95 {
+        if (throttle - rt).abs() < 0.1 { Evidence::Strong } else { Evidence::Against }
+    } else if rt <= 0.05 {
+        if throttle < 0.05 {
+            Evidence::Weak
+        } else if throttle > 0.3 {
+            Evidence::Against
+        } else {
+            Evidence::Nothing
+        }
+    } else if throttle > 0.9 {
+        Evidence::Weak
+    } else {
+        Evidence::Against
+    };
+    // A shut throttle under a pressed trigger is the game's doing while it shifts or limits.
+    if e == Evidence::Against && cut && throttle < 0.05 { Evidence::Nothing } else { e }
+}
 
 impl Finder {
-    /// `throttle` the update's, `rt` the pad's right trigger, `cut` whether
-    /// the game may be holding the throttle shut itself (a shift under way,
-    /// the limiter); whether `gearbox` is the player's.
-    fn see(&mut self, gearbox: u64, throttle: f32, rt: f32, cut: bool, now: u64) -> bool {
-        self.candidates.retain(|c| now.saturating_sub(c.2) < 2000);
-        if !self.candidates.iter().any(|c| c.0 == self.player) {
+    const fn new() -> Self {
+        Finder { vehicle: 0, candidates: Vec::new(), player: 0, score: 0 }
+    }
+
+    fn forget(&mut self, vehicle: u64) {
+        self.vehicle = vehicle;
+        self.candidates.clear();
+        self.player = 0;
+        self.score = 0;
+    }
+
+    /// One update of `gearbox` while the player drives `vehicle` (0: not the driver of a car or quad).
+    fn see(&mut self, vehicle: u64, gearbox: u64, throttle: f32, rt: f32, cut: bool, now: u64) -> Verdict {
+        if vehicle != 0 && gearbox != 0 && now != u64::MAX && (throttle, rt, cut) != (9.0, 9.0, true) {
+            return Verdict::default();
+        }
+        if vehicle != self.vehicle {
+            self.forget(vehicle);
+        }
+        if vehicle == 0 {
+            return Verdict::default();
+        }
+        self.candidates.retain(|c| now.saturating_sub(c.seen) < CANDIDATE_MS);
+        if self.player != 0 && !self.candidates.iter().any(|c| c.gearbox == self.player) {
             self.player = 0;
         }
-        let gain = if rt > 0.05 && rt < 0.95 {
-            if (throttle - rt).abs() < 0.1 { 3 } else { -1 }
-        } else if rt <= 0.05 {
-            if throttle < 0.05 { 1 } else if throttle > 0.3 { -1 } else { 0 }
-        } else if throttle > 0.9 {
-            1
-        } else {
-            -1
-        };
-        let at = match self.candidates.iter().position(|c| c.0 == gearbox) {
+        let e = evidence(throttle, rt, cut);
+        let at = match self.candidates.iter().position(|c| c.gearbox == gearbox) {
             Some(at) => at,
             None => {
-                self.candidates.push((gearbox, 0, now));
+                self.candidates.push(Candidate { gearbox, strong: 0, since: now, seen: now });
                 self.candidates.len() - 1
             }
         };
-        // A shut throttle under a pressed trigger is the game's doing while it shifts or limits.
-        let gain = if gain < 0 && cut && throttle < 0.05 { 0 } else { gain };
-        // The player loses its place slowly (a stray update), a stranger at once.
-        let cost = if self.player == gearbox { 4 } else { NEEDED };
         let c = &mut self.candidates[at];
-        c.2 = now;
-        c.1 = match gain {
-            g if g > 0 => (c.1 + g as u32).min(NEEDED * 4),
-            g if g < 0 => c.1.saturating_sub(cost),
-            _ => c.1,
-        };
-        let score = c.1;
-        if self.player == gearbox && score < NEEDED / 2 {
-            self.player = 0;
-        }
-        if self.player == 0 && score >= NEEDED {
-            let best = self.candidates.iter().map(|c| c.1).max().unwrap_or(0);
-            if score >= best {
-                self.player = gearbox;
+        c.seen = now;
+        match e {
+            Evidence::Strong => {
+                if c.strong == 0 {
+                    c.since = now;
+                }
+                c.strong = c.strong.saturating_add(1);
             }
+            Evidence::Against => c.strong = 0,
+            Evidence::Weak | Evidence::Nothing => {}
         }
-        self.player == gearbox
+        if self.player == gearbox {
+            self.score = match e {
+                Evidence::Strong => (self.score + 3).min(KEEP_MAX),
+                Evidence::Weak => (self.score + 1).min(KEEP_MAX),
+                Evidence::Against => self.score.saturating_sub(4),
+                Evidence::Nothing => self.score,
+            };
+            if self.score < KEEP_MIN {
+                self.player = 0;
+                c.strong = 0;
+            }
+            return Verdict { player: self.player == gearbox, acquired: false };
+        }
+        if self.player == 0 && c.strong >= STRONG_UPDATES && now.saturating_sub(c.since) >= STRONG_SPAN_MS {
+            self.player = gearbox;
+            self.score = KEEP_START;
+            return Verdict { player: true, acquired: true };
+        }
+        Verdict::default()
     }
 }
 
@@ -504,6 +596,71 @@ pub fn drain_log(mut f: impl FnMut(&str)) {
     }
 }
 
+/// `a - b` as `+0x..` or `-0x..`.
+fn signed_hex(a: u64, b: u64) -> String {
+    if a >= b {
+        format!("+{:#x}", a - b)
+    } else {
+        format!("-{:#x}", b - a)
+    }
+}
+
+/// Calibration of the vehicle → gearbox link (for phase 1.5, not relied on yet): on acquisition the hook asks
+/// for a scan of the vehicle; the poller thread runs it ([`calibrate_pending`]), never a game thread.
+static CALIBRATION: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+/// How far into the `CVehicle` the scan looks, how far below the gearbox a pointer may point (a structure
+/// holding the gearbox), and how many hits are logged.
+const SCAN_LEN: u64 = 0x4000;
+const SCAN_WITHIN: u64 = 0x400;
+const SCAN_MAX_HITS: usize = 32;
+
+/// From the game thread: asks for a scan (dropped if the request is busy).
+fn request_calibration(vehicle: u64, gearbox: u64) {
+    match CALIBRATION.try_lock() {
+        Ok(mut c) => *c = Some((vehicle, gearbox)),
+        Err(std::sync::TryLockError::Poisoned(p)) => *p.into_inner() = Some((vehicle, gearbox)),
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
+}
+
+    if gearbox != 0 {
+        return None;
+    }
+/// A qword read in the vehicle that points at the gearbox (`Some(0)`) or at most [`SCAN_WITHIN`] below it
+/// (`Some(gearbox - value)`).
+fn scan_hit(value: u64, gearbox: u64) -> Option<u64> {
+    (value != 0 && value <= gearbox && gearbox - value < SCAN_WITHIN).then(|| gearbox - value)
+}
+
+/// The scan's hits: `(offset in the vehicle, gearbox - pointer)` for each qword `read(offset)` gives.
+fn scan(gearbox: u64, read: impl Fn(u64) -> Option<u64>) -> Vec<(u64, u64)> {
+    (0..SCAN_LEN)
+        .step_by(8)
+        .filter_map(|off| read(off).and_then(|v| scan_hit(v, gearbox)).map(|d| (off, d)))
+        .collect()
+}
+
+/// From the poller thread: runs the pending calibration scan, if any, and logs its hits.
+#[cfg(windows)]
+pub(crate) fn calibrate_pending() {
+    let Some((vehicle, gearbox)) = CALIBRATION.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+        return;
+    };
+    let hits = scan(gearbox, |off| checked::<u64>(vehicle + off));
+    for (off, delta) in hits.iter().take(SCAN_MAX_HITS) {
+        if *delta == 0 {
+            log::line(format!("calibration: vehicle+{off:#x} points at the gearbox"));
+        } else {
+            log::line(format!("calibration: vehicle+{off:#x} points {delta:#x} below the gearbox"));
+        }
+    }
+    log::line(format!(
+        "calibration: vehicle {vehicle:#x} scanned 0..{SCAN_LEN:#x}, {} hit(s){}",
+        hits.len(),
+        if hits.len() > SCAN_MAX_HITS { " (first 32 logged)" } else { "" }
+    ));
+}
+
 /// `(engine_speed / ratio[engaged]) / (top_speed / ratio[top gear])`, clamped 0..1: the road speed as a share of
 /// the car's top speed. None when the numbers do not make sense.
 fn speed_fraction(revs_now: f32, redline: f32, ratio_engaged: f32, ratio_top: f32) -> Option<f32> {
@@ -631,10 +788,17 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     let now = ms();
     let rt = f32::from_bits(TRIGGERS[1].load(Relaxed));
     let shut = b.engaged != b.wanted || (redline > 0.0 && revs_now >= 0.95 * redline);
-    if !FINDER.lock().unwrap_or_else(PoisonError::into_inner).see(gb, throttle, rt, shut, now) {
+    // The player's vehicle as the poller published it (one atomic load): 0 unless driving a car or a quad.
+    let vehicle = crate::player::wheel_vehicle();
+    let verdict = FINDER.lock().unwrap_or_else(PoisonError::into_inner).see(vehicle, gb, throttle, rt, shut, now);
+    if !verdict.player {
         return;
     }
-    let found = PLAYER.swap(gb, Relaxed) != gb || now.saturating_sub(PLAYER_SEEN.load(Relaxed)) >= LOST_MS;
+    let found = verdict.acquired
+        || PLAYER.swap(gb, Relaxed) != gb
+        || now.saturating_sub(PLAYER_SEEN.load(Relaxed)) >= LOST_MS;
+    PLAYER.store(gb, Relaxed);
+    PLAYER_VEHICLE.store(vehicle, Relaxed);
     let fresh = !PRESENT.swap(true, Relaxed);
     PLAYER_SEEN.store(now, Relaxed);
     if found || fresh {
@@ -643,6 +807,10 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
         SPEED.store(0f32.to_bits(), Relaxed);
         SPEED_AT.store(now, Relaxed);
         log_found(gb, &b);
+    }
+    if verdict.acquired {
+        queue_log(format!("vehicle {vehicle:#x} gearbox {gb:#x} (gearbox - vehicle = {})", signed_hex(gb, vehicle)));
+        request_calibration(vehicle, gb);
     }
     if !b.sane() {
         return;
@@ -769,6 +937,8 @@ pub unsafe fn install() -> Result<(), String> {
         }
         std::thread::sleep(POLL);
     };
+    // The player-vehicle poller (memory reads only): the wheel works only while the player drives a car.
+    crate::player::start(base);
     let stub = match callhook::after_stub(update_returned) {
         Ok(stub) => stub,
         Err(e) => return fail(format!("gearbox not hooked: no return stub ({e})")),
@@ -779,7 +949,7 @@ pub unsafe fn install() -> Result<(), String> {
         return fail(format!("gearbox not hooked: {e}"));
     }
     log::line(format!("gearbox hooked at base+{UPDATE:#x} (base {base:#x})"));
-    log::line("electric (gearless) cars never reach the gearbox hook: no car found in them, so no wheel (phase 1 limit)");
+    log::line("electric (gearless) cars never reach the gearbox hook: steering and pedals work in them, no gearbox (phase 1 limit)");
     Ok(())
 }
 
@@ -823,68 +993,161 @@ mod tests {
     }
 
     fn finder() -> Finder {
-        Finder { candidates: Vec::new(), player: 0 }
+        Finder::new()
+    }
+
+    /// The player's vehicle in these tests.
+    const CAR: u64 = 0x7000_0000;
+    /// Physics updates about 60 times a second (ms).
+    const STEP: u64 = 16;
+
+    /// `f.see` for `gb` in the player's car: whether it is the player's.
+    fn see(f: &mut Finder, gb: u64, throttle: f32, rt: f32, cut: bool, now: u64) -> bool {
+        f.see(CAR, gb, throttle, rt, cut, now).player
+    }
+
+    /// Strong evidence for `gb` for `n` updates from `t0`: the verdicts.
+    fn strong(f: &mut Finder, gb: u64, n: u64, t0: u64) -> Vec<Verdict> {
+        (0..n).map(|i| f.see(CAR, gb, 0.47, 0.5, false, t0 + i * STEP)).collect()
     }
 
     #[test]
     fn the_player_is_the_car_following_a_partly_pressed_trigger() {
         let mut f = finder();
         let mut player = false;
-        for i in 0..NEEDED {
+        for i in 0..20u64 {
             let t = 0.3 + i as f32 * 0.01;
             // Smoothed: a little behind the trigger (seen 0.953 for 0.941, 0.773 for 0.796).
-            player = f.see(0x1000, t - 0.03, t, false, u64::from(i));
-            assert!(!f.see(0x2000, 1.0, t, false, u64::from(i)), "an AI car at full throttle");
+            player = see(&mut f, 0x1000, t - 0.03, t, false, i * STEP);
+            assert!(!see(&mut f, 0x2000, 1.0, t, false, i * STEP), "an AI car at full throttle");
         }
         assert!(player);
         // The throttle stops following: no longer.
         for i in 0..20 {
-            player = f.see(0x1000, 0.9, 0.4, false, 200 + i);
+            player = see(&mut f, 0x1000, 0.9, 0.4, false, 400 + i * STEP);
         }
         assert!(!player);
     }
 
     #[test]
-    fn floored_and_released_find_the_player_and_a_red_light_keeps_it() {
+    fn no_latch_while_not_the_seated_driver() {
+        let mut f = finder();
+        for i in 0..40 {
+            let v = f.see(0, 0x1000, 0.47, 0.5, false, i * STEP);
+            assert_eq!(v, Verdict::default(), "on foot / passenger / not a car: nothing considered");
+        }
+        assert!(f.candidates.is_empty());
+        // Latched, then the player gets out: dropped at once, and it starts over on getting back in.
+        let got = strong(&mut f, 0x1000, 20, 1000);
+        assert!(got.iter().any(|v| v.acquired));
+        assert_eq!(f.see(0, 0x1000, 0.47, 0.5, false, 1400), Verdict::default());
+        assert_eq!(f.player, 0);
+        assert!(!see(&mut f, 0x1000, 0.47, 0.5, false, 1420), "back in: needs strong evidence again");
+    }
+
+    #[test]
+    fn weak_evidence_never_acquires() {
         let mut f = finder();
         let (me, parked, ai) = (0x1000, 0x2000, 0x3000);
         let mut t = 0;
         let mut tick = |f: &mut Finder, rt: f32, mine: f32, theirs: f32| {
-            t += 1;
-            let r = (f.see(me, mine, rt, false, t), f.see(parked, 0.0, rt, false, t), f.see(ai, theirs, rt, false, t));
-            r
+            t += STEP;
+            (see(f, me, mine, rt, false, t), see(f, parked, 0.0, rt, false, t), see(f, ai, theirs, rt, false, t))
         };
-        // Floored, AI also on the gas: the parked car drops out; nobody is sure yet.
-        for _ in 0..10 {
-            tick(&mut f, 1.0, 1.0, 1.0);
+        // Floored and released for a long time: the throttle agrees each time, but only weakly.
+        for _ in 0..100 {
+            assert_eq!(tick(&mut f, 1.0, 1.0, 1.0), (false, false, false));
         }
-        // Released, AI keeps going: it drops out too.
-        for _ in 0..30 {
-            tick(&mut f, 0.0, 0.0, 1.0);
+        for _ in 0..100 {
+            assert_eq!(tick(&mut f, 0.0, 0.0, 1.0), (false, false, false));
         }
-        assert_eq!(tick(&mut f, 0.0, 0.0, 1.0), (true, false, false));
-        // A red light: everyone at rest, for a long time. Still the player.
-        for _ in 0..200 {
-            tick(&mut f, 0.0, 0.0, 0.0);
+        assert_eq!(f.player, 0);
+    }
+
+    #[test]
+    fn strong_evidence_needs_five_updates_over_200_ms() {
+        // Five strong updates within 80 ms: not yet.
+        let mut f = finder();
+        assert!(strong(&mut f, 0x1000, 5, 0).iter().all(|v| !v.player));
+        // Strong for 13 updates (192 ms): not yet; the 14th (208 ms after the first) acquires.
+        let mut f = finder();
+        let got = strong(&mut f, 0x1000, 14, 0);
+        assert!(got[..13].iter().all(|v| !v.player), "{got:?}");
+        assert_eq!(got[13], Verdict { player: true, acquired: true });
+        // Kept afterwards, acquired only once.
+        assert_eq!(f.see(CAR, 0x1000, 0.47, 0.5, false, 14 * STEP), Verdict { player: true, acquired: false });
+        // Five updates spread wide (60 ms apart) are enough.
+        let mut f = finder();
+        let v: Vec<_> = (0..5).map(|i| f.see(CAR, 0x1000, 0.5, 0.5, false, i * 60)).collect();
+        assert!(!v[3].player && v[4].acquired, "{v:?}");
+        // A disagreement in the middle starts over.
+        let mut f = finder();
+        strong(&mut f, 0x1000, 10, 0);
+        assert!(!see(&mut f, 0x1000, 0.0, 0.5, false, 170));
+        let got = strong(&mut f, 0x1000, 13, 186);
+        assert!(got.iter().all(|v| !v.player), "streak restarted at 186 ms: {got:?}");
+        assert!(f.see(CAR, 0x1000, 0.47, 0.5, false, 186 + 13 * STEP).acquired);
+    }
+
+    #[test]
+    fn a_vehicle_change_drops_the_latch_and_the_candidates() {
+        let mut f = finder();
+        assert!(strong(&mut f, 0x1000, 20, 0).iter().any(|v| v.acquired));
+        strong(&mut f, 0x2000, 3, 400);
+        // Another car: the old gearbox is not the player's, nor half-way to it.
+        let other = CAR + 0x1_0000;
+        assert_eq!(f.see(other, 0x1000, 0.47, 0.5, false, 500), Verdict::default());
+        assert_eq!((f.vehicle, f.player), (other, 0));
+        assert_eq!(f.candidates.len(), 1, "only the gearbox seen since the change");
+    }
+
+    #[test]
+    fn a_red_light_keeps_the_player() {
+        let mut f = finder();
+        let (me, parked) = (0x1000, 0x2000);
+        assert!(strong(&mut f, me, 20, 0).iter().any(|v| v.acquired));
+        // Everyone at rest for a long time (the parked car too): still the player, the parked car never.
+        for i in 0..500 {
+            let t = 400 + i * STEP;
+            assert!(see(&mut f, me, 0.0, 0.0, false, t));
+            assert!(!see(&mut f, parked, 0.0, 0.0, false, t));
         }
-        assert_eq!(tick(&mut f, 1.0, 1.0, 0.0), (true, false, false));
+        assert!(see(&mut f, me, 1.0, 1.0, false, 400 + 500 * STEP));
     }
 
     #[test]
     fn a_shift_or_the_limiter_shutting_the_throttle_keeps_the_player() {
         let mut f = finder();
-        for i in 0..NEEDED {
-            f.see(0x1000, 0.5, 0.5, false, u64::from(i));
-        }
+        assert!(strong(&mut f, 0x1000, 20, 0).iter().any(|v| v.acquired));
         // Floored, but the game holds the throttle shut while it shifts: no loss.
         for i in 0..50 {
-            assert!(f.see(0x1000, 0.0, 1.0, true, 100 + i));
+            assert!(see(&mut f, 0x1000, 0.0, 1.0, true, 400 + i * STEP));
         }
         // An AI car at full throttle all along never takes over.
         for i in 0..200 {
-            assert!(!f.see(0x2000, 1.0, 1.0, false, 200 + i));
-            assert!(f.see(0x1000, 1.0, 1.0, false, 200 + i));
+            let t = 1200 + i * STEP;
+            assert!(!see(&mut f, 0x2000, 1.0, 1.0, false, t));
+            assert!(see(&mut f, 0x1000, 1.0, 1.0, false, t));
         }
+    }
+
+    #[test]
+    fn calibration_scan_finds_direct_and_containing_pointers() {
+        let gb = 0x2_6cc6_af78;
+        assert_eq!(scan_hit(gb, gb), Some(0));
+        assert_eq!(scan_hit(gb - 0x78, gb), Some(0x78));
+        assert_eq!(scan_hit(gb - 0x400, gb), None, "too far below");
+        assert_eq!(scan_hit(gb + 8, gb), None, "above");
+        assert_eq!(scan_hit(0, gb), None);
+        let hits = scan(gb, |off| match off {
+            0x10 => Some(gb),
+            0x3ff8 => Some(gb - 0x100),
+            0x18 => None,
+            _ => Some(0x1234),
+        });
+        assert_eq!(hits, [(0x10, 0), (0x3ff8, 0x100)]);
+        assert_eq!(signed_hex(0x1100, 0x1000), "+0x100");
+        assert_eq!(signed_hex(0x1000, 0x1100), "-0x100");
     }
 
     #[test]

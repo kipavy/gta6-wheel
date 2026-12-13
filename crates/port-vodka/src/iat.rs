@@ -131,13 +131,6 @@ pub fn read(slot: usize) -> usize {
     unsafe { (*(slot as *const AtomicUsize)).load(SeqCst) }
 }
 
-/// A patched import slot: its address and the pointer it held.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Patched {
-    pub slot: usize,
-    pub prev: usize,
-}
-
 /// The writable protection to use while patching a page that has `current`: keeps execute if it had it.
 pub(crate) fn writable(current: PAGE_PROTECTION_FLAGS) -> PAGE_PROTECTION_FLAGS {
     let exec = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
@@ -184,19 +177,6 @@ pub fn patch_slot(slot: usize, new: usize, save_prev: &dyn Fn(usize)) -> Result<
 fn unsafe_zeroed_mbi() -> MEMORY_BASIC_INFORMATION {
     // SAFETY: MEMORY_BASIC_INFORMATION is plain data (pointers and integers); all-zero is a valid value.
     unsafe { core::mem::zeroed() }
-}
-
-/// Points `module`'s import slot for `func` at `new` (see [`patch_slot`] for `save_prev`).
-pub fn patch(
-    module: HMODULE,
-    dll_contains: &str,
-    func: &str,
-    new: usize,
-    save_prev: &dyn Fn(usize),
-) -> Result<Patched, String> {
-    let slot = find(module, dll_contains, func)?;
-    let prev = patch_slot(slot, new, save_prev).map_err(|e| format!("{func}: {e}"))?;
-    Ok(Patched { slot, prev })
 }
 
 #[cfg(test)]

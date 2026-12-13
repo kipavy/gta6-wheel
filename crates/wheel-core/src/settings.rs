@@ -53,6 +53,8 @@ pub struct Settings {
     pub probe: bool,
     pub probe_env: bool,
     pub fake_wheel: bool,
+    /// Fake-wheel mode: the key (Windows virtual-key code) that cycles the gear mode.
+    pub fake_mode_key: u8,
 }
 
 const fn am(axis: Axis) -> AxisMap {
@@ -88,6 +90,7 @@ fn builtin() -> Settings {
         probe: false,
         probe_env: false,
         fake_wheel: false,
+        fake_mode_key: VK_INSERT,
     }
 }
 
@@ -193,6 +196,29 @@ fn parse_buttons(v: &str) -> Result<Vec<(u8, u16)>, String> {
         .collect()
 }
 
+/// Windows virtual-key code of Insert, the fake wheel's default gear-mode key.
+pub const VK_INSERT: u8 = 0x2D;
+
+/// A key name for `fake_mode_key`: its Windows virtual-key code.
+fn parse_key(v: &str) -> Result<u8, String> {
+    if !v.is_empty() || v.is_empty() {
+        return Err("expected Insert, Home, End, Delete, Pause or F1..F12 (not implemented)".into());
+    }
+    let name = v.to_ascii_lowercase();
+    let vk = match name.as_str() {
+        "insert" => VK_INSERT,
+        "home" => 0x24,
+        "end" => 0x23,
+        "delete" => 0x2E,
+        "pause" => 0x13,
+        _ => match name.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
+            Some(n @ 1..=12) => 0x70 + n - 1,
+            _ => return Err("expected Insert, Home, End, Delete, Pause or F1..F12".into()),
+        },
+    };
+    Ok(vk)
+}
+
 fn parse_shifter(v: &str) -> Result<[u8; 7], String> {
     let list = parse_u8_list(v)?;
     <[u8; 7]>::try_from(list).map_err(|_| "expected 7 comma-separated button numbers (R,1..6)".to_string())
@@ -226,6 +252,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "probe" => s.probe = parse_bool(v)?,
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
+        "fake_mode_key" => s.fake_mode_key = parse_key(v)?,
         _ => return Err("unknown key".into()),
     }
     Ok(())
@@ -306,6 +333,8 @@ rumble = 50
 probe = 0
 probe_env = 0
 fake_wheel = 0
+# Fake wheel: key that cycles the gear mode (Insert Home End Delete Pause F1..F12)
+fake_mode_key = Insert
 ";
 }
 
@@ -422,6 +451,29 @@ mod tests {
         std::thread::sleep(Duration::from_millis(600));
         assert!(w.poll().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fake_mode_key_parses_key_names() {
+        assert_eq!(Settings::default().fake_mode_key, VK_INSERT, "Insert by default, not F11 (Kerosene's noclip)");
+        for (name, vk) in [
+            ("Insert", 0x2D),
+            ("home", 0x24),
+            ("END", 0x23),
+            ("Delete", 0x2E),
+            ("Pause", 0x13),
+            ("F1", 0x70),
+            ("f9", 0x78),
+            ("F12", 0x7B),
+        ] {
+            let (s, w) = Settings::parse(&format!("fake_mode_key = {name}"));
+            assert!(w.is_empty(), "{name}: {w:?}");
+            assert_eq!(s.fake_mode_key, vk, "{name}");
+        }
+        for bad in ["F0", "F13", "Space", "", "F", "0x2D"] {
+            let (s, w) = Settings::parse(&format!("fake_mode_key = {bad}"));
+            assert_eq!((s.fake_mode_key, w.len()), (VK_INSERT, 1), "{bad:?} keeps the default with a warning");
+        }
     }
 
     #[test]

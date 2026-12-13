@@ -17,13 +17,15 @@
 //! | 11..16| keys `1`..`6` (latched)       | shifter positions 1..6       |
 //! | 17    | Page Up                       | paddle up                    |
 //! | 18    | Page Down                     | paddle down                  |
-//! | 19    | F11                           | mode combo                   |
+//! | 19    | `fake_mode_key` (Insert)      | mode combo                   |
 //!
-//! Key `0` releases the latched position (neutral). The pad's d-pad becomes the hat. Keys are only read
+//! Key `0` releases the latched position (neutral). Digits count only while the player drives a car
+//! ([`FakeWheel::set_in_car`]); until the first one after getting in, the H-pattern drives as an automatic
+//! ([`FakeWheel::gear_command`]). The pad's d-pad becomes the hat. Keys are only read
 //! while the game window is focused.
 
 use wheel_core::settings::{Axis, AxisMap, Settings};
-use wheel_core::types::{PadOut, RawWheel};
+use wheel_core::types::{GearCommand, PadOut, RawWheel};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 use crate::xinput_hook;
@@ -46,7 +48,6 @@ pub const BTN_MODE: u8 = 19;
 
 const VK_PRIOR: i32 = 0x21;
 const VK_NEXT: i32 = 0x22;
-const VK_F11: i32 = 0x7A;
 
 const XI_UP: u16 = 0x0001;
 const XI_DOWN: u16 = 0x0002;
@@ -142,6 +143,10 @@ fn pov(buttons: u16) -> Option<u16> {
 pub struct FakeWheel {
     /// -1 reverse, 1..=6, `None` neutral.
     latched: Option<i32>,
+    /// A digit was pressed since the player got in (until then the H-pattern drives as an automatic).
+    touched: bool,
+    /// The player drives a car (digits are read only then).
+    in_car: bool,
 }
 
 impl FakeWheel {
@@ -149,8 +154,31 @@ impl FakeWheel {
         Self::default()
     }
 
-    /// Reads the pad in `slot` and, while `focused`, the keyboard.
-    pub fn read(&mut self, slot: u32, focused: bool) -> RawWheel {
+    /// Whether the player drives a car. Getting in or out resets the latch to "none": no position, and the
+    /// H-pattern drives as an automatic until the first digit.
+    pub fn set_in_car(&mut self, in_car: bool) {
+        if in_car != self.in_car {
+            self.in_car = in_car;
+            self.latched = None;
+            self.touched = false;
+        }
+    }
+
+    /// The gear command to send: an H-pattern `Hold` becomes `Automatic` until a digit is pressed in the car (a
+    /// keyboard has no lever position to start from; a real H-shifter has one).
+    pub fn gear_command(&self, cmd: GearCommand) -> GearCommand {
+        if self.in_car || !self.in_car {
+            return cmd;
+        }
+        match cmd {
+            GearCommand::Hold(_) if !self.touched => GearCommand::Automatic,
+            cmd => cmd,
+        }
+    }
+
+    /// Reads the pad in `slot` and, while `focused`, the keyboard (`mode_key`: the gear-mode key's
+    /// virtual-key code).
+    pub fn read(&mut self, slot: u32, focused: bool, mode_key: u8) -> RawWheel {
         let pad = xinput_hook::real_state(slot)
             .map(|st| PadOut { buttons: st.buttons, lt: st.lt, rt: st.rt, lx: st.lx })
             .unwrap_or_default();
@@ -158,17 +186,21 @@ impl FakeWheel {
             // SAFETY: plain key-state query, no pointers.
             focused && unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0
         };
-        self.compose(pad, &key_down)
+        self.compose(pad, mode_key, &key_down)
     }
 
-    pub(crate) fn compose(&mut self, pad: PadOut, key_down: &dyn Fn(i32) -> bool) -> RawWheel {
-        let digit = |d: u8| key_down(i32::from(b'0' + d));
-        if digit(0) {
-            self.latched = None;
+    pub(crate) fn compose(&mut self, pad: PadOut, mode_key: u8, key_down: &dyn Fn(i32) -> bool) -> RawWheel {
+        let digit = |d: u8| self.in_car && key_down(i32::from(b'0' + d));
+        let pressed = if digit(0) {
+            Some(None)
         } else if digit(9) {
-            self.latched = Some(-1);
-        } else if let Some(g) = (1..=6u8).find(|&g| digit(g)) {
-            self.latched = Some(i32::from(g));
+            Some(Some(-1))
+        } else {
+            (1..=6u8).find(|&g| digit(g)).map(|g| Some(i32::from(g)))
+        };
+        if let Some(latch) = pressed {
+            self.latched = latch;
+            self.touched = true;
         }
         let mut buttons = PASS
             .iter()
@@ -179,7 +211,7 @@ impl FakeWheel {
             Some(g @ 1..=6) => bit(BTN_GEAR0 + g as u8),
             _ => 0,
         };
-        for (vk, n) in [(VK_PRIOR, BTN_PADDLE_UP), (VK_NEXT, BTN_PADDLE_DOWN), (VK_F11, BTN_MODE)] {
+        for (vk, n) in [(VK_PRIOR, BTN_PADDLE_UP), (VK_NEXT, BTN_PADDLE_DOWN), (i32::from(mode_key), BTN_MODE)] {
             if key_down(vk) {
                 buttons |= bit(n);
             }
@@ -200,28 +232,74 @@ mod tests {
     use wheel_core::shifter::Shifter;
     use wheel_core::types::{GearCommand, GearMode};
 
+    const INSERT: u8 = wheel_core::settings::VK_INSERT;
+
+    #[test]
+    fn h_pattern_is_automatic_until_a_digit_in_the_car() {
+        let s = settings(&Settings::default());
+        let mut shifter = Shifter::new(GearMode::HPattern);
+        let mut f = FakeWheel::new();
+        let pad = PadOut::default();
+        let mut cmd = |f: &mut FakeWheel, key: Option<u8>| {
+            let raw = f.compose(pad, INSERT, &|vk| key.is_some_and(|k| vk == i32::from(k)));
+            f.gear_command(shifter.update(&to_input(&raw, &s), &s).command)
+        };
+        // On foot a digit is not read.
+        assert_eq!(cmd(&mut f, Some(b'3')), GearCommand::Automatic);
+        // In the car, no position yet: automatic (not neutral, which would cut the drive).
+        f.set_in_car(true);
+        assert_eq!(cmd(&mut f, None), GearCommand::Automatic);
+        assert_eq!(cmd(&mut f, None), GearCommand::Automatic);
+        // The first digit takes over, and stays.
+        assert_eq!(cmd(&mut f, Some(b'2')), GearCommand::Hold(2));
+        assert_eq!(cmd(&mut f, None), GearCommand::Hold(2));
+        assert_eq!(cmd(&mut f, Some(b'0')), GearCommand::Hold(0), "0 is neutral once touched");
+        // Out of the car: the latch resets; back in, automatic again.
+        f.set_in_car(false);
+        f.set_in_car(true);
+        assert_eq!(cmd(&mut f, None), GearCommand::Automatic);
+        assert_eq!(f.latched, None);
+        assert_eq!(cmd(&mut f, Some(b'9')), GearCommand::Hold(-1));
+        // Sequential and automatic commands pass untouched.
+        let fresh = FakeWheel::new();
+        assert_eq!(fresh.gear_command(GearCommand::Sequential(1)), GearCommand::Sequential(1));
+        assert_eq!(fresh.gear_command(GearCommand::Automatic), GearCommand::Automatic);
+    }
+
+    #[test]
+    fn the_mode_key_is_the_setting_not_f11() {
+        let mut f = FakeWheel::new();
+        let pad = PadOut::default();
+        let f11 = f.compose(pad, INSERT, &|vk| vk == 0x7A);
+        assert_eq!(f11.buttons & bit(BTN_MODE), 0, "F11 is Kerosene's noclip key");
+        assert_ne!(f.compose(pad, INSERT, &|vk| vk == 0x2D).buttons & bit(BTN_MODE), 0);
+        assert_ne!(f.compose(pad, 0x24, &|vk| vk == 0x24).buttons & bit(BTN_MODE), 0, "Home when set");
+    }
+
     #[test]
     fn fake_wheel_latches_digits() {
         let mut f = FakeWheel::default();
+        f.set_in_car(true);
         let pad = PadOut::default();
         let gears = (1..=6).fold(bit(BTN_REVERSE), |m, g| m | bit(BTN_GEAR0 + g));
-        let three = f.compose(pad, &|vk| vk == i32::from(b'3'));
+        let three = f.compose(pad, INSERT, &|vk| vk == i32::from(b'3'));
         assert_eq!(three.buttons & gears, bit(BTN_GEAR0 + 3));
-        let released = f.compose(pad, &|_| false);
+        let released = f.compose(pad, INSERT, &|_| false);
         assert_eq!(released.buttons & gears, bit(BTN_GEAR0 + 3));
-        let nine = f.compose(pad, &|vk| vk == i32::from(b'9'));
+        let nine = f.compose(pad, INSERT, &|vk| vk == i32::from(b'9'));
         assert_eq!(nine.buttons & gears, bit(BTN_REVERSE));
-        let zero = f.compose(pad, &|vk| vk == i32::from(b'0'));
+        let zero = f.compose(pad, INSERT, &|vk| vk == i32::from(b'0'));
         assert_eq!(zero.buttons & gears, 0);
-        assert_eq!(f.compose(pad, &|_| false).buttons & gears, 0);
+        assert_eq!(f.compose(pad, INSERT, &|_| false).buttons & gears, 0);
     }
 
     #[test]
     fn overlay_drives_the_real_shaping_and_shifter() {
         let s = settings(&Settings::default());
         let mut f = FakeWheel::new();
+        f.set_in_car(true);
         let pad = PadOut { buttons: XI_A | XI_LB, lt: 0, rt: 255, lx: 32767 };
-        let raw = f.compose(pad, &|vk| vk == i32::from(b'2'));
+        let raw = f.compose(pad, INSERT, &|vk| vk == i32::from(b'2'));
         let input = to_input(&raw, &s);
         assert!(input.steer > 0.999 && input.gas > 0.999 && input.clutch > 0.999, "{input:?}");
         let out = Shifter::new(GearMode::HPattern).update(&input, &s);
