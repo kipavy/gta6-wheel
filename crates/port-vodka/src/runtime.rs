@@ -165,6 +165,8 @@ pub fn run(dir: &Path) {
     let mut calls = CallWatch::default();
     let mut pilot = Pilot::default();
     let mut watch = Watch::default();
+    // R13 told for this vehicle.
+    let mut told_handbrake = false;
     let mut next_tick = Instant::now();
 
     loop {
@@ -204,6 +206,7 @@ pub fn run(dir: &Path) {
             was_seat = seat_key;
             // Another vehicle (or none): its matrix speed is trusted until the gearbox disagrees.
             trust.reset();
+            told_handbrake = false;
             play.reset();
             match seat {
                 Some(v) => log::line(format!(
@@ -259,32 +262,22 @@ pub fn run(dir: &Path) {
             let sample = autotest::Sample {
                 now_ms: started.elapsed().as_millis() as u64,
                 speed_kmh: motion.map(|m| m.0),
+                // As last judged (updated below each tick): the pilot never measures with a distrusted matrix.
+                trusted: motion.is_some() && trust.trusted(),
                 gear: car.map(|c| c.gear),
                 rpm: car.map_or(0.0, |c| c.rpm),
                 identity: game::gearbox_identity(),
                 vehicle: seat.filter(|v| v.driver).map(|v| v.ptr),
                 focused,
             };
-            let pressed = watch.pressed(user.autotest && focused, user.autotest_key);
-            let out = if pilot.active() {
-                let touched = if user.autotest {
-                    watch.touched(pressed, user.autotest_key, user_input.as_ref(), true)
-                } else {
-                    Some("autotest turned off in the ini".to_owned())
-                };
-                pilot.tick(&sample, touched.as_deref())
-            } else if pressed {
-                let touched = watch.touched(false, user.autotest_key, user_input.as_ref(), false);
-                let out = pilot.start(seat, &sample, user_input.is_some(), touched.as_deref());
-                if pilot.active() {
-                    watch.begin(user_input);
-                }
-                out
-            } else {
-                autotest::Out::default()
-            };
+            let cfg = autotest::Config { enabled: user.autotest, key: user.autotest_key, fake_wheel: user.fake_wheel };
+            let out = autotest::update(&mut pilot, &mut watch, &autotest::RealInputs, cfg, &sample, seat, user_input);
             for l in out.lines {
                 log::line(l);
+            }
+            if out.ended && user.fake_wheel {
+                // A gear the keyboard latched before the test does not come back under the driver.
+                fake.release_latch();
             }
             out.controls
         } else {
@@ -351,6 +344,10 @@ pub fn run(dir: &Path) {
                         }
                         None => "pedals: stock (brake = LT, throttle = RT)",
                     });
+                }
+                if d.handbrake && !told_handbrake {
+                    told_handbrake = true;
+                    log::line("pedals: holding with the handbrake at a stop (R13)");
                 }
                 game::set_driver(d.game_lt, d.finder_rt, command, out.clutch_disengaged, matrix.map(|m| m.0));
                 d.pad

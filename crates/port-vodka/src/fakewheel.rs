@@ -184,6 +184,13 @@ impl FakeWheel {
         }
     }
 
+    /// Back to "no position" (the H-pattern drives as an automatic until the next digit): when the test pilot lets
+    /// go, so a gear latched before it does not come back under the driver.
+    pub fn release_latch(&mut self) {
+        self.latched = None;
+        self.touched = false;
+    }
+
     /// The gear command to send: an H-pattern `Hold` becomes `Automatic` until a digit is pressed in the car (a
     /// keyboard has no lever position to start from; a real H-shifter has one).
     pub fn gear_command(&self, cmd: GearCommand) -> GearCommand {
@@ -280,6 +287,10 @@ mod tests {
         assert_eq!(cmd(&mut f, None), GearCommand::Automatic);
         assert_eq!(f.latched, None);
         assert_eq!(cmd(&mut f, Some(b'9')), GearCommand::Hold(-1));
+        // Released (the test pilot let go): automatic again until a digit, still in the car.
+        f.release_latch();
+        assert_eq!(cmd(&mut f, None), GearCommand::Automatic);
+        assert_eq!(cmd(&mut f, Some(b'4')), GearCommand::Hold(4));
         // Sequential and automatic commands pass untouched.
         let fresh = FakeWheel::new();
         assert_eq!(fresh.gear_command(GearCommand::Sequential(1)), GearCommand::Sequential(1));

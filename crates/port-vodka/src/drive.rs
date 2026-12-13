@@ -52,7 +52,12 @@ pub(crate) struct DriveOut {
     pub gear: Option<i32>,
     /// The pedals routed by gear, with the speed from this source (None: stock).
     pub routing: Option<SpeedSource>,
+    /// R13: the brake holds the stopped car with the game's handbrake (pad RB pressed on the virtual pad).
+    pub handbrake: bool,
 }
+
+/// The pad's right shoulder: the game's handbrake in a car.
+pub(crate) const XI_RB: u16 = 0x0200;
 
 /// A value's changes for the log, at most one line per `every_ms`: a change back within that time is never told
 /// (run 5: the pedal source line flapped many times a second).
@@ -144,7 +149,12 @@ pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
             pad = fakewheel::pass_through(real, pad);
         }
     }
-    DriveOut { pad, game_lt: lt, finder_rt, gear, routing }
+    // R13: at a stop the brake holds the car with the handbrake (ORed with whatever already presses RB).
+    let handbrake = routing.is_some() && pedals::hold_with_handbrake(gear, d.out.mode, speed, gas, brake);
+    if handbrake {
+        pad.buttons |= XI_RB;
+    }
+    DriveOut { pad, game_lt: lt, finder_rt, gear, routing, handbrake }
 }
 
 #[cfg(test)]
@@ -290,6 +300,70 @@ mod tests {
                 assert_eq!(d.finder_rt, 0.3, "the finder sees the throttle pedal");
             }
         }
+    }
+
+    #[test]
+    fn the_brake_at_a_stop_presses_the_handbrake_r13() {
+        // Forward gear, stopped (or about to: the predicted stop), brake pressed: RB, no trigger.
+        for (gear, matrix) in [(1, (0.0, 0.0)), (2, (4.0, -30.0)), (0, (-1.0, 0.0)), (-1, (0.5, 0.0))] {
+            let d = tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(gear), car(gear), Some(matrix));
+            assert!(d.handbrake, "gear {gear} {matrix:?}");
+            assert_eq!((d.pad.lt, d.pad.rt, d.pad.buttons & XI_RB), (0, 0, XI_RB), "gear {gear}");
+        }
+        // Sequential too, and from the gearbox estimate (at idle: stopped).
+        let d = tick(0.0, 0.8, GearMode::Sequential, GearCommand::Sequential(0), car(2), None);
+        assert!(d.handbrake);
+        // Rolling, brake released, throttle pressed, automatic, no gearbox, on foot: no handbrake.
+        let off = [
+            tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(2), car(2), Some((20.0, 0.0))),
+            tick(0.0, 0.0, GearMode::HPattern, GearCommand::Hold(2), car(2), Some((0.0, 0.0))),
+            tick(0.4, 0.8, GearMode::HPattern, GearCommand::Hold(1), car(1), Some((0.0, 0.0))),
+            tick(0.0, 0.8, GearMode::Automatic, GearCommand::Automatic, car(1), Some((0.0, 0.0))),
+            tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(1), None, Some((0.0, 0.0))),
+        ];
+        for (i, d) in off.iter().enumerate() {
+            assert!(!d.handbrake && d.pad.buttons & XI_RB == 0, "case {i}: {d:?}");
+        }
+        let s = Settings::default();
+        let i = input(0.0, 0.8);
+        let out = shifter(GearMode::HPattern, GearCommand::Hold(1));
+        let on_foot = drive_pad(&Driving {
+            input: &i,
+            s: &s,
+            out: &out,
+            command: GearCommand::Hold(1),
+            in_car: false,
+            car: car(1),
+            matrix: Some((0.0, 0.0)),
+            fake_real: None,
+        });
+        assert!(!on_foot.handbrake && on_foot.pad.buttons & XI_RB == 0);
+        // Fake wheel: ORed with the passed-through pad (A kept, RB added).
+        let real = PadOut { buttons: XI_A, ..PadOut::default() };
+        let fake = drive_pad(&Driving {
+            input: &i,
+            s: &s,
+            out: &out,
+            command: GearCommand::Hold(1),
+            in_car: true,
+            car: car(1),
+            matrix: Some((0.0, 0.0)),
+            fake_real: Some(real),
+        });
+        assert_eq!(fake.pad.buttons, XI_A | XI_RB);
+        // A real RB pressed on the pad stays pressed without the brake.
+        let i = input(0.0, 0.0);
+        let fake = drive_pad(&Driving {
+            input: &i,
+            s: &s,
+            out: &out,
+            command: GearCommand::Hold(1),
+            in_car: true,
+            car: car(1),
+            matrix: Some((0.0, 0.0)),
+            fake_real: Some(PadOut { buttons: XI_RB, ..PadOut::default() }),
+        });
+        assert_eq!((fake.handbrake, fake.pad.buttons), (false, XI_RB));
     }
 
     #[test]

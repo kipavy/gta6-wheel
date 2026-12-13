@@ -9,7 +9,9 @@
 //! - in a forward gear or neutral, the throttle pedal is RT as before; the brake pedal is the game's LT only while
 //!   the car rolls forward faster than [`STOPPED_KMH`], so braking to a stop never engages the game's reverse;
 //!   rolling backward faster than that (a slope), the brake is the game's RT, which brakes a car rolling back
-//!   (ruling R11).
+//!   (ruling R11);
+//! - at a stop (under [`STOPPED_KMH`]), the brake pedal holds the car with the game's handbrake (pad RB) while
+//!   the throttle is released (ruling R13, [`hold_with_handbrake`]).
 //!
 //! The speed given is the one [`predicted_kmh`] expects a moment ahead, so the brake is let go just before the
 //! stop, not after it (the game would start reversing in between). [`MatrixTrust`] drops the vehicle's own speed
@@ -149,12 +151,44 @@ impl MatrixTrust {
     }
 }
 
+/// A pedal past this counts as pressed for [`hold_with_handbrake`].
+pub const HOLD_PEDAL: f32 = 0.05;
+
+/// Ruling R13: with a manual gearbox (H-pattern or sequential, the pedals routed by gear), the brake pedal pressed
+/// while the car is stopped (under [`STOPPED_KMH`] either way, any gear) holds the car with the game's handbrake
+/// (pad RB) instead of sending nothing, so it stays put on a slope or at a light without the game's
+/// brake-to-reverse. Let go as soon as the brake is released or the throttle pressed. Same arguments as
+/// [`map_pedals`]; an unknown (NaN) speed never holds.
+pub fn hold_with_handbrake(gear: Option<i32>, mode: GearMode, speed_kmh: f32, throttle: f32, brake: f32) -> bool {
+    gear.is_some()
+        && mode != GearMode::Automatic
+        && brake > HOLD_PEDAL
+        && !(throttle > HOLD_PEDAL)
+        && speed_kmh.abs() < STOPPED_KMH
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const H: GearMode = GearMode::HPattern;
     const SEQ: GearMode = GearMode::Sequential;
+
+    #[test]
+    fn the_brake_at_a_stop_holds_with_the_handbrake() {
+        for gear in [-1, 0, 1, 3] {
+            assert!(hold_with_handbrake(Some(gear), H, 0.0, 0.0, 0.8), "gear {gear}");
+            assert!(hold_with_handbrake(Some(gear), SEQ, -1.9, 0.0, 0.3), "gear {gear}");
+        }
+        assert!(!hold_with_handbrake(Some(1), H, 2.0, 0.0, 0.8), "rolling: the brake brakes");
+        assert!(!hold_with_handbrake(Some(-1), H, -2.5, 0.0, 0.8));
+        assert!(!hold_with_handbrake(Some(1), H, 0.0, 0.0, 0.0), "released");
+        assert!(!hold_with_handbrake(Some(1), H, 0.0, 0.0, 0.05), "pedal noise");
+        assert!(!hold_with_handbrake(Some(1), H, 0.0, 0.3, 0.8), "throttle pressed: let go");
+        assert!(!hold_with_handbrake(Some(1), GearMode::Automatic, 0.0, 0.0, 0.8), "automatic: stock");
+        assert!(!hold_with_handbrake(None, H, 0.0, 0.0, 0.8), "no gearbox: stock");
+        assert!(!hold_with_handbrake(Some(1), H, f32::NAN, 0.0, 0.8), "unknown speed");
+    }
 
     #[test]
     fn automatic_is_stock() {

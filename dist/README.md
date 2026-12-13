@@ -11,7 +11,8 @@ trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul f
 - Direction sans zone morte, rotation du volant réglable (900° par défaut), trois pédales analogiques.
 - Boîte du jeu pilotée par le mod : levier en H + embrayage, séquentiel (palettes) ou automatique.
 - En boîte manuelle, les pédales suivent la vitesse engagée : en marche arrière, l'accélérateur fait reculer ; freiner
-  jusqu'à l'arrêt n'enclenche jamais la marche arrière du jeu.
+  jusqu'à l'arrêt n'enclenche jamais la marche arrière du jeu ; à l'arrêt, le frein tient la voiture avec le frein à
+  main (pente, feu rouge) jusqu'à ce que vous relâchiez le frein ou accélériez.
 - Retour de force : rappel au centre selon la vitesse, amortissement, vibrations sur les chocs et les bordures.
 - Le volant n'est actif que lorsque vous êtes assis **au volant** d'une voiture, camionnette, camion, bus ou quad. À
   pied, en passager, en moto, en bateau ou en avion, il n'envoie rien et la manette / le clavier fonctionnent comme
@@ -117,7 +118,8 @@ with clutch, paddles, force feedback. One file to copy.
 - No-dead-zone steering, adjustable wheel rotation (900 degrees by default), three analog pedals.
 - Drives the game's own gearbox: H-shifter + clutch, sequential (paddles) or automatic.
 - In manual modes the pedals follow the gear: in reverse the throttle drives backward; braking to a stop never
-  engages the game's reverse.
+  engages the game's reverse; at a stop the brake holds the car with the handbrake (slopes, lights) until you
+  release the brake or press the throttle.
 - Force feedback: centring spring that grows with speed, damping, shakes on impacts and kerbs.
 - The wheel is active only while you are the **seated driver** of a car, van, truck, bus or quad. On foot, as a
   passenger, on a bike, boat or aircraft it sends nothing and your pad / keyboard work as usual.
