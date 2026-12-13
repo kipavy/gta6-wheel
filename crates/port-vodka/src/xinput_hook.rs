@@ -232,6 +232,59 @@ thread_local! {
 /// Calls deeper than this in our own hooks are refused (a chain that loops anyway).
 const MAX_DEPTH: usize = MAX_REPATCH + 2;
 
+/// Calls into our `XInputGetState` hook so far (the game polling through it).
+pub fn get_calls() -> u64 {
+    GET_CALLS.load(Relaxed)
+}
+
+/// What the call counter says about the game's polling, each told once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallNews {
+    /// The game polls through our hook: the calls counted 2 s after the first one was seen.
+    Started(u64),
+    /// No call at all after 30 s of focused game window.
+    NoCalls,
+}
+
+/// Watches [`get_calls`] from the runtime thread.
+#[derive(Default)]
+pub(crate) struct CallWatch {
+    first: Option<Instant>,
+    last: Option<Instant>,
+    focused_idle: Duration,
+    started_told: bool,
+    none_told: bool,
+}
+
+const STARTED_AFTER: Duration = Duration::from_secs(2);
+const NO_CALLS_AFTER: Duration = Duration::from_secs(30);
+
+impl CallWatch {
+    pub(crate) fn update(&mut self, calls: u64, now: Instant, focused: bool) -> Option<CallNews> {
+        if calls != u64::MAX {
+            return None;
+        }
+        let dt = self.last.map_or(Duration::ZERO, |l| now.saturating_duration_since(l));
+        self.last = Some(now);
+        if calls > 0 {
+            let first = *self.first.get_or_insert(now);
+            if !self.started_told && now.saturating_duration_since(first) >= STARTED_AFTER {
+                self.started_told = true;
+                return Some(CallNews::Started(calls));
+            }
+            return None;
+        }
+        if focused {
+            self.focused_idle += dt;
+        }
+        if !self.none_told && self.focused_idle >= NO_CALLS_AFTER {
+            self.none_told = true;
+            return Some(CallNews::NoCalls);
+        }
+        None
+    }
+}
+
 /// What the call counter says about a hook that re-patched our import slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Chain {
@@ -680,5 +733,27 @@ mod tests {
         cell.store(0x2000, SeqCst);
         assert_eq!(hook.check(OURS), Steal::Repatched { n: 1, target: 0x2000 });
         assert_eq!(hook.orig(0), 0x2000);
+    }
+
+    #[test]
+    fn call_watch_tells_started_once_and_no_calls_after_30_focused_seconds() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut w = CallWatch::default();
+        assert_eq!(w.update(0, ms(0), true), None);
+        assert_eq!(w.update(5, ms(1000), true), None, "first calls seen");
+        assert_eq!(w.update(400, ms(2900), true), None);
+        assert_eq!(w.update(500, ms(3000), true), Some(CallNews::Started(500)), "2 s after the first call");
+        assert_eq!(w.update(900, ms(5000), true), None, "told once");
+
+        let mut w = CallWatch::default();
+        // Unfocused time does not count.
+        assert_eq!(w.update(0, ms(0), false), None);
+        assert_eq!(w.update(0, ms(60_000), false), None);
+        for s in 1..30 {
+            assert_eq!(w.update(0, ms(60_000 + s * 1000), true), None);
+        }
+        assert_eq!(w.update(0, ms(90_000), true), Some(CallNews::NoCalls));
+        assert_eq!(w.update(0, ms(120_000), true), None, "told once");
     }
 }

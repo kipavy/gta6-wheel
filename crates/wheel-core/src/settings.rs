@@ -55,6 +55,8 @@ pub struct Settings {
     pub fake_wheel: bool,
     /// Fake-wheel mode: the key (Windows virtual-key code) that cycles the gear mode.
     pub fake_mode_key: u8,
+    /// Leave VODKA reading pads through SDL3 (DualShock/DualSense support); the wheel then cannot reach the game.
+    pub keep_sdl: bool,
 }
 
 const fn am(axis: Axis) -> AxisMap {
@@ -91,6 +93,7 @@ fn builtin() -> Settings {
         probe_env: false,
         fake_wheel: false,
         fake_mode_key: VK_INSERT,
+        keep_sdl: false,
     }
 }
 
@@ -250,6 +253,9 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
         "fake_mode_key" => s.fake_mode_key = parse_key(v)?,
+        "keep_sdl" => {
+            let _ = parse_bool(v)?;
+        }
         _ => return Err("unknown key".into()),
     }
     Ok(())
@@ -317,6 +323,12 @@ require_clutch = 0
 [buttons]
 # Wheel button -> pad button, e.g. 1=A,2=B (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW)
 buttons =
+
+[input]
+# 0: VODKA reads pads through XInput while this mod runs, so the wheel (and the fake wheel's hidden pad) reach
+# the game; DualShock 4 / DualSense pads are then not seen. 1: keep VODKA on SDL3 (PlayStation pads work, the
+# wheel does not reach the game). Read at start only.
+keep_sdl = 0
 
 [ffb]
 ffb = 1
@@ -471,6 +483,17 @@ mod tests {
             let (s, w) = Settings::parse(&format!("fake_mode_key = {bad}"));
             assert_eq!((s.fake_mode_key, w.len()), (VK_INSERT, 1), "{bad:?} keeps the default with a warning");
         }
+    }
+
+    #[test]
+    fn keep_sdl_parses_and_defaults_off() {
+        assert!(!Settings::default().keep_sdl, "default: force VODKA onto XInput");
+        assert!(!Settings::parse("").0.keep_sdl, "missing ini: same");
+        let (s, w) = Settings::parse("keep_sdl = 1");
+        assert!(s.keep_sdl && w.is_empty());
+        let (s, w) = Settings::parse("keep_sdl = maybe");
+        assert!(!s.keep_sdl);
+        assert_eq!(w.len(), 1);
     }
 
     #[test]

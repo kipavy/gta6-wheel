@@ -14,11 +14,14 @@ use wheel_core::{ffb, log};
 use windows_sys::Win32::Foundation::HWND;
 
 use crate::fakewheel::{self, FakeWheel};
+use crate::xinput_hook::{CallNews, CallWatch};
 use crate::{probe, window, xinput_hook};
 
 const TICK: Duration = Duration::from_millis(4);
 const HOOK_CHECK: Duration = Duration::from_secs(2);
 const WINDOW_SEARCH: Duration = Duration::from_secs(1);
+/// How often the finder says why no gearbox is acquired yet while driving.
+const FINDER_LOG: Duration = Duration::from_secs(3);
 /// How long a refused gear change keeps shaking the wheel.
 const REFUSED_SHAKE: Duration = Duration::from_millis(150);
 /// The pad slot the fake wheel reads (and hides from the game while driving).
@@ -70,11 +73,40 @@ fn log_mode(s: &Settings) {
     }
 }
 
+/// VODKA reads host pads through `SDL3.dll` when it loads (from the folder `LARP_SDL_PATH` names, else beside
+/// `vodka.exe`) and only falls back to XInput, the import we hook, when it does not. Unless `keep_sdl`, point
+/// `LARP_SDL_PATH` at an empty folder of ours so SDL3 fails to load and VODKA uses XInput.
+fn force_xinput(dir: &Path, keep_sdl: bool) {
+    let old = std::env::var_os("LARP_SDL_PATH").filter(|v| !v.is_empty());
+    if keep_sdl {
+        log::line(format!(
+            "input: keep_sdl = 1: VODKA keeps its SDL3 pads (LARP_SDL_PATH {}); the wheel's virtual pad and hidden slot do not reach the game",
+            old.as_ref().map_or("not set".to_owned(), |o| format!("= {}", o.to_string_lossy()))
+        ));
+        return;
+    }
+    let folder = dir.join("gta6_wheel_nosdl");
+    if let Err(e) = std::fs::create_dir_all(&folder) {
+        // No folder, no SDL3.dll in it either: the override still works.
+        log::line(format!("input: cannot create {} ({e})", folder.display()));
+    }
+    if let Some(old) = &old {
+        log::line(format!("input: LARP_SDL_PATH was {}, overridden (set keep_sdl = 1 to keep it)", old.to_string_lossy()));
+    }
+    std::env::set_var("LARP_SDL_PATH", &folder);
+    log::line(format!(
+        "input: VODKA pads forced onto XInput (LARP_SDL_PATH -> {}); DualShock/DualSense support is off while this mod runs",
+        folder.display()
+    ));
+}
+
 /// Runs forever. `dir` is the DLL's folder (ini and log live there).
 pub fn run(dir: &Path) {
     log::init(&dir.join("gta6_wheel.log"));
     log::line(format!("gta6_wheel {} started from {}", env!("CARGO_PKG_VERSION"), dir.display()));
     let (mut watcher, mut user) = Watcher::new(dir.join("gta6_wheel.ini"));
+    // First, before VODKA starts its input hub (at the title's GameInputCreate, seconds later).
+    force_xinput(dir, user.keep_sdl);
     if user.probe_env {
         let path = dir.join("gta6_wheel_probe.log");
         log::line(format!("probe_env = 1: environment probe logging to {}", path.display()));
@@ -110,6 +142,8 @@ pub fn run(dir: &Path) {
     let mut had_input = false;
     let mut refused_until: Option<Instant> = None;
     let mut next_check = Instant::now() + HOOK_CHECK;
+    let mut next_finder_log = Instant::now() + FINDER_LOG;
+    let mut calls = CallWatch::default();
     let mut next_tick = Instant::now();
 
     loop {
@@ -172,6 +206,18 @@ pub fn run(dir: &Path) {
 
         // The acquired gearbox's state (only while driving that car).
         let car = game::player_car();
+        // Driving with no gearbox acquired yet: why, every 3 s (stops once acquired).
+        if in_car && car.is_none() {
+            let now = Instant::now();
+            if now >= next_finder_log {
+                next_finder_log = now + FINDER_LOG;
+                if let Some(line) = game::finder_diagnostic() {
+                    log::line(line);
+                }
+            }
+        } else {
+            next_finder_log = Instant::now() + FINDER_LOG;
+        }
 
         let pad = match raw {
             Some(raw) => {
@@ -211,6 +257,18 @@ pub fn run(dir: &Path) {
         }
 
         game::drain_log(|l| log::line(l));
+
+        if hooked {
+            match calls.update(xinput_hook::get_calls(), Instant::now(), focused) {
+                Some(CallNews::Started(n)) => {
+                    log::line(format!("xinput: game polling through our hook ({n} calls in first 2 s after first call)"))
+                }
+                Some(CallNews::NoCalls) => log::line(
+                    "xinput: no calls through our hook after 30 s — VODKA is not using XInput (SDL3 still loaded?)",
+                ),
+                None => {}
+            }
+        }
 
         if hooked && Instant::now() >= next_check {
             next_check = Instant::now() + HOOK_CHECK;

@@ -217,6 +217,7 @@ impl Driver {
 /// disagreement -4; it is dropped below [`KEEP_MIN`], so a moment where every car looks alike (a red light)
 /// changes nothing. Never acquired while another gearbox updated in the last [`RIVAL_MS`] is on a strong streak
 /// too (an AI car at the same part throttle): the ambiguity waits until one of them diverges.
+#[derive(Clone)]
 struct Finder {
     /// The vehicle the candidates belong to (0: none).
     vehicle: u64,
@@ -271,6 +272,7 @@ static FINDER: Mutex<Finder> = Mutex::new(Finder::new());
 /// itself (a shift under way, the limiter).
 fn evidence(throttle: f32, rt: f32, cut: bool) -> Evidence {
     let e = if rt > 0.05 && rt < 0.95 {
+        // A shut throttle never counts as tracking (a parked car under a lightly pressed trigger).
         if (throttle - rt).abs() < 0.1 { Evidence::Strong } else { Evidence::Against }
     } else if rt <= 0.05 {
         if throttle < 0.05 {
@@ -349,16 +351,63 @@ impl Finder {
         let ready = c.strong >= STRONG_UPDATES && now.saturating_sub(c.since) >= STRONG_SPAN_MS;
         // Ambiguous while another gearbox updated lately also tracks the trigger (an AI car at the same part
         // throttle): wait until only one does.
-        let rival = self.candidates.iter().any(|o| {
-            o.gearbox != gearbox && o.strong > 0 && now.saturating_sub(o.seen) < RIVAL_MS
-        });
-        if self.player == 0 && ready && !rival {
+        if self.player == 0 && ready && !rival_blocks(&self.candidates, gearbox, now) {
             self.player = gearbox;
             self.score = KEEP_START;
             return Verdict { player: true, acquired: true };
         }
         Verdict::default()
     }
+}
+
+/// Whether another gearbox than `gearbox`, updated in the last [`RIVAL_MS`], is on a strong streak too.
+fn rival_blocks(candidates: &[Candidate], gearbox: u64, now: u64) -> bool {
+    candidates.iter().any(|o| o.gearbox != gearbox && o.strong > 0 && now.saturating_sub(o.seen) < RIVAL_MS)
+}
+
+/// Why no gearbox is acquired while the player drives `vehicle` (0: not driving, None): a one-line summary of a
+/// snapshot of the finder. None once a gearbox is acquired in that vehicle.
+fn diagnostic(f: &Finder, vehicle: u64, now: u64, rt: f32) -> Option<String> {
+    if now != u64::MAX {
+        return None;
+    }
+    if vehicle == 0 || (f.vehicle == vehicle && f.player != 0) {
+        return None;
+    }
+    let hint = if rt > 0.05 && rt < 0.95 { "" } else { " (hold RT part-way, 0.05..0.95, to be found)" };
+    // Candidates of another vehicle (no gearbox update since getting in) do not count.
+    let live: Vec<&Candidate> = if f.vehicle == vehicle {
+        f.candidates.iter().filter(|c| now.saturating_sub(c.seen) < CANDIDATE_MS).collect()
+    } else {
+        Vec::new()
+    };
+    let Some(best) = live.iter().max_by_key(|c| (c.strong, now.saturating_sub(c.since))) else {
+        return Some(format!(
+            "finder: driving, no gearbox yet: no gearbox updated since getting in (electric car?), RT {rt:.2}{hint}"
+        ));
+    };
+    let span = if best.strong > 0 { now.saturating_sub(best.since) } else { 0 };
+    let blocked = best.strong > 0 && rival_blocks(&f.candidates, best.gearbox, now);
+    Some(format!(
+        "finder: driving, no gearbox yet: {} gearbox(es) updated in the last 2 s, best {:#x} strong {} over {} ms (needs {} over {} ms), rival blocking: {}, RT {rt:.2}{hint}",
+        live.len(),
+        best.gearbox,
+        best.strong,
+        span,
+        STRONG_UPDATES,
+        STRONG_SPAN_MS,
+        if blocked { "yes" } else { "no" },
+    ))
+}
+
+/// For the runtime thread, every few seconds while the player drives with no gearbox acquired: why (see
+/// [`diagnostic`]). Takes a snapshot under the finder's lock with `try_lock` (None when busy): the game thread
+/// never waits on it longer than a copy.
+pub fn finder_diagnostic() -> Option<String> {
+    let vehicle = crate::player::wheel_vehicle();
+    let rt = f32::from_bits(TRIGGERS[1].load(Relaxed));
+    let snapshot = FINDER.try_lock().ok()?.clone();
+    diagnostic(&snapshot, vehicle, ms(), rt)
 }
 
 /// A gearbox as read at the update's entry.
@@ -1116,6 +1165,46 @@ mod tests {
         let last = 19 * STEP;
         assert!(!see(&mut f, me, 0.47, 0.5, false, last + 96), "rival seen 96 ms ago");
         assert!(f.see(CAR, me, 0.47, 0.5, false, last + 112).acquired, "rival gone for 112 ms");
+    }
+
+    #[test]
+    fn a_shut_throttle_is_never_strong_evidence() {
+        // A lightly pressed trigger (0.08) and a shut throttle (0.0) are within 0.1, but that is a parked car.
+        assert_eq!(evidence(0.0, 0.08, false), Evidence::Against);
+        assert_eq!(evidence(0.04, 0.08, false), Evidence::Against);
+        assert_eq!(evidence(0.0, 0.08, true), Evidence::Nothing, "the game's own cut is not held against it");
+        assert_eq!(evidence(0.06, 0.08, false), Evidence::Strong);
+        // So a parked car is never acquired under a light trigger.
+        let mut f = finder();
+        for i in 0..40 {
+            assert!(!see(&mut f, 0x2000, 0.0, 0.08, false, i * STEP));
+        }
+    }
+
+    #[test]
+    fn the_diagnostic_says_why_no_gearbox_is_acquired() {
+        let mut f = finder();
+        assert_eq!(diagnostic(&f, 0, 0, 0.5), None, "not driving");
+        let none = diagnostic(&f, CAR, 0, 0.0).expect("driving");
+        assert!(none.contains("no gearbox updated since getting in") && none.contains("hold RT part-way"), "{none}");
+        // Two gearboxes tracking together: blocked by a rival.
+        for i in 0..10 {
+            f.see(CAR, 0x1000, 0.47, 0.5, false, i * STEP);
+            f.see(CAR, 0x2000, 0.5, 0.5, false, i * STEP);
+        }
+        let now = 9 * STEP;
+        let line = diagnostic(&f, CAR, now, 0.5).expect("not acquired");
+        assert!(line.contains("2 gearbox(es)"), "{line}");
+        assert!(line.contains("strong 10 over 144 ms"), "{line}");
+        assert!(line.contains("rival blocking: yes") && line.contains("RT 0.50"), "{line}");
+        assert!(!line.contains("hold RT"), "{line}");
+        // The rival diverges, the other is acquired: nothing more to say.
+        f.see(CAR, 0x2000, 0.9, 0.5, false, 20 * STEP);
+        assert!(f.see(CAR, 0x1000, 0.47, 0.5, false, 20 * STEP).acquired);
+        assert_eq!(diagnostic(&f, CAR, 20 * STEP, 0.5), None);
+        // Another vehicle: the old candidates do not count.
+        let other = diagnostic(&f, CAR + 0x1_0000, 20 * STEP, 0.5).expect("new car");
+        assert!(other.contains("no gearbox updated since getting in"), "{other}");
     }
 
     #[test]

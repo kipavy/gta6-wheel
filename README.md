@@ -50,6 +50,10 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
   Insert by default; the H-pattern drives as an automatic until you press a gear key 0-6 or 9).
 
 ### Known phase 1 limits
+- **PlayStation pads off while the mod runs**: VODKA reads pads through SDL3, which the mod cannot reach, so the mod
+  makes VODKA use XInput instead (it points `LARP_SDL_PATH` at an empty folder, `gta6_wheel_nosdl`). Xbox pads keep
+  working; a DualShock 4 / DualSense is not seen. `keep_sdl = 1` in the ini keeps SDL3 (PlayStation pads work, the
+  wheel does not reach the game).
 - Steering still goes through the game's virtual stick (with its smoothing): not 1:1 yet.
 - Pedals have 256 steps.
 - Electric cars: steering, pedals and force feedback work, but no gearbox (they have none). In other cars the gearbox
