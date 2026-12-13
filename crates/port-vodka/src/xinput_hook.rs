@@ -358,25 +358,54 @@ fn unpack(v: u64) -> XInputState {
     }
 }
 
-/// The virtual pad, written by the runtime thread and read by the game's: two atomic words, the first
-/// ([`pack`]: present bit, packet, buttons, triggers, LX) written last.
+/// LY, RX, RY and the 15-bit packet number they go with, in the second word.
+fn pack_b(pad: PadOut, packet: u32) -> u64 {
+    (u64::from(packet & 0x7fff) << 48) | (u64::from(pad.ly as u16) << 32) | (u64::from(pad.rx as u16) << 16) | u64::from(pad.ry as u16)
+}
+
+/// The virtual pad, written by the runtime thread and read by the game's: two atomic words, the second (LY, RX,
+/// RY, [`pack_b`]) written first, then the first ([`pack`]: present bit, packet, buttons, triggers, LX). Both
+/// carry the packet number: a reader that sees them disagree (it read between the two stores) reads again.
 pub(crate) struct PadCell {
     a: AtomicU64,
+    b: AtomicU64,
 }
 
 impl PadCell {
     pub(crate) const fn new() -> Self {
-        PadCell { a: AtomicU64::new(0) }
+        PadCell { a: AtomicU64::new(0), b: AtomicU64::new(0) }
     }
 
     pub(crate) fn store(&self, pad: Option<PadOut>, packet: u32) {
-        self.a.store(pad.map_or(0, |p| pack(p, packet)), SeqCst);
+        match pad {
+            Some(p) => {
+                self.b.store(pack_b(p, packet), SeqCst);
+                self.a.store(pack(p, packet), SeqCst);
+            }
+            None => self.a.store(0, SeqCst),
+        }
     }
 
     /// The pad (`None`: not connected).
     pub(crate) fn load(&self) -> Option<XInputState> {
-        let a = self.a.load(SeqCst);
-        (a & PRESENT != 0).then(|| unpack(a))
+        let mut a = self.a.load(SeqCst);
+        let mut b = self.b.load(SeqCst);
+        // A torn read (between the two stores, 4 ms apart at most): read again, a few times at most (never spin).
+        for _ in 0..3 {
+            if (a >> 48) & 0x7fff == (b >> 48) & 0x7fff {
+                break;
+            }
+            a = self.a.load(SeqCst);
+            b = self.b.load(SeqCst);
+        }
+        if a & PRESENT == 0 {
+            return None;
+        }
+        let mut st = unpack(a);
+        st.ly = (b >> 32) as u16 as i16;
+        st.rx = (b >> 16) as u16 as i16;
+        st.ry = b as u16 as i16;
+        Some(st)
     }
 
     pub(crate) fn present(&self) -> bool {

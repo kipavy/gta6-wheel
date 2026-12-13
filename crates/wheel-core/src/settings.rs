@@ -340,7 +340,9 @@ rumble = 50
 probe = 0
 probe_env = 0
 fake_wheel = 0
-# Fake wheel: key that cycles the gear mode (Insert Home End Delete Pause F1..F12)
+# Fake wheel: pad slot 0 (passed through while driving: LX steers, triggers = pedals, LB = clutch) + keyboard
+# (gears: top-row or numpad 1-6, 0 neutral, 9 reverse). Key that cycles the gear mode (Insert Home End Delete
+# Pause F1..F12)
 fake_mode_key = Insert
 ";
 }

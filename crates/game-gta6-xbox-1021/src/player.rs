@@ -493,11 +493,14 @@ pub(crate) fn read_guarded(at: u64, len: usize) -> Option<Vec<u8>> {
 pub(crate) fn start(base: usize) {
     let spawned = std::thread::Builder::new().name("gta6_wheel player".into()).spawn(move || {
         let mut debounce = Debounce::new(None);
+        let mut track = SpeedTrack::default();
+        let mut news = SpeedNews::default();
         loop {
             if let Sample::Seen(v) = walk(base as u64, &read_guarded) {
                 if let Some(v) = debounce.feed(v) {
                     publish(v);
                 }
+                sample_speed(&mut track, &mut news);
             }
             crate::gearbox::calibrate_pending();
             std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
@@ -527,27 +530,174 @@ impl Matrix {
     /// Whether this looks like a rotation and a world position: rows 0..3 of unit length and at right angles,
     /// a finite position inside +-100 km.
     pub(crate) fn plausible(&self) -> bool {
-        false
+        let finite = self.rows.iter().flatten().all(|v| v.is_finite());
+        let unit = self.rows[..3].iter().all(|r| (dot(r, r) - 1.0).abs() < 0.05);
+        let square = dot(&self.rows[0], &self.rows[1]).abs() < 0.05
+            && dot(&self.rows[0], &self.rows[2]).abs() < 0.05
+            && dot(&self.rows[1], &self.rows[2]).abs() < 0.05;
+        let in_world = self.rows[3].iter().all(|v| v.abs() < MAX_COORD);
+        finite && unit && square && in_world
     }
+}
+
+/// A position beyond this (m, any axis) is not a world position.
+const MAX_COORD: f32 = 100_000.0;
+
+fn dot(a: &[f32; 3], b: &[f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// The entity matrix of `veh` (one 64-byte read).
 pub(crate) fn read_matrix(read: Read, veh: u64) -> Option<Matrix> {
-    let _ = (read, veh, ENTITY_MATRIX);
-    None
+    let bytes = read(veh.checked_add(ENTITY_MATRIX)?, 64)?;
+    let f = |i: usize| -> Option<f32> { Some(f32::from_le_bytes(bytes.get(i * 4..i * 4 + 4)?.try_into().ok()?)) };
+    let row = |r: usize| -> Option<[f32; 3]> { Some([f(r * 4)?, f(r * 4 + 1)?, f(r * 4 + 2)?]) };
+    Some(Matrix { rows: [row(0)?, row(1)?, row(2)?, row(3)?] })
 }
+
+/// Samples closer than this (ms) are not used (the position may not have moved yet); further apart than
+/// [`SPEED_GAP_MS`] the speed starts over (a pause, a hitch). A speed above [`SPEED_JUMP_KMH`] is a teleport.
+const SPEED_MIN_DT_MS: u64 = 20;
+const SPEED_GAP_MS: u64 = 500;
+const SPEED_JUMP_KMH: f32 = 600.0;
 
 /// The vehicle's velocity along its own axes, from the position change between two matrices of the same vehicle.
 #[derive(Debug, Default)]
-pub(crate) struct SpeedTrack {}
+pub(crate) struct SpeedTrack {
+    veh: u64,
+    /// The last position taken and when (ms).
+    prev: Option<([f32; 3], u64)>,
+    /// The smoothed speeds (km/h) along rows 0, 1, 2.
+    smoothed: Option<[f32; 3]>,
+}
 
 impl SpeedTrack {
     /// One sample at `now_ms`: the vehicle (0: none) and its matrix (None: unreadable). Returns the speed (km/h,
     /// smoothed) along the matrix's rows 0 (right), 1 (forward), 2 (up), or None (no vehicle, an implausible
     /// matrix, the first sample, a gap or a jump: it starts over).
     pub(crate) fn sample(&mut self, veh: u64, m: Option<Matrix>, now_ms: u64) -> Option<[f32; 3]> {
-        let _ = (veh, m, now_ms);
-        None
+        let m = match m {
+            Some(m) if veh != 0 && m.plausible() => m,
+            _ => {
+                *self = SpeedTrack::default();
+                return None;
+            }
+        };
+        let pos = m.rows[3];
+        let restart = |t: &mut SpeedTrack| {
+            *t = SpeedTrack { veh, prev: Some((pos, now_ms)), smoothed: None };
+            None
+        };
+        let Some((prev, at)) = self.prev.filter(|_| self.veh == veh) else {
+            return restart(self);
+        };
+        let dt = now_ms.saturating_sub(at);
+        if dt < SPEED_MIN_DT_MS {
+            return self.smoothed;
+        }
+        if dt > SPEED_GAP_MS {
+            return restart(self);
+        }
+        let d = [pos[0] - prev[0], pos[1] - prev[1], pos[2] - prev[2]];
+        let per_s = 1000.0 / dt as f32;
+        let kmh = |r: usize| dot(&d, &m.rows[r]) * per_s * 3.6;
+        let raw = [kmh(0), kmh(1), kmh(2)];
+        if dot(&d, &d).sqrt() * per_s * 3.6 > SPEED_JUMP_KMH || raw.iter().any(|v| !v.is_finite()) {
+            return restart(self);
+        }
+        let s = match self.smoothed {
+            Some(old) => [0.5 * old[0] + 0.5 * raw[0], 0.5 * old[1] + 0.5 * raw[1], 0.5 * old[2] + 0.5 * raw[2]],
+            None => raw,
+        };
+        self.prev = Some((pos, now_ms));
+        self.smoothed = Some(s);
+        self.smoothed
+    }
+}
+
+/// The player's vehicle's forward speed (km/h, f32 bits), the vehicle it is for, and when (ms since start).
+static SPEED_KMH: AtomicU64 = AtomicU64::new(0);
+static SPEED_VEH: AtomicU64 = AtomicU64::new(0);
+static SPEED_AT: AtomicU64 = AtomicU64::new(0);
+/// Older than this (ms), the published speed is not used.
+const SPEED_STALE_MS: u64 = 250;
+
+static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
+fn ms() -> u64 {
+    START.elapsed().as_millis() as u64
+}
+
+/// The longitudinal speed (km/h, + forward, - backward) of the vehicle the wheel drives, from its entity matrix
+/// (sampled by the poller every 50 ms, smoothed): `None` when not driving, the matrix is not plausible, or the
+/// sample is stale. Cheap: from any thread.
+pub fn vehicle_speed_kmh() -> Option<f32> {
+    let veh = wheel_vehicle();
+    if veh == 0 || SPEED_VEH.load(Acquire) != veh || ms().saturating_sub(SPEED_AT.load(Acquire)) > SPEED_STALE_MS {
+        return None;
+    }
+    let v = f32::from_bits(SPEED_KMH.load(Acquire) as u32);
+    v.is_finite().then_some(v)
+}
+
+/// What the poller says about the matrix speed, each at most once per vehicle (the diagnostic every 5 s).
+#[cfg(windows)]
+#[derive(Default)]
+struct SpeedNews {
+    veh: u64,
+    told_ok: bool,
+    told_bad: bool,
+    bad_samples: u32,
+    next_diag: u64,
+}
+
+/// From the poller: samples the wheel vehicle's matrix, publishes its forward speed, logs what it finds.
+#[cfg(windows)]
+fn sample_speed(track: &mut SpeedTrack, news: &mut SpeedNews) {
+    let veh = wheel_vehicle();
+    let m = (veh != 0).then(|| read_matrix(&read_guarded, veh)).flatten();
+    let now = ms();
+    if veh != news.veh {
+        *news = SpeedNews { veh, ..SpeedNews::default() };
+    }
+    let speeds = track.sample(veh, m, now);
+    if let Some(v) = speeds {
+        SPEED_KMH.store(u64::from(v[1].to_bits()), Release);
+        SPEED_AT.store(now, Release);
+        SPEED_VEH.store(veh, Release);
+    }
+    if veh == 0 {
+        return;
+    }
+    match m {
+        Some(m) if m.plausible() => {
+            news.bad_samples = 0;
+            if !news.told_ok {
+                news.told_ok = true;
+                let [r, f, u, p] = m.rows;
+                wheel_core::log::line(format!(
+                    "speed: vehicle matrix at +{ENTITY_MATRIX:#x} plausible (right {r:.2?}, forward {f:.2?}, up {u:.2?}, position {p:.1?}); the pedals use its forward speed"
+                ));
+            }
+        }
+        _ => {
+            news.bad_samples += 1;
+            // 1 s of bad samples in this vehicle: say so once.
+            if news.bad_samples >= 20 && !news.told_bad {
+                news.told_bad = true;
+                wheel_core::log::line(format!(
+                    "speed: vehicle matrix at +{ENTITY_MATRIX:#x} not plausible ({}); the pedals fall back to the gearbox estimate (no direction: reverse counts as backward)",
+                    m.map_or("unreadable".to_owned(), |m| format!("{:.2?}", m.rows))
+                ));
+            }
+        }
+    }
+    // Every 5 s while moving: the speed along each row (to check row 1 is forward and the sign).
+    if let Some([a, b, c]) = speeds {
+        if now >= news.next_diag && (a.abs() > 3.0 || b.abs() > 3.0) {
+            news.next_diag = now + 5000;
+            wheel_core::log::line(format!("speed: {b:+.1} km/h forward (row 1); row 0 {a:+.1}, row 2 {c:+.1}"));
+        }
     }
 }
 

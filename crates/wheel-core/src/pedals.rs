@@ -22,15 +22,28 @@ pub const STOPPED_KMH: f32 = 2.0;
 /// while the game shifts); sequential is the gear the car shows. `car_gear`: the acquired gearbox's shown gear,
 /// `None` when no gearbox is acquired (electric car, not found yet).
 pub fn pedal_gear(cmd: GearCommand, car_gear: Option<i32>) -> Option<i32> {
-    let _ = (cmd, car_gear);
-    None
+    let shown = car_gear?;
+    match cmd {
+        GearCommand::Automatic => None,
+        GearCommand::Hold(n) => Some(n),
+        GearCommand::Sequential(_) => Some(shown),
+    }
 }
 
 /// `(lt, rt)` for the game from the `throttle` and `brake` pedals (0..1), the gear the pedals are routed for
 /// ([`pedal_gear`]), the gear mode and the car's longitudinal speed (km/h, + forward, - backward).
 pub fn map_pedals(gear: Option<i32>, mode: GearMode, speed_kmh: f32, throttle: f32, brake: f32) -> (f32, f32) {
-    let _ = (gear, mode, speed_kmh);
-    (brake, throttle)
+    let Some(gear) = gear.filter(|_| mode != GearMode::Automatic) else {
+        return (brake, throttle);
+    };
+    // A NaN speed fails both comparisons: stopped.
+    if gear < 0 {
+        let rolling_back = speed_kmh < -STOPPED_KMH;
+        (throttle, if rolling_back { brake } else { 0.0 })
+    } else {
+        let rolling_forward = speed_kmh > STOPPED_KMH;
+        (if rolling_forward { brake } else { 0.0 }, throttle)
+    }
 }
 
 /// A signed speed (km/h) from the gearbox's unsigned road-speed estimate, for when the vehicle's own velocity is
@@ -39,8 +52,17 @@ pub fn map_pedals(gear: Option<i32>, mode: GearMode, speed_kmh: f32, throttle: f
 /// engaged gear (a stopped car in gear idles: the estimate never reads 0). At or under the idle reading (plus a
 /// margin) the car counts as stopped (0); above it, `speed_fraction` times [`NOMINAL_TOP_KMH`].
 pub fn fallback_speed_kmh(gear: i32, speed_fraction: f32, idle_fraction: f32) -> f32 {
-    let _ = (gear, speed_fraction, idle_fraction);
-    0.0
+    let idle = if idle_fraction.is_finite() { idle_fraction.max(0.0) } else { 0.0 };
+    // Over the idle reading by a quarter, plus half a percent of the top speed for noise.
+    if !(speed_fraction > idle * 1.25 + 0.005) {
+        return 0.0;
+    }
+    let kmh = speed_fraction.min(1.0) * NOMINAL_TOP_KMH;
+    if gear < 0 {
+        -kmh
+    } else {
+        kmh
+    }
 }
 
 /// The top speed assumed by [`fallback_speed_kmh`] (the estimate is a share of an unknown top speed).

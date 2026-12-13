@@ -13,14 +13,17 @@
 //! |-------|-------------------------------|------------------------------|
 //! | 1..4  | pad A, B, X, Y                | pad A, B, X, Y               |
 //! | 5..9  | pad RB, L3, R3, Menu, View    | the same pad buttons         |
-//! | 10    | key `9` (latched)             | shifter reverse              |
-//! | 11..16| keys `1`..`6` (latched)       | shifter positions 1..6       |
+//! | 10    | key `9` or numpad 9 (latched) | shifter reverse              |
+//! | 11..16| keys `1`..`6`, numpad 1..6    | shifter positions 1..6       |
 //! | 17    | Page Up                       | paddle up                    |
 //! | 18    | Page Down                     | paddle down                  |
 //! | 19    | `fake_mode_key` (Insert)      | mode combo                   |
 //!
-//! Key `0` releases the latched position (neutral). Digits and the mode key count only while the player drives
-//! a car ([`FakeWheel::set_in_car`]); until the first digit after getting in, the H-pattern drives as an automatic
+//! While driving, the pad's slot is hidden from the game and the virtual pad is that pad passed through
+//! ([`pass_through`]): only LX, LT, RT (and LB, cleared) are the fake wheel's.
+//!
+//! Key `0` (or numpad 0, NumLock on) releases the latched position (neutral). Digits and the mode key count only
+//! while the player drives a car ([`FakeWheel::set_in_car`]); until the first digit after getting in, the H-pattern drives as an automatic
 //! ([`FakeWheel::gear_command`]). The pad's d-pad becomes the hat. Keys are only read
 //! while the game window is focused.
 
@@ -48,6 +51,8 @@ pub const BTN_MODE: u8 = 19;
 
 const VK_PRIOR: i32 = 0x21;
 const VK_NEXT: i32 = 0x22;
+/// `VK_NUMPAD0`; numpad n is `VK_NUMPAD0 + n`.
+const VK_NUMPAD0: i32 = 0x60;
 
 const XI_UP: u16 = 0x0001;
 const XI_DOWN: u16 = 0x0002;
@@ -143,8 +148,7 @@ fn pov(buttons: u16) -> Option<u16> {
 /// (the pedals, routed by gear), and LB cleared (the clutch). LY, the right stick, the d-pad and every other
 /// button reach the game as they are (minigames, camera).
 pub fn pass_through(real: PadOut, wheel: PadOut) -> PadOut {
-    let _ = real;
-    wheel
+    PadOut { buttons: real.buttons & !XI_LB, lt: wheel.lt, rt: wheel.rt, lx: wheel.lx, ..real }
 }
 
 /// The fake wheel; keeps the latched shifter position.
@@ -156,6 +160,8 @@ pub struct FakeWheel {
     touched: bool,
     /// The player drives a car (digits are read only then).
     in_car: bool,
+    /// The real pad as last read.
+    real: PadOut,
 }
 
 impl FakeWheel {
@@ -165,7 +171,7 @@ impl FakeWheel {
 
     /// The real pad as last read (for [`pass_through`]).
     pub fn real(&self) -> PadOut {
-        PadOut::default()
+        self.real
     }
 
     /// Whether the player drives a car. Getting in or out resets the latch to "none": no position, and the
@@ -201,7 +207,9 @@ impl FakeWheel {
     }
 
     pub(crate) fn compose(&mut self, pad: PadOut, mode_key: u8, key_down: &dyn Fn(i32) -> bool) -> RawWheel {
-        let digit = |d: u8| self.in_car && key_down(i32::from(b'0' + d));
+        self.real = pad;
+        // The top row (`1`..`6` on any layout: AZERTY's `&é"'(-` keys are the same virtual keys) or the numpad.
+        let digit = |d: u8| self.in_car && (key_down(i32::from(b'0' + d)) || key_down(VK_NUMPAD0 + i32::from(d)));
         let pressed = if digit(0) {
             Some(None)
         } else if digit(9) {

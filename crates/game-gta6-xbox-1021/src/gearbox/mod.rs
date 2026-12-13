@@ -117,6 +117,8 @@ static REFUSED: AtomicBool = AtomicBool::new(false);
 static LOGGED_GEAR: AtomicI32 = AtomicI32::new(i32::MIN);
 /// The drive states the clutch replaced, put back at the next update's entry.
 static DRIVE: Mutex<DriveCut> = Mutex::new(DriveCut::new());
+/// The player's held gear, watched for the game moving off it (game thread).
+static HOLD_WATCH: Mutex<HoldWatch> = Mutex::new(HoldWatch::new());
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -272,9 +274,13 @@ const RIVAL_MS: u64 = 100;
 static FINDER: Mutex<Finder> = Mutex::new(Finder::new());
 
 /// `throttle` the update's, `rt` the pad's right trigger, `cut` whether the game may be holding the throttle shut
-/// itself (a shift under way, the limiter).
+/// itself (a shift under way, the limiter). `rt` NaN: no trigger to compare (in reverse the throttle pedal is the
+/// game's LT, see `wheel_core::pedals`), no evidence either way.
 fn evidence(throttle: f32, rt: f32, cut: bool) -> Evidence {
-    let e = if rt > 0.05 && rt < 0.95 {
+    if rt.is_nan() {
+        return Evidence::Nothing;
+    }
+    let e =if rt > 0.05 && rt < 0.95 {
         // A shut throttle never counts as tracking (a parked car under a lightly pressed trigger).
         if (throttle - rt).abs() < 0.1 && throttle >= 0.05 { Evidence::Strong } else { Evidence::Against }
     } else if rt <= 0.05 {
@@ -452,11 +458,22 @@ impl Box_ {
 
 /// The gear to hold after the pending shifts: `revs(g)` is the share of
 /// gear `g`'s top revs at the present speed (None when unknown).
+///
+/// Down from first is reverse (the box has one, the car nearly stopped: first under [`REVERSE_FROM_FIRST`] of its
+/// top revs, unknown allowed; else refused); up from reverse is first. With the pedals routed by gear
+/// (`wheel_core::pedals`) the brake no longer backs the car up, so sequential needs its own way into reverse.
 fn decide(b: &Box_, held: i32, mut pending: i32, revs: impl Fn(i32) -> Option<f32>) -> (i32, i32) {
-    let mut gear = if held >= b.first && held <= b.top() { held } else { b.engaged.max(b.first) };
+    let has_reverse = b.reverse >= 0 && b.reverse < b.first;
+    let mut gear = if (held >= b.first && held <= b.top()) || (has_reverse && held == b.reverse) {
+        held
+    } else {
+        b.engaged.max(b.first)
+    };
     let mut refused = 0;
     while pending > 0 {
-        if gear < b.top() {
+        if has_reverse && gear == b.reverse {
+            gear = b.first;
+        } else if gear < b.top() {
             gear += 1;
         }
         pending -= 1;
@@ -468,15 +485,29 @@ fn decide(b: &Box_, held: i32, mut pending: i32, revs: impl Fn(i32) -> Option<f3
             } else {
                 gear -= 1;
             }
+        } else if has_reverse && gear == b.first {
+            if revs(b.first).is_some_and(|r| r > REVERSE_FROM_FIRST) {
+                refused += 1;
+            } else {
+                gear = b.reverse;
+            }
         }
         pending += 1;
     }
     (gear, refused)
 }
 
+/// Sequential down from first to reverse only under this share of first's top revs at the road speed (a car
+/// stopped in first idles at ~12%).
+const REVERSE_FROM_FIRST: f32 = 0.25;
+
 /// The limits to write: the held gear inside what the game itself allows;
-/// in first, reverse stays reachable (stopping and backing up as stock).
+/// in first, reverse stays reachable (stopping and backing up as stock); reverse held on reverse.
 fn limits(b: &Box_, gear: i32) -> (i32, i32) {
+    if b.reverse >= 0 && b.reverse < b.first && gear == b.reverse {
+        let r = clamp(gear, b.lowest, b.highest);
+        return (r, r);
+    }
     let gear = clamp(gear, b.lowest.max(b.first), b.highest.max(b.first));
     let lowest = if gear == b.first && b.reverse >= 0 && b.reverse < b.first { b.lowest.min(b.reverse) } else { gear };
     (gear, lowest)
@@ -580,15 +611,51 @@ fn plan(b: &Box_, d: &mut Driver, revs: impl Fn(i32) -> Option<f32>) -> Plan {
     p
 }
 
-/// Watches a held gear (H-pattern `Hold`) for the game moving off it on its own between our updates.
+/// Watches a held gear (H-pattern `Hold`) for the game moving off it on its own between our updates (run 3:
+/// reverse held under the throttle, the game put first back in every ~60 ms). A flip: the same gear held, the
+/// last update's entry found it engaged, this one finds another. A normal shift (a new target, engaged a moment
+/// later) is no flip.
 #[derive(Debug, Default)]
-struct HoldWatch {}
+struct HoldWatch {
+    /// The last entry's target and engaged gear.
+    last: Option<(Option<i32>, i32)>,
+    /// Flips counted since `window` (ms).
+    window: u64,
+    flips: u32,
+    /// When last told (ms), if ever.
+    told: Option<u64>,
+}
+
+/// The [`HoldWatch`] window and its minimum flips to tell (once per window at most).
+const FLIP_WINDOW_MS: u64 = 3000;
+const FLIP_MIN: u32 = 3;
 
 impl HoldWatch {
-    /// One update's entry: the held gear index (`None`: nothing held) and the engaged one. `Some(flips)` when
-    /// worth a log line.
+    const fn new() -> Self {
+        HoldWatch { last: None, window: 0, flips: 0, told: None }
+    }
+
+    /// One update's entry: the held gear index (`None`: nothing held) and the engaged one. `Some(flips)` (in the
+    /// last 3 s) when worth a log line: at least 3 flips, at most once per 3 s.
     fn see(&mut self, target: Option<i32>, engaged: i32, now: u64) -> Option<u32> {
-        let _ = (target, engaged, now);
+        let flipped = matches!(
+            (self.last, target),
+            (Some((Some(t0), e0)), Some(t)) if t0 == t && e0 == t && engaged != t
+        );
+        self.last = Some((target, engaged));
+        if !flipped {
+            return None;
+        }
+        if self.flips == 0 || now.saturating_sub(self.window) >= FLIP_WINDOW_MS {
+            self.window = now;
+            self.flips = 0;
+        }
+        self.flips += 1;
+        let quiet = self.told.is_none_or(|t| now.saturating_sub(t) >= FLIP_WINDOW_MS);
+        if self.flips >= FLIP_MIN && quiet {
+            self.told = Some(now);
+            return Some(self.flips);
+        }
         None
     }
 }
@@ -868,6 +935,7 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
         DRIVER.lock().unwrap_or_else(PoisonError::into_inner).found();
         LOGGED_GEAR.store(i32::MIN, Relaxed);
         SPEED.store(0f32.to_bits(), Relaxed);
+        IDLE_SPEED.store(0f32.to_bits(), Relaxed);
         SPEED_AT.store(now, Relaxed);
         log_found(gb, &b);
     }
@@ -893,10 +961,28 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     // The over-rev check uses the road-speed estimate (as of the last updates, decayed while not engaged), not
     // the engine's revs now (free with the clutch out or in neutral).
     let speed = decayed(f32::from_bits(SPEED.load(Relaxed)), now.saturating_sub(SPEED_AT.load(Relaxed)));
-    let p = {
+    let (p, hold_target) = {
         let mut d = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
-        plan(&b, &mut d, |g| revs_at_speed(ratios, speed, g))
+        let p = plan(&b, &mut d, |g| revs_at_speed(ratios, speed, g));
+        let hold_target = match d.cmd {
+            GearCommand::Hold(_) if !p.neutral => Some(d.held),
+            _ => None,
+        };
+        (p, hold_target)
     };
+    // The game moving off a held gear between our updates (run 3: R and 1 every ~60 ms): what it sets, rate-limited.
+    let flips = HOLD_WATCH.lock().unwrap_or_else(PoisonError::into_inner).see(hold_target, b.engaged, now);
+    if let (Some(flips), Some(target), Some((hi, lo))) = (flips, hold_target, p.limits) {
+        queue_log(format!(
+            "hold: the game left the held index {target} {flips} times in 3 s (at entry engaged {}, wanted {}); our limits {lo}..={hi}, the game's {}..={}; throttle {throttle:.2}, triggers LT {:.2} RT {:.2}",
+            b.engaged,
+            b.wanted,
+            b.lowest,
+            b.highest,
+            f32::from_bits(TRIGGERS[0].load(Relaxed)),
+            f32::from_bits(TRIGGERS[1].load(Relaxed)),
+        ));
+    }
     // The car's state for the runtime.
     let gear = if p.neutral { 0 } else { b.shown() };
     CAR_RPM.store((revs_now * RPM).max(0.0).to_bits(), Relaxed);
@@ -919,6 +1005,8 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
         if let Some(f) = speed_fraction(revs_now, redline, now_ratio, top) {
             SPEED.store(f.to_bits(), Relaxed);
             SPEED_AT.store(now, Relaxed);
+            let at_idle = speed_fraction(idle, redline, now_ratio, top).unwrap_or(0.0);
+            IDLE_SPEED.store(at_idle.to_bits(), Relaxed);
         }
     }
     if p.limits.is_none() && !p.cut {

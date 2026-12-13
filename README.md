@@ -31,11 +31,15 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 - Drives the **game's own gearbox**: its shift timing, torque cut, rev limiter and engine braking.
 - **Three modes**, switched with a wheel button combo:
   - **H-shifter + clutch** (default): lever position = gear (R, 1–6); lever in neutral = neutral.
-  - **Sequential**: paddles up/down.
+  - **Sequential**: paddles up/down; down from 1st at a near standstill is reverse, up from reverse is 1st.
   - **Automatic**: stock gearbox; a paddle press switches to sequential, like real cars.
 - Clutch pedal past an adjustable point frees the engine. Optional "clutch required": no clutch, no gear.
 - Over-revving downshifts are refused (neutral + a jolt in the wheel). Mission gear limits are respected. Only your
   car is affected.
+- **Pedals follow the gear** (H-shifter and sequential, as in ikt's GTA V manual transmission mod): in reverse the
+  **throttle drives backward** and the brake brakes only while rolling back; in a forward gear or neutral the brake
+  brakes only while rolling forward, so **braking to a stop never backs the car up** (the stock game reverses on the
+  brake at a standstill). Automatic, electric cars and a car not identified yet keep the stock pedals.
 
 ### Force feedback (phase 1)
 - Centering spring that gets stronger with speed; damping heavy when parked, lighter when moving.
@@ -48,7 +52,10 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 - **Probe mode** logs every axis and button, to set up any wheel without code.
 - `gta6_wheel.log`: car found, gears, wheel found/lost…
 - **Fake wheel mode**: a pad + keyboard stand in for a wheel, for testing without one (gear-mode key: `fake_mode_key`,
-  Insert by default; the H-pattern drives as an automatic until you press a gear key 0-6 or 9).
+  Insert by default). Gears on the top-row keys or the **numpad** (NumLock on): 1-6, 0 neutral, 9 reverse; the
+  H-pattern drives as an automatic until you press one. While driving, the pad is **passed through** to the game:
+  left stick X steers, triggers are the pedals, LB is the clutch; everything else (left stick Y, right stick,
+  d-pad, buttons) works as usual (camera, minigames).
 
 ### Known phase 1 limits
 - **PlayStation pads off while the mod runs**: VODKA reads pads through SDL3, which the mod cannot reach, so the mod
@@ -106,7 +113,8 @@ en cours de validation. Pas encore publié.
 - Un seul fichier à copier dans `VODKA\mods`, compatible avec les mises à jour de VODKA.
 - Pour les volants à retour de force (réglé pour le PXN V99 ; Fanatec, Logitech, Thrustmaster… devraient marcher).
 - Direction sans zone morte, 3 pédales (embrayage compris).
-- Boîte manuelle : levier en H + embrayage, palettes ou automatique.
+- Boîte manuelle : levier en H + embrayage, palettes ou automatique. En boîte manuelle, la marche arrière se conduit
+  à l'accélérateur et le frein ne fait plus reculer la voiture à l'arrêt.
 - Retour de force : rappel au centre selon la vitesse, vibrations sur les chocs.
 - Réglages dans un fichier `.ini` modifiable en jeu.
 - Limite actuelle : pendant que le mod tourne, les manettes PlayStation ne sont pas vues (manettes Xbox et volant OK).

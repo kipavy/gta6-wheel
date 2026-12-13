@@ -9,7 +9,8 @@ use wheel_core::dinput::{Wheel, HWND as DiHwnd};
 use wheel_core::settings::{Settings, Watcher};
 use wheel_core::shaping::{to_input, to_pad};
 use wheel_core::shifter::Shifter;
-use wheel_core::types::{GearCommand, PadOut};
+use wheel_core::pedals;
+use wheel_core::types::{GearCommand, GearMode, PadOut};
 use wheel_core::{ffb, log};
 use windows_sys::Win32::Foundation::HWND;
 
@@ -52,6 +53,20 @@ impl GameWindow {
         }
         self.hwnd
     }
+}
+
+/// Where the speed the pedals are routed by comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpeedSource {
+    /// The vehicle's entity matrix (signed).
+    Matrix,
+    /// The gearbox's revs estimate (unsigned, the gear gives the direction).
+    Gearbox,
+}
+
+/// A pedal (0..1) as a trigger byte.
+fn trigger(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 /// The settings the wheel code runs with: the user's, or the fake wheel's overlay on them.
@@ -140,6 +155,7 @@ pub fn run(dir: &Path) {
     let mut was_in_car = false;
     let mut was_seat = None;
     let mut had_input = false;
+    let mut was_routing: Option<SpeedSource> = None;
     let mut refused_until: Option<Instant> = None;
     let mut next_check = Instant::now() + HOOK_CHECK;
     let mut next_finder_log = Instant::now() + FINDER_LOG;
@@ -227,9 +243,40 @@ pub fn run(dir: &Path) {
                     log::line(format!("gear mode: {:?}", out.mode));
                 }
                 let command = if user.fake_wheel { fake.gear_command(out.command) } else { out.command };
-                game::set_driver(input.brake, input.gas, command, out.clutch_disengaged);
+                // The pedals routed by gear (manual modes, gearbox acquired; see wheel_core::pedals).
+                let gear = pedals::pedal_gear(command, car.map(|c| c.gear));
+                let (speed, source) = match (game::vehicle_speed_kmh(), car) {
+                    (Some(v), _) => (v, SpeedSource::Matrix),
+                    (None, Some(c)) => (
+                        pedals::fallback_speed_kmh(gear.unwrap_or(c.gear), c.speed_fraction, c.idle_fraction),
+                        SpeedSource::Gearbox,
+                    ),
+                    (None, None) => (0.0, SpeedSource::Gearbox),
+                };
+                let routing = (in_car && gear.is_some() && out.mode != GearMode::Automatic).then_some(source);
+                if routing != was_routing {
+                    was_routing = routing;
+                    log::line(match routing {
+                        Some(SpeedSource::Matrix) => "pedals: routed by gear (reverse: throttle = LT; brake only while rolling), speed from the vehicle's matrix",
+                        Some(SpeedSource::Gearbox) => "pedals: routed by gear (reverse: throttle = LT; brake only while rolling), speed from the gearbox estimate (no direction: reverse counts as backward)",
+                        None => "pedals: stock (brake = LT, throttle = RT)",
+                    });
+                }
+                let (lt, rt) = pedals::map_pedals(gear, out.mode, speed, input.gas, input.brake);
+                // In reverse the throttle is the game's LT: the finder has no trigger to compare (NaN, no evidence).
+                let finder_rt = if gear.is_some_and(|g| g < 0) { f32::NAN } else { input.gas };
+                game::set_driver(lt, finder_rt, command, out.clutch_disengaged);
                 // Not driving (both modes): a neutral virtual pad, the real pad and keyboard reach the game untouched.
-                to_pad(&input, &s, in_car, out.consumed)
+                let mut pad = to_pad(&input, &s, in_car, out.consumed);
+                if in_car {
+                    pad.lt = trigger(lt);
+                    pad.rt = trigger(rt);
+                    if user.fake_wheel {
+                        // The real pad is hidden while driving: pass it through, the wheel's controls replaced.
+                        pad = fakewheel::pass_through(fake.real(), pad);
+                    }
+                }
+                pad
             }
             None => {
                 game::set_driver(0.0, 0.0, GearCommand::Automatic, false);
