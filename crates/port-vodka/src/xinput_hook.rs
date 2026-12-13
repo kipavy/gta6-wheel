@@ -65,8 +65,8 @@ static HIDDEN: AtomicU32 = AtomicU32::new(NONE);
 /// The slot the fake wheel reads: never used for the virtual pad.
 static RESERVED: AtomicU32 = AtomicU32::new(NONE);
 static HIDE_REFUSED_LOGGED: AtomicBool = AtomicBool::new(false);
-/// The virtual pad, packed by [`pack`] (bit 63 clear: not connected).
-static PAD: AtomicU64 = AtomicU64::new(0);
+/// The virtual pad ([`PadCell`]).
+static PAD: PadCell = PadCell::new();
 /// Motor speeds the game last sent to the virtual slot: left << 16 | right.
 static RUMBLE: AtomicU32 = AtomicU32::new(0);
 /// Packet counter for [`set_virtual`] (runtime thread only).
@@ -358,6 +358,32 @@ fn unpack(v: u64) -> XInputState {
     }
 }
 
+/// The virtual pad, written by the runtime thread and read by the game's: two atomic words, the first
+/// ([`pack`]: present bit, packet, buttons, triggers, LX) written last.
+pub(crate) struct PadCell {
+    a: AtomicU64,
+}
+
+impl PadCell {
+    pub(crate) const fn new() -> Self {
+        PadCell { a: AtomicU64::new(0) }
+    }
+
+    pub(crate) fn store(&self, pad: Option<PadOut>, packet: u32) {
+        self.a.store(pad.map_or(0, |p| pack(p, packet)), SeqCst);
+    }
+
+    /// The pad (`None`: not connected).
+    pub(crate) fn load(&self) -> Option<XInputState> {
+        let a = self.a.load(SeqCst);
+        (a & PRESENT != 0).then(|| unpack(a))
+    }
+
+    pub(crate) fn present(&self) -> bool {
+        self.a.load(Relaxed) & PRESENT != 0
+    }
+}
+
 fn slot_atomic(a: &AtomicU32) -> Option<u32> {
     let v = a.load(Relaxed);
     (v < SLOTS).then_some(v)
@@ -408,15 +434,14 @@ unsafe fn get_state_outer(slot: u32, out: *mut XInputState) -> u32 {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
     if slot_atomic(&VIRTUAL) == Some(slot) {
-        let v = PAD.load(Relaxed);
-        if v & PRESENT == 0 {
+        let Some(st) = PAD.load() else {
             return ERROR_DEVICE_NOT_CONNECTED;
-        }
+        };
         if out.is_null() {
             return ERROR_BAD_ARGUMENTS;
         }
         // SAFETY: the caller passes a writable XINPUT_STATE (checked non-null), as XInputGetState requires.
-        unsafe { out.write_unaligned(unpack(v)) };
+        unsafe { out.write_unaligned(st) };
         return ERROR_SUCCESS;
     }
     match GET.orig(0) {
@@ -448,7 +473,7 @@ unsafe extern "system" fn set_state(slot: u32, vib: *mut Vibration) -> u32 {
 /// As `XInputSetState`: `vib` null or a readable XINPUT_VIBRATION.
 unsafe fn set_state_outer(slot: u32, vib: *mut Vibration) -> u32 {
     if slot_atomic(&VIRTUAL) == Some(slot) {
-        if PAD.load(Relaxed) & PRESENT == 0 {
+        if !PAD.present() {
             return ERROR_DEVICE_NOT_CONNECTED;
         }
         if vib.is_null() {
@@ -557,11 +582,8 @@ pub fn check(focused: bool) {
 
 /// The virtual pad's state (`None`: reported as not connected).
 pub fn set_virtual(pad: Option<PadOut>) {
-    let v = match pad {
-        Some(p) => pack(p, PACKET.lock().unwrap_or_else(PoisonError::into_inner).next(p)),
-        None => 0,
-    };
-    PAD.store(v, Relaxed);
+    let packet = pad.map(|p| PACKET.lock().unwrap_or_else(PoisonError::into_inner).next(p)).unwrap_or(0);
+    PAD.store(pad, packet);
 }
 
 /// A slot reported as not connected to the game (the pad the fake wheel reads), or none. The virtual pad's
@@ -617,7 +639,7 @@ mod tests {
     #[test]
     fn packet_number_increments_only_on_change() {
         let mut p = Packet::default();
-        let a = PadOut { buttons: 0, lt: 0, rt: 10, lx: 0 };
+        let a = PadOut { rt: 10, ..PadOut::default() };
         let first = p.next(a);
         assert_eq!(p.next(a), first);
         let b = PadOut { rt: 11, ..a };
@@ -627,10 +649,23 @@ mod tests {
 
     #[test]
     fn pad_round_trips_through_the_atomic_word() {
-        let pad = PadOut { buttons: 0xF00F, lt: 7, rt: 250, lx: -32767 };
+        let pad = PadOut { buttons: 0xF00F, lt: 7, rt: 250, lx: -32767, ..PadOut::default() };
         let st = unpack(pack(pad, 0x1_2345));
         assert_eq!((st.buttons, st.lt, st.rt, st.lx, st.packet), (0xF00F, 7, 250, -32767, 0x2345));
-        assert_eq!((st.ly, st.rx, st.ry), (0, 0, 0));
+    }
+
+    #[test]
+    fn the_pad_cell_carries_every_stick() {
+        let cell = PadCell::new();
+        assert!(cell.load().is_none() && !cell.present());
+        let pad = PadOut { buttons: 0x1234, lt: 9, rt: 200, lx: -32768, ly: 32767, rx: -1, ry: 12345 };
+        cell.store(Some(pad), 77);
+        let st = cell.load().expect("connected");
+        assert!(cell.present());
+        assert_eq!((st.buttons, st.lt, st.rt, st.lx, st.packet), (0x1234, 9, 200, -32768, 77));
+        assert_eq!((st.ly, st.rx, st.ry), (32767, -1, 12345), "the right stick and LY reach the game");
+        cell.store(None, 0);
+        assert!(cell.load().is_none());
     }
 
     fn at(t0: Instant, s: u64) -> Instant {

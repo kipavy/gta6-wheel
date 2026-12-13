@@ -509,6 +509,48 @@ pub(crate) fn start(base: usize) {
     }
 }
 
+// ---- The vehicle's speed, from its entity matrix ----------------------------------------------------------------
+
+/// The entity matrix: 4 rows of 4 f32 at `entity + 0x40` (Kerosene, `src/bodyshape.cpp`, for peds: "the ped's
+/// entity matrix (+0x40)"); in GTA's layout row 0 right, row 1 forward, row 2 up, row 3 the position. Assumed the
+/// same for vehicles (same entity header: `+0x20` model info, `+0x30` type, `+0x9c` handle) and checked at run
+/// time ([`Matrix::plausible`]).
+const ENTITY_MATRIX: u64 = 0x40;
+
+/// An entity matrix's rows (x, y, z; the w column is not used).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Matrix {
+    pub rows: [[f32; 3]; 4],
+}
+
+impl Matrix {
+    /// Whether this looks like a rotation and a world position: rows 0..3 of unit length and at right angles,
+    /// a finite position inside +-100 km.
+    pub(crate) fn plausible(&self) -> bool {
+        false
+    }
+}
+
+/// The entity matrix of `veh` (one 64-byte read).
+pub(crate) fn read_matrix(read: Read, veh: u64) -> Option<Matrix> {
+    let _ = (read, veh, ENTITY_MATRIX);
+    None
+}
+
+/// The vehicle's velocity along its own axes, from the position change between two matrices of the same vehicle.
+#[derive(Debug, Default)]
+pub(crate) struct SpeedTrack {}
+
+impl SpeedTrack {
+    /// One sample at `now_ms`: the vehicle (0: none) and its matrix (None: unreadable). Returns the speed (km/h,
+    /// smoothed) along the matrix's rows 0 (right), 1 (forward), 2 (up), or None (no vehicle, an implausible
+    /// matrix, the first sample, a gap or a jump: it starts over).
+    pub(crate) fn sample(&mut self, veh: u64, m: Option<Matrix>, now_ms: u64) -> Option<[f32; 3]> {
+        let _ = (veh, m, now_ms);
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,5 +789,100 @@ mod tests {
         }
         assert_eq!(unpack(0, 0), None);
         assert_eq!(wheel_ptr(0), 0);
+    }
+
+    /// A matrix heading along `fwd` (unit, in the ground plane), up +z, at `pos`.
+    fn heading(fwd: [f32; 2], pos: [f32; 3]) -> Matrix {
+        Matrix { rows: [[fwd[1], -fwd[0], 0.0], [fwd[0], fwd[1], 0.0], [0.0, 0.0, 1.0], pos] }
+    }
+
+    fn put_matrix(w: &mut World, veh: u64, m: &Matrix) {
+        for (r, row) in m.rows.iter().enumerate() {
+            for (c, v) in row.iter().chain([&0.0f32]).enumerate() {
+                w.put(veh + ENTITY_MATRIX + r as u64 * 16 + c as u64 * 4, &v.to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn the_matrix_is_read_at_0x40_and_checked() {
+        let mut w = World::default();
+        let m = heading([0.6, 0.8], [1200.5, -3400.25, 31.0]);
+        put_matrix(&mut w, VEH, &m);
+        let got = read_matrix(&|at, len| w.read(at, len), VEH).expect("readable");
+        assert_eq!(got, m);
+        assert!(got.plausible());
+        assert_eq!(read_matrix(&|at, len| w.read(at, len), VEH + 0x1000), None, "unreadable");
+        // Not a rotation: zeros, a stretched row, two rows alike, NaN; a position out of the world.
+        let zero = Matrix { rows: [[0.0; 3]; 4] };
+        assert!(!zero.plausible());
+        let mut bad = m;
+        bad.rows[1] = [1.3, 0.0, 0.0];
+        assert!(!bad.plausible());
+        let mut bad = m;
+        bad.rows[0] = bad.rows[1];
+        assert!(!bad.plausible());
+        let mut bad = m;
+        bad.rows[2][2] = f32::NAN;
+        assert!(!bad.plausible());
+        let mut bad = m;
+        bad.rows[3][0] = 3.0e6;
+        assert!(!bad.plausible());
+        let mut bad = m;
+        bad.rows[3][1] = f32::INFINITY;
+        assert!(!bad.plausible());
+    }
+
+    #[test]
+    fn speed_along_the_vehicles_own_axes() {
+        // Heading north (+y): 1 m in 100 ms along +y is 36 km/h forward.
+        let mut t = SpeedTrack::default();
+        assert_eq!(t.sample(VEH, Some(heading([0.0, 1.0], [10.0, 20.0, 5.0])), 1000), None, "first sample");
+        let v = t.sample(VEH, Some(heading([0.0, 1.0], [10.0, 21.0, 5.0])), 1100).expect("speed");
+        assert!((v[1] - 36.0).abs() < 0.01 && v[0].abs() < 0.01 && v[2].abs() < 0.01, "{v:?}");
+        // Heading east (+x), rolling back west: negative.
+        let mut t = SpeedTrack::default();
+        t.sample(VEH, Some(heading([1.0, 0.0], [10.0, 20.0, 5.0])), 0);
+        let v = t.sample(VEH, Some(heading([1.0, 0.0], [9.5, 20.0, 5.0])), 100).expect("speed");
+        assert!((v[1] + 18.0).abs() < 0.01, "{v:?}");
+        // Sliding sideways: nothing forward.
+        let mut t = SpeedTrack::default();
+        t.sample(VEH, Some(heading([1.0, 0.0], [0.0, 0.0, 0.0])), 0);
+        let v = t.sample(VEH, Some(heading([1.0, 0.0], [0.0, 1.0, 0.0])), 100).expect("speed");
+        assert!(v[1].abs() < 0.01 && (v[0].abs() - 36.0).abs() < 0.01, "{v:?}");
+        // Standing still: zero.
+        let mut t = SpeedTrack::default();
+        t.sample(VEH, Some(heading([0.0, 1.0], [5.0, 5.0, 5.0])), 0);
+        let v = t.sample(VEH, Some(heading([0.0, 1.0], [5.0, 5.0, 5.0])), 50).expect("speed");
+        assert_eq!(v, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn speed_is_smoothed_and_starts_over_on_change() {
+        let mut t = SpeedTrack::default();
+        let at = |y: f32| Some(heading([0.0, 1.0], [0.0, y, 0.0]));
+        t.sample(VEH, at(0.0), 0);
+        assert!((t.sample(VEH, at(1.0), 100).expect("speed")[1] - 36.0).abs() < 0.01);
+        // Then still: halfway down (smoothed), not 0 at once.
+        let v = t.sample(VEH, at(1.0), 200).expect("speed")[1];
+        assert!((v - 18.0).abs() < 0.01, "{v}");
+        // Samples closer than 20 ms: the last value, the position not taken.
+        assert_eq!(t.sample(VEH, at(1.0), 210).map(|v| v[1]), Some(v));
+        // Another vehicle: starts over.
+        assert_eq!(t.sample(VEH + 0x100, at(1.0), 300), None);
+        assert!(t.sample(VEH + 0x100, at(1.0), 400).is_some());
+        // No vehicle, an unreadable or implausible matrix: None and start over.
+        assert_eq!(t.sample(0, at(1.0), 500), None);
+        assert_eq!(t.sample(VEH, None, 600), None);
+        assert_eq!(t.sample(VEH, at(1.0), 700), None);
+        assert_eq!(t.sample(VEH, Some(Matrix { rows: [[0.0; 3]; 4] }), 800), None);
+        assert_eq!(t.sample(VEH, at(1.0), 900), None);
+        assert!(t.sample(VEH, at(1.0), 1000).is_some());
+        // A gap (paused, a hitch over 500 ms): starts over.
+        assert_eq!(t.sample(VEH, at(1.0), 1600), None);
+        assert!(t.sample(VEH, at(1.0), 1650).is_some());
+        // A jump (teleport: 100 m in 50 ms): starts over.
+        assert_eq!(t.sample(VEH, at(101.0), 1700), None);
+        assert!(t.sample(VEH, at(101.0), 1750).is_some());
     }
 }

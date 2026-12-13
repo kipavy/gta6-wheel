@@ -109,6 +109,8 @@ static CAR_GEAR: AtomicI32 = AtomicI32::new(0);
 /// The last speed estimate (f32 bits) and when it was made (ms).
 static SPEED: AtomicU32 = AtomicU32::new(0);
 static SPEED_AT: AtomicU64 = AtomicU64::new(0);
+/// What the speed estimate reads at idle in the engaged gear (f32 bits), as of the last estimate.
+static IDLE_SPEED: AtomicU32 = AtomicU32::new(0);
 /// A gear change was refused since [`player_car`] last looked.
 static REFUSED: AtomicBool = AtomicBool::new(false);
 /// The gear last logged (`i32::MIN`: none yet).
@@ -156,6 +158,7 @@ pub fn player_car() -> Option<CarState> {
         top_rpm: f32::from_bits(CAR_TOP.load(Relaxed)),
         gear: CAR_GEAR.load(Relaxed),
         speed_fraction: speed,
+        idle_fraction: f32::from_bits(IDLE_SPEED.load(Relaxed)),
         refused: REFUSED.swap(false, Relaxed),
     })
 }
@@ -575,6 +578,19 @@ fn plan(b: &Box_, d: &mut Driver, revs: impl Fn(i32) -> Option<f32>) -> Plan {
         p.limits = Some(neutral_limits(b));
     }
     p
+}
+
+/// Watches a held gear (H-pattern `Hold`) for the game moving off it on its own between our updates.
+#[derive(Debug, Default)]
+struct HoldWatch {}
+
+impl HoldWatch {
+    /// One update's entry: the held gear index (`None`: nothing held) and the engaged one. `Some(flips)` when
+    /// worth a log line.
+    fn see(&mut self, target: Option<i32>, engaged: i32, now: u64) -> Option<u32> {
+        let _ = (target, engaged, now);
+        None
+    }
 }
 
 /// The game's own drive state, while the clutch (or neutral) replaced it after an update: put back at that
@@ -1015,7 +1031,8 @@ mod tests {
         let free = |_| Some(0.5);
         assert_eq!(decide(&b, -1, 1, free), (3, 0));
         assert_eq!(decide(&b, 6, 2, free), (6, 0));
-        assert_eq!(decide(&b, 1, -3, free), (1, 0));
+        // Down from first while rolling (first at half its top revs): reverse refused, each step.
+        assert_eq!(decide(&b, 1, -3, free), (1, 3));
         // Down from 4 to 3 would land at 1.2 of 3rd's top revs: refused.
         assert_eq!(decide(&b, 4, -1, |g| Some(if g == 3 { 1.2 } else { 0.6 })), (4, 1));
         // Unknown revs: allowed.
@@ -1037,6 +1054,89 @@ mod tests {
         let mut no_reverse = b;
         no_reverse.reverse = -1;
         assert_eq!(limits(&no_reverse, 1), (1, 1));
+    }
+
+    #[test]
+    fn sequential_reaches_reverse_from_first_when_nearly_stopped() {
+        let b = gearbox();
+        // Stopped in first: the engine idles, first reads ~12% of its top revs.
+        let stopped = |g| Some(if g == 1 { 0.12 } else { 0.05 });
+        assert_eq!(decide(&b, 1, -1, stopped), (0, 0));
+        assert_eq!(decide(&b, 2, -3, stopped), (0, 0), "2 -> 1 -> R, the third step stays in R");
+        assert_eq!(decide(&b, 0, 1, stopped), (1, 0), "up from reverse: first");
+        assert_eq!(decide(&b, 0, 2, stopped), (2, 0));
+        assert_eq!(decide(&b, 0, 0, stopped), (0, 0), "reverse held");
+        assert_eq!(decide(&b, 1, -1, |_| None), (0, 0), "unknown speed: allowed");
+        // Rolling forward in first: refused.
+        assert_eq!(decide(&b, 1, -1, |g| Some(if g == 1 { 0.5 } else { 0.2 })), (1, 1));
+        // No reverse: stays in first, nothing refused.
+        let mut nr = b;
+        nr.reverse = -1;
+        assert_eq!(decide(&nr, 1, -1, stopped), (1, 0));
+    }
+
+    #[test]
+    fn limits_in_reverse_hold_reverse_inside_the_games_own() {
+        let b = gearbox();
+        assert_eq!(limits(&b, 0), (0, 0));
+        let mut no_reverse_allowed = b;
+        no_reverse_allowed.lowest = 1;
+        assert_eq!(limits(&no_reverse_allowed, 0), (1, 1));
+    }
+
+    #[test]
+    fn no_trigger_to_compare_is_no_evidence() {
+        assert_eq!(evidence(0.6, f32::NAN, false), Evidence::Nothing);
+        assert_eq!(evidence(0.0, f32::NAN, false), Evidence::Nothing);
+        assert_eq!(evidence(1.0, f32::NAN, true), Evidence::Nothing);
+        // Reversing with the pedals remapped (throttle on the game's LT): the player keeps its place and score.
+        let mut f = finder();
+        assert!(strong(&mut f, 0x1000, 20, 0).iter().any(|v| v.acquired));
+        let score = f.score;
+        for i in 0..100 {
+            assert!(see(&mut f, 0x1000, if i % 2 == 0 { 0.0 } else { 0.7 }, f32::NAN, false, 400 + i * STEP));
+        }
+        assert_eq!(f.score, score);
+    }
+
+    #[test]
+    fn hold_watch_reports_a_game_flapping_off_the_held_gear() {
+        let mut w = HoldWatch::default();
+        // On the held gear: nothing.
+        for i in 0..10 {
+            assert_eq!(w.see(Some(0), 0, i * 16), None);
+        }
+        // A normal shift: the target changes, the engaged gear follows a moment later: nothing.
+        for i in 10..20 {
+            assert_eq!(w.see(Some(3), 2, i * 16), None);
+        }
+        for i in 20..30 {
+            assert_eq!(w.see(Some(3), 3, i * 16), None);
+        }
+        // Neutral (no target): nothing, whatever the game engages.
+        for i in 30..40 {
+            assert_eq!(w.see(None, (i % 2) as i32, i * 16), None);
+        }
+        // Reverse held, the game puts first in every other update (~60 ms): told once (3 flips), then not
+        // again for 3 s.
+        let mut told = Vec::new();
+        let mut t = 1000;
+        for k in 0..40 {
+            if let Some(n) = w.see(Some(0), if k % 2 == 0 { 0 } else { 1 }, t) {
+                told.push((t, n));
+            }
+            t += 60;
+        }
+        assert_eq!(told, vec![(1000 + 5 * 60, 3)]);
+        // Still flapping 3 s later: told again.
+        let mut again = None;
+        for k in 0..40 {
+            if let Some(n) = w.see(Some(0), if k % 2 == 0 { 0 } else { 1 }, 4400 + k * 60) {
+                again = Some(n);
+                break;
+            }
+        }
+        assert!(again.is_some_and(|n| n >= 3), "{again:?}");
     }
 
     fn finder() -> Finder {

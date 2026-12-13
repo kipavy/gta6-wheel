@@ -138,6 +138,15 @@ fn pov(buttons: u16) -> Option<u16> {
     }
 }
 
+/// The virtual pad while driving in fake-wheel mode: the real pad (`real`, the hidden slot) passed through, with
+/// only what the fake wheel takes from it replaced by the wheel's pad (`wheel`): LX (steering, shaped), LT and RT
+/// (the pedals, routed by gear), and LB cleared (the clutch). LY, the right stick, the d-pad and every other
+/// button reach the game as they are (minigames, camera).
+pub fn pass_through(real: PadOut, wheel: PadOut) -> PadOut {
+    let _ = real;
+    wheel
+}
+
 /// The fake wheel; keeps the latched shifter position.
 #[derive(Default)]
 pub struct FakeWheel {
@@ -152,6 +161,11 @@ pub struct FakeWheel {
 impl FakeWheel {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The real pad as last read (for [`pass_through`]).
+    pub fn real(&self) -> PadOut {
+        PadOut::default()
     }
 
     /// Whether the player drives a car. Getting in or out resets the latch to "none": no position, and the
@@ -177,7 +191,7 @@ impl FakeWheel {
     /// virtual-key code).
     pub fn read(&mut self, slot: u32, focused: bool, mode_key: u8) -> RawWheel {
         let pad = xinput_hook::real_state(slot)
-            .map(|st| PadOut { buttons: st.buttons, lt: st.lt, rt: st.rt, lx: st.lx })
+            .map(|st| PadOut { buttons: st.buttons, lt: st.lt, rt: st.rt, lx: st.lx, ly: st.ly, rx: st.rx, ry: st.ry })
             .unwrap_or_default();
         let key_down = |vk: i32| {
             // SAFETY: plain key-state query, no pointers.
@@ -265,6 +279,53 @@ mod tests {
     }
 
     #[test]
+    fn numpad_digits_work_like_the_top_row() {
+        let mut f = FakeWheel::new();
+        f.set_in_car(true);
+        let pad = PadOut::default();
+        let gears = (1..=6).fold(bit(BTN_REVERSE), |m, g| m | bit(BTN_GEAR0 + g));
+        const NUMPAD0: i32 = 0x60;
+        for g in 1..=6u8 {
+            let raw = f.compose(pad, INSERT, &|vk| vk == NUMPAD0 + i32::from(g));
+            assert_eq!(raw.buttons & gears, bit(BTN_GEAR0 + g), "numpad {g}");
+        }
+        assert_eq!(f.compose(pad, INSERT, &|vk| vk == NUMPAD0 + 9).buttons & gears, bit(BTN_REVERSE), "numpad 9");
+        assert_eq!(f.compose(pad, INSERT, &|vk| vk == NUMPAD0).buttons & gears, 0, "numpad 0: neutral");
+        // On foot: not read.
+        let mut f = FakeWheel::new();
+        assert_eq!(f.compose(pad, INSERT, &|vk| vk == NUMPAD0 + 3).buttons & gears, 0);
+    }
+
+    #[test]
+    fn the_real_pad_passes_through_with_the_wheels_controls_replaced() {
+        let real = PadOut {
+            buttons: XI_A | XI_LB | XI_UP | XI_RB | XI_Y,
+            lt: 40,
+            rt: 90,
+            lx: 12000,
+            ly: -20000,
+            rx: 3000,
+            ry: -32768,
+        };
+        let wheel = PadOut { buttons: XI_A | XI_RB | XI_Y | XI_UP, lt: 0, rt: 200, lx: -32767, ..PadOut::default() };
+        let p = pass_through(real, wheel);
+        assert_eq!((p.lx, p.lt, p.rt), (-32767, 0, 200), "steering and pedals from the wheel");
+        assert_eq!((p.ly, p.rx, p.ry), (-20000, 3000, -32768), "LY and the right stick from the pad");
+        assert_eq!(p.buttons, XI_A | XI_UP | XI_RB | XI_Y, "LB (the clutch) cleared, the rest as pressed");
+        // A button the wheel pad lacks (LB aside) still comes through: View, d-pad down.
+        let p = pass_through(PadOut { buttons: XI_VIEW | XI_DOWN, ..PadOut::default() }, PadOut::default());
+        assert_eq!(p.buttons, XI_VIEW | XI_DOWN);
+    }
+
+    #[test]
+    fn compose_keeps_the_real_pad() {
+        let mut f = FakeWheel::new();
+        let pad = PadOut { buttons: XI_B, ly: 777, rx: -5, ..PadOut::default() };
+        f.compose(pad, INSERT, &|_| false);
+        assert_eq!(f.real(), pad);
+    }
+
+    #[test]
     fn the_mode_key_is_the_setting_not_f11() {
         let mut f = FakeWheel::new();
         let pad = PadOut::default();
@@ -298,7 +359,7 @@ mod tests {
         let s = settings(&Settings::default());
         let mut f = FakeWheel::new();
         f.set_in_car(true);
-        let pad = PadOut { buttons: XI_A | XI_LB, lt: 0, rt: 255, lx: 32767 };
+        let pad = PadOut { buttons: XI_A | XI_LB, rt: 255, lx: 32767, ..PadOut::default() };
         let raw = f.compose(pad, INSERT, &|vk| vk == i32::from(b'2'));
         let input = to_input(&raw, &s);
         assert!(input.steer > 0.999 && input.gas > 0.999 && input.clutch > 0.999, "{input:?}");

@@ -107,7 +107,7 @@ pub fn to_pad(input: &WheelInput, s: &Settings, in_car: bool, consumed: u128) ->
         buttons: 0,
         lt: to_byte(input.brake),
         rt: to_byte(input.gas),
-        lx: 0,
+        ..PadOut::default()
     };
     pad.lx = stick(input, s);
     for &(n, bit) in &s.buttons {

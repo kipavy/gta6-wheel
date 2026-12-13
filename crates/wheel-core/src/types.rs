@@ -32,13 +32,17 @@ pub struct WheelInput {
     pub pov: Option<u16>,
 }
 
-/// What the virtual XInput pad reports.
+/// What the virtual XInput pad reports (an `XINPUT_GAMEPAD`). The wheel sets the buttons, triggers and LX; the
+/// fake wheel passes the real pad's other sticks through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PadOut {
     pub buttons: u16,
     pub lt: u8,
     pub rt: u8,
     pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
 }
 
 /// What the gearbox should do this tick.
@@ -68,8 +72,11 @@ pub struct CarState {
     pub rpm: f32,
     pub top_rpm: f32,
     pub gear: i32,
-    /// 0..1 estimate.
+    /// 0..1 estimate of the road speed (a share of the car's top speed), unsigned.
     pub speed_fraction: f32,
+    /// What `speed_fraction` reads with the engine at idle in the engaged gear (a stopped car in gear idles, so
+    /// the estimate never reads 0 when stopped).
+    pub idle_fraction: f32,
     /// The game refused a gear change this tick.
     pub refused: bool,
 }

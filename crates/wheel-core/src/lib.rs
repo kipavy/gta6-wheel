@@ -3,6 +3,7 @@
 pub mod dinput;
 pub mod ffb;
 pub mod log;
+pub mod pedals;
 pub mod settings;
 pub mod shaping;
 pub mod shifter;
