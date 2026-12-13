@@ -201,9 +201,6 @@ pub const VK_INSERT: u8 = 0x2D;
 
 /// A key name for `fake_mode_key`: its Windows virtual-key code.
 fn parse_key(v: &str) -> Result<u8, String> {
-    if !v.is_empty() || v.is_empty() {
-        return Err("expected Insert, Home, End, Delete, Pause or F1..F12 (not implemented)".into());
-    }
     let name = v.to_ascii_lowercase();
     let vk = match name.as_str() {
         "insert" => VK_INSERT,
