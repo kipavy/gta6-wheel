@@ -260,6 +260,11 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "steer_lock_deg" => s.steer_lock_deg = parse_f32(v, 10.0, 1260.0)?,
         "anti_deadzone" => s.anti_deadzone = parse_f32(v, 0.0, 0.6)?,
         "center_deadband_deg" => s.center_deadband_deg = parse_f32(v, 0.0, 5.0)?,
+        "steer_ratio" => s.steer_ratio = parse_f32(v, 0.0, 40.0)?,
+        "steer_ratio_heavy" => s.steer_ratio_heavy = parse_f32(v, 1.0, 40.0)?,
+        "heavy_kg" => s.heavy_kg = parse_f32(v, 500.0, 100_000.0)?,
+        "steer_lock_default_deg" => s.steer_lock_default_deg = parse_f32(v, 10.0, 80.0)?,
+        "speed_steer_reduction" => s.speed_steer_reduction = parse_bool(v)?,
         "steer" => s.axis_steer = parse_axis(v)?,
         "gas" => s.axis_gas = parse_axis(v)?,
         "brake" => s.axis_brake = parse_axis(v)?,
@@ -327,6 +332,19 @@ steer_lock_deg = 225
 anti_deadzone = 0.20
 # 0..5 : wheel degrees around the centre that send no steering (hides encoder noise)
 center_deadband_deg = 0.5
+# Per-vehicle steering lock (real wheel): the game's full lock comes at (vehicle lock x steer_ratio) wheel degrees,
+# lock to lock, at least 180 and at most wheel_range_deg; past it the wheel saturates and the force feedback
+# stiffens (end stop). 0..40, 0 = off (steer_lock_deg for every vehicle, as before). Until the vehicle's lock is
+# read, steer_lock_deg applies.
+steer_ratio = 15
+# 1..40 and 500..100000 kg: the ratio for vehicles of heavy_kg and more (used once vehicle mass is read)
+steer_ratio_heavy = 22
+heavy_kg = 3500
+# 10..80 : the lock (degrees) used when the game's reading is out of range
+steer_lock_default_deg = 40
+# 1: the game's own speed-sensitive steering reduction stays. 0: removed for your car only (not active yet in this
+# build: accepted, logged, no effect)
+speed_steer_reduction = 1
 
 [pedals]
 # Axes: X Y Z Rx Ry Rz Slider0 Slider1 None; trailing - inverts (e.g. Rz-)

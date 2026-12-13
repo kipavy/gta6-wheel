@@ -3,7 +3,7 @@
 
 use wheel_core::pedals;
 use wheel_core::settings::Settings;
-use wheel_core::shaping::{to_pad, VehicleSteer};
+use wheel_core::shaping::{full_lock_rotation_deg, to_pad, LockUnit, VehicleSteer};
 use wheel_core::types::{CarState, GearCommand, GearMode, PadOut, ShifterOut, WheelInput};
 
 use crate::fakewheel;
@@ -115,6 +115,47 @@ impl PlayClock {
     }
 }
 
+/// The vehicle's steering lock as the log tells it: once per reading (and ratio), the degrees unit once ever.
+#[derive(Debug, Default)]
+pub(crate) struct LockNews {
+    told: Option<(u32, u32, u32)>,
+    told_degrees: bool,
+}
+
+impl LockNews {
+    /// This tick's raw reading and its mapping (None: not read, the phase-1 mapping). Returns the lines to log.
+    pub(crate) fn update(&mut self, now: Option<(f32, VehicleSteer, LockUnit)>, wheel_range: f32) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some((raw, v, unit)) = now else {
+            self.told = None;
+            return out;
+        };
+        let key = (raw.to_bits(), v.ratio.to_bits(), wheel_range.to_bits());
+        if self.told == Some(key) {
+            return out;
+        }
+        self.told = Some(key);
+        if unit == LockUnit::Degrees && !std::mem::replace(&mut self.told_degrees, true) {
+            out.push(format!(
+                "steering lock: the game's lock reads {raw:.2}, taken as degrees (radians were expected; told once)"
+            ));
+        }
+        let how = match unit {
+            LockUnit::Radians => format!("{raw:.4} rad"),
+            LockUnit::Degrees => format!("{raw:.2} deg"),
+            LockUnit::Default => format!("{raw} out of range, steer_lock_default_deg"),
+        };
+        let rot = full_lock_rotation_deg(v.lock_deg, v.ratio, wheel_range);
+        out.push(format!(
+            "steering lock: {:.1} deg ({how}); full lock at {rot:.0} wheel deg lock to lock ({:.0} each side, ratio {})",
+            v.lock_deg,
+            rot / 2.0,
+            v.ratio
+        ));
+        out
+    }
+}
+
 /// One tick.
 pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
     let (gas, brake) = (d.input.gas, d.input.brake);
@@ -144,7 +185,9 @@ pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
     // In reverse the throttle is the game's LT: the finder has no trigger to compare.
     let finder_rt = if gear.is_some_and(|g| g < 0) { f32::NAN } else { gas };
     // Not driving (both modes): a neutral virtual pad; the real pad and keyboard reach the game untouched.
-    let mut pad = to_pad(d.input, d.s, d.in_car, d.out.consumed);
+    // The fake wheel's stick is the real pad's: never remapped by a lock.
+    let steer = d.steer.filter(|_| d.fake_real.is_none());
+    let mut pad = to_pad(d.input, d.s, d.in_car, d.out.consumed, steer);
     if d.in_car {
         pad.lt = trigger(lt);
         pad.rt = trigger(rt);
@@ -484,6 +527,24 @@ mod tests {
         // Fake wheel: the real pad's stick, whatever the lock.
         let real = PadOut { lx: -1234, ..PadOut::default() };
         assert_eq!(tick(v, Some(real)), -1234);
+    }
+
+    #[test]
+    fn the_lock_is_told_once_per_reading_and_degrees_once_ever() {
+        let mut n = LockNews::default();
+        let v = VehicleSteer { lock_deg: 40.0, ratio: 15.0 };
+        assert!(n.update(None, 900.0).is_empty());
+        let l = n.update(Some((0.6981, v, LockUnit::Radians)), 900.0);
+        assert_eq!(l.len(), 1);
+        assert!(l[0].contains("40.0 deg") && l[0].contains("600 wheel deg"), "{l:?}");
+        assert!(n.update(Some((0.6981, v, LockUnit::Radians)), 900.0).is_empty(), "unchanged: quiet");
+        let l = n.update(Some((35.0, VehicleSteer { lock_deg: 35.0, ratio: 15.0 }, LockUnit::Degrees)), 900.0);
+        assert_eq!(l.len(), 2, "{l:?}");
+        assert!(l[0].contains("degrees"));
+        // Out of the car, back in another car read in degrees: the lock again, the unit not.
+        assert!(n.update(None, 900.0).is_empty());
+        let l = n.update(Some((30.0, VehicleSteer { lock_deg: 30.0, ratio: 15.0 }, LockUnit::Degrees)), 900.0);
+        assert_eq!(l.len(), 1, "{l:?}");
     }
 
     #[test]

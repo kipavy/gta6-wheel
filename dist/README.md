@@ -53,9 +53,14 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 |---|---|---|
 | `device` | vide | Nom (ou morceau du nom) du volant ; vide = premier périphérique à retour de force qui n'est pas une manette Xbox |
 | `wheel_range_deg` | 900 | Rotation totale du volant, en degrés (90 à 2520) |
-| `steer_lock_deg` | 225 | Braquage maximal demandé au jeu, en degrés (10 à 1260) |
+| `steer_lock_deg` | 225 | Degrés de volant (de chaque côté) qui donnent le braquage maximal du jeu (10 à 1260) ; utilisé quand le braquage du véhicule n'est pas lu ou avec `steer_ratio = 0` |
 | `anti_deadzone` | 0.20 | 0 à 0.6 : saute la zone morte de direction du jeu |
 | `center_deadband_deg` | 0.5 | 0 à 5 : degrés autour du centre sans direction (masque le bruit du codeur) |
+| `steer_ratio` | 15 | Braquage par véhicule (vrai volant) : le braquage maximal du jeu arrive à (braquage du véhicule × `steer_ratio`) degrés de volant, butée à butée, au moins 180 et au plus `wheel_range_deg` ; au-delà le volant sature et le retour de force durcit (butée). 0 à 40 ; 0 = désactivé (`steer_lock_deg` pour tous) |
+| `steer_ratio_heavy` | 22 | 1 à 40 : rapport pour les véhicules de `heavy_kg` et plus (utilisé dès que la masse du véhicule sera lue) |
+| `heavy_kg` | 3500 | 500 à 100000 : masse (kg) à partir de laquelle `steer_ratio_heavy` s'applique (utilisé dès que la masse du véhicule sera lue) |
+| `steer_lock_default_deg` | 40 | 10 à 80 : braquage (degrés) utilisé quand la valeur lue dans le jeu est hors plage |
+| `speed_steer_reduction` | 1 | 1 : la réduction de direction du jeu avec la vitesse reste d'origine. 0 : supprimée pour votre voiture seulement (pas encore active dans cette version : acceptée, journalisée, sans effet) |
 | `steer` | X | Axe de direction : X Y Z Rx Ry Rz Slider0 Slider1 None ; un `-` final inverse (ex. `Rz-`) |
 | `gas` | Y | Axe de l'accélérateur |
 | `brake` | Rz | Axe du frein |
@@ -161,9 +166,14 @@ To start, only touch `probe`; everything else has defaults.
 |---|---|---|
 | `device` | empty | Wheel name (or part of it); empty = first force-feedback device that is not an Xbox pad |
 | `wheel_range_deg` | 900 | Total wheel rotation, in degrees (90 to 2520) |
-| `steer_lock_deg` | 225 | Maximum steering sent to the game, in degrees (10 to 1260) |
+| `steer_lock_deg` | 225 | Wheel degrees (each side) that give the game's full lock (10 to 1260); used while the vehicle's lock is not read, or with `steer_ratio = 0` |
 | `anti_deadzone` | 0.20 | 0 to 0.6: skips the game's steering dead zone |
 | `center_deadband_deg` | 0.5 | 0 to 5: wheel degrees around the centre that send no steering (hides encoder noise) |
+| `steer_ratio` | 15 | Per-vehicle steering lock (real wheel): the game's full lock comes at (vehicle lock × `steer_ratio`) wheel degrees, lock to lock, at least 180 and at most `wheel_range_deg`; past it the wheel saturates and the force feedback stiffens (end stop). 0 to 40; 0 = off (`steer_lock_deg` for every vehicle) |
+| `steer_ratio_heavy` | 22 | 1 to 40: the ratio for vehicles of `heavy_kg` and more (used once vehicle mass is read) |
+| `heavy_kg` | 3500 | 500 to 100000: the mass (kg) from which `steer_ratio_heavy` applies (used once vehicle mass is read) |
+| `steer_lock_default_deg` | 40 | 10 to 80: the lock (degrees) used when the game's reading is out of range |
+| `speed_steer_reduction` | 1 | 1: the game's own speed-sensitive steering reduction stays. 0: removed for your car only (not active yet in this build: accepted, logged, no effect) |
 | `steer` | X | Steering axis: X Y Z Rx Ry Rz Slider0 Slider1 None; a trailing `-` inverts (e.g. `Rz-`) |
 | `gas` | Y | Throttle axis |
 | `brake` | Rz | Brake axis |

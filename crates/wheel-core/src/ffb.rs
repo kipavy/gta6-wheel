@@ -13,7 +13,10 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
 
     let spring_pct = (s.spring as f32 + s.spring_speed as f32 * speed).clamp(0.0, 100.0);
     // In steps of 1% (100 units): the speed changes every tick, the spring needs no finer steps.
-    let spring_coeff = (spring_pct.round() as i32 * 100).clamp(0, 10_000);
+    // End stop past the game's full lock (real wheel, lock known): stiffer the further past, capped.
+    let past = if car.past_lock_deg > 0.0 { (car.past_lock_deg / END_STOP_DEG).min(1.0) } else { 0.0 };
+    let end_stop = (past * END_STOP_COEFF as f32 / 100.0).round() as i32 * 100;
+    let spring_coeff = (spring_pct.round() as i32 * 100).saturating_add(end_stop).clamp(0, 10_000);
 
     let damper = s.damper.min(100) as i32;
     let damper_coeff = if speed <= 0.5 { damper * 100 } else { damper * 50 };

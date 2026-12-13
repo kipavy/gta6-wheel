@@ -604,6 +604,7 @@ pub(crate) fn start(base: usize) {
         let mut debounce = Debounce::new(None);
         let mut walk_time = Timing::default();
         let mut link = LinkTrack::default();
+        let mut lock = crate::vehicle::LockTrack::default();
         let mut research = crate::research::Research::default();
         let mut next = Instant::now();
         loop {
@@ -635,6 +636,12 @@ pub(crate) fn start(base: usize) {
             // Its handling pointer before the gearbox: a hook that loads the new gearbox sees the new handling.
             PLAYER_HANDLING.store(link.handling, SeqCst);
             PLAYER_GEARBOX.store(gearbox, SeqCst);
+            if let Some(line) = line {
+                wheel_core::log::line(line);
+            }
+            // The steering lock, read once per vehicle from the walked drivetrain (reads only).
+            let (word, line) = lock.feed(&mem, veh, handle, link.sim);
+            crate::vehicle::publish_lock(word);
             if let Some(line) = line {
                 wheel_core::log::line(line);
             }
@@ -868,6 +875,8 @@ pub(crate) struct LinkTrack {
     told_kept: u64,
     /// The published gearbox's handling pointer (0 with none).
     pub(crate) handling: u64,
+    /// The drivetrain sim S walked by the last poll (0: the walk failed), for the per-vehicle reads.
+    pub(crate) sim: u64,
 }
 
 impl LinkTrack {
@@ -884,11 +893,13 @@ impl LinkTrack {
         if (vehicle, handle) != (self.vehicle, self.handle) {
             *self = LinkTrack { vehicle, handle, ..LinkTrack::default() };
         }
+        self.sim = 0;
         if vehicle == 0 {
             return (0, false, None);
         }
         match look() {
             Ok(d) => {
+                self.sim = d.sim;
                 let switched = self.kept.filter(|k| k.0 != d.gearbox).map(|k| k.0);
                 let line = if let Some(was) = switched {
                     self.told = d.gearbox;

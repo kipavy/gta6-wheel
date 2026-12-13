@@ -14,20 +14,28 @@ use crate::research::{D_LOCK, SIM_D};
 /// (a checked pointer), then the `f32` at D+0x08. Its unit and range are judged by the wheel code
 /// (`wheel_core::shaping::game_lock_deg`). Err: why it could not be read.
 pub(crate) fn read_lock(m: &Mem, sim: u64) -> Result<f32, String> {
-    let _ = (m, sim);
-    Err("not implemented".to_owned())
+    if !ptr_ok(sim) {
+        return Err(format!("drivetrain {sim:#x}"));
+    }
+    let at = sim + SIM_D;
+    let d = m.u64(at).ok_or_else(|| format!("D unreadable at {at:#x}"))?;
+    if !ptr_ok(d) {
+        return Err(format!("D pointer {d:#x} at {at:#x}"));
+    }
+    m.f32(d + D_LOCK).ok_or_else(|| format!("unreadable at {:#x}", d + D_LOCK))
 }
 
 /// The published word: the handle (high 32 bits) and the raw lock's bits (low 32); 0 with no reading.
 pub(crate) fn pack_lock(handle: u32, raw: Option<f32>) -> u64 {
-    let _ = (handle, raw);
-    0
+    match raw {
+        Some(v) => (u64::from(handle) << 32) | u64::from(v.to_bits()),
+        None => 0,
+    }
 }
 
 /// The raw lock in `word` if it was read for the vehicle of `handle`.
 pub(crate) fn unpack_lock(word: u64, handle: u32) -> Option<f32> {
-    let _ = (word, handle);
-    None
+    (word != 0 && (word >> 32) as u32 == handle).then(|| f32::from_bits(word as u32))
 }
 
 /// The steering lock's state on the poller, for the vehicle the wheel drives.
@@ -44,8 +52,26 @@ impl LockTrack {
     /// it this poll (0: none). Read once per vehicle (tried again each poll until it reads). Returns the word to
     /// publish and a line to log (a miss, once per vehicle).
     pub(crate) fn feed(&mut self, m: &Mem, veh: u64, handle: u32, sim: u64) -> (u64, Option<String>) {
-        let _ = (m, veh, handle, sim, self.veh, self.handle, self.raw, self.told_miss);
-        (0, None)
+        if (veh, handle) != (self.veh, self.handle) {
+            *self = LockTrack { veh, handle, ..LockTrack::default() };
+        }
+        if veh == 0 {
+            return (0, None);
+        }
+        let mut line = None;
+        if self.raw.is_none() && sim != 0 {
+            match read_lock(m, sim) {
+                Ok(v) => self.raw = Some(v),
+                Err(why) => {
+                    if !std::mem::replace(&mut self.told_miss, true) {
+                        line = Some(format!(
+                            "steering lock: not read for vehicle {veh:#x} ({why}); steer_lock_deg applies until it is"
+                        ));
+                    }
+                }
+            }
+        }
+        (pack_lock(handle, self.raw), line)
     }
 }
 

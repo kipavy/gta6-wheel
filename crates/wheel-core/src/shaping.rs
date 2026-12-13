@@ -99,8 +99,13 @@ pub enum LockUnit {
 /// The game's lock reading as degrees: 0.17..=1.4 is radians, 10..=80 degrees, anything else (NaN included)
 /// `default_deg`.
 pub fn game_lock_deg(raw: f32, default_deg: f32) -> (f32, LockUnit) {
-    let _ = raw;
-    (default_deg, LockUnit::Default)
+    if (0.17..=1.4).contains(&raw) {
+        (raw.to_degrees(), LockUnit::Radians)
+    } else if (10.0..=80.0).contains(&raw) {
+        (raw, LockUnit::Degrees)
+    } else {
+        (default_deg, LockUnit::Default)
+    }
 }
 
 /// The per-vehicle steering: the game's full lock (degrees of the front wheels) and the steering ratio.
@@ -112,35 +117,56 @@ pub struct VehicleSteer {
 
 /// The steering ratio for a vehicle of `mass_kg` (None: not known yet): `steer_ratio_heavy` from `heavy_kg` up.
 pub fn steer_ratio(mass_kg: Option<f32>, s: &Settings) -> f32 {
-    let _ = mass_kg;
-    s.steer_ratio
+    match mass_kg {
+        Some(m) if m >= s.heavy_kg => s.steer_ratio_heavy,
+        _ => s.steer_ratio,
+    }
 }
 
 /// The per-vehicle steering for the game's raw lock reading (`None`: no reading, the phase-1 mapping is used), with
 /// how the reading was taken. `None` too with `steer_ratio = 0` (per-vehicle lock off).
 pub fn vehicle_steer(raw_lock: Option<f32>, mass_kg: Option<f32>, s: &Settings) -> Option<(VehicleSteer, LockUnit)> {
-    let _ = (raw_lock, mass_kg, s);
-    None
+    if !(s.steer_ratio > 0.0) {
+        return None;
+    }
+    let (lock_deg, unit) = game_lock_deg(raw_lock?, s.steer_lock_default_deg);
+    Some((VehicleSteer { lock_deg, ratio: steer_ratio(mass_kg, s) }, unit))
 }
 
 /// The wheel rotation (degrees, lock to lock) that gives the game's full lock: `lock_deg × ratio`, at least 180
 /// and at most `wheel_range` (then the full lock comes at the wheel's own stop).
 pub fn full_lock_rotation_deg(lock_deg: f32, ratio: f32, wheel_range: f32) -> f32 {
-    let _ = (lock_deg, ratio, wheel_range);
-    0.0
+    let hi = if wheel_range.is_finite() { wheel_range.max(180.0) } else { 180.0 };
+    let want = lock_deg * ratio;
+    // NaN or infinite: the wheel's whole range.
+    if want.is_finite() {
+        want.clamp(180.0, hi)
+    } else {
+        hi
+    }
 }
 
 /// The steering (-1..1) for the wheel at `wheel_deg` from the centre: linear up to the game's full lock (half of
 /// [`full_lock_rotation_deg`] each side), saturated past it; no dead zone.
 pub fn steer_from_wheel(wheel_deg: f32, lock_deg: f32, ratio: f32, wheel_range: f32) -> f32 {
-    let _ = (wheel_deg, lock_deg, ratio, wheel_range);
-    0.0
+    let half = full_lock_rotation_deg(lock_deg, ratio, wheel_range) / 2.0;
+    let v = wheel_deg / half;
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(-1.0, 1.0)
+    }
 }
 
 /// How far (degrees, >= 0) the wheel at `wheel_deg` is past the game's full lock.
 pub fn past_lock_deg(wheel_deg: f32, steer: VehicleSteer, wheel_range: f32) -> f32 {
-    let _ = (wheel_deg, steer, wheel_range);
-    0.0
+    let half = full_lock_rotation_deg(steer.lock_deg, steer.ratio, wheel_range) / 2.0;
+    let past = wheel_deg.abs() - half;
+    if past > 0.0 {
+        past
+    } else {
+        0.0
+    }
 }
 
 /// The wheel's angle from the centre (degrees) for this input.
@@ -149,14 +175,26 @@ pub fn wheel_deg(input: &WheelInput, s: &Settings) -> f32 {
 }
 
 fn stick(input: &WheelInput, s: &Settings, steer: Option<VehicleSteer>) -> i16 {
-    let _ = steer;
     let angle = wheel_deg(input, s);
     let db = s.center_deadband_deg.max(0.0);
     let a = angle.abs();
-    if !(a > db) || s.steer_lock_deg <= db {
+    if !(a > db) {
         return 0;
     }
-    let st = ((a - db) / (s.steer_lock_deg - db)).clamp(0.0, 1.0) * angle.signum();
+    let st = match steer {
+        // Per vehicle: the game's full lock at lock x ratio wheel degrees (lock to lock).
+        Some(v) => steer_from_wheel(angle, v.lock_deg, v.ratio, s.wheel_range_deg),
+        // Phase 1: full stick at steer_lock_deg.
+        None => {
+            if s.steer_lock_deg <= db {
+                return 0;
+            }
+            ((a - db) / (s.steer_lock_deg - db)).clamp(0.0, 1.0) * angle.signum()
+        }
+    };
+    if st == 0.0 {
+        return 0;
+    }
     let mapped = s.anti_deadzone + (1.0 - s.anti_deadzone) * st.abs();
     (st.signum() * mapped * 32767.0).round().clamp(-32767.0, 32767.0) as i16
 }

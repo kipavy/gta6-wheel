@@ -8,7 +8,7 @@ use game_gta6_xbox_1021 as game;
 use wheel_core::dinput::{Wheel, HWND as DiHwnd};
 use wheel_core::pedals::MatrixTrust;
 use wheel_core::settings::{Settings, Watcher};
-use wheel_core::shaping::to_input;
+use wheel_core::shaping::{self, to_input};
 use wheel_core::shifter::Shifter;
 use wheel_core::types::{GearCommand, GearMode, PadOut, ShifterOut};
 use wheel_core::{ffb, log};
@@ -96,6 +96,16 @@ fn apply_research(s: &Settings) {
     }
 }
 
+/// `speed_steer_reduction = 0`: accepted but not active in this build (a player-only hook is needed; the global
+/// patch is never applied, it would change every car).
+fn log_speed_reduction(s: &Settings) {
+    if !s.speed_steer_reduction {
+        log::line(
+            "speed_steer_reduction = 0: not active yet in this build (needs a player-only hook); the game's own              speed-sensitive steering reduction stays",
+        );
+    }
+}
+
 /// VODKA reads host pads through `SDL3.dll` when it loads (from the folder `LARP_SDL_PATH` names, else beside
 /// `vodka.exe`) and only falls back to XInput, the import we hook, when it does not. Unless `keep_sdl`, point
 /// `LARP_SDL_PATH` at an empty folder of ours so SDL3 fails to load and VODKA uses XInput.
@@ -156,6 +166,7 @@ pub fn run(dir: &Path) {
     log_mode(&user);
     log_autotest(&user);
     apply_research(&user);
+    log_speed_reduction(&user);
     let mut s = active(&user);
     let mut shifter = Shifter::new(s.default_mode);
     let mut wheel = Wheel::new();
@@ -181,6 +192,8 @@ pub fn run(dir: &Path) {
     let mut told_handbrake = false;
     // R13: the handbrake held last tick (hysteresis).
     let mut handbrake_held = false;
+    // The vehicle's steering lock, told once per reading.
+    let mut lock_news = drive::LockNews::default();
     let mut next_tick = Instant::now();
 
     loop {
@@ -205,6 +218,13 @@ pub fn run(dir: &Path) {
                 apply_research(&n);
                 if !n.research {
                     log::line("research = 0: discovery logging off");
+                }
+            }
+            if n.speed_steer_reduction != user.speed_steer_reduction {
+                if n.speed_steer_reduction {
+                    log::line("speed_steer_reduction = 1: the game's speed-sensitive steering reduction stays (stock)");
+                } else {
+                    log_speed_reduction(&n);
                 }
             }
             user = n;
@@ -275,6 +295,14 @@ pub fn run(dir: &Path) {
         }
 
         let user_input = raw.map(|r| to_input(&r, &s));
+        // The vehicle's steering lock (real wheel only; read by the game crate's poller): None keeps the phase-1
+        // mapping (steer_lock_deg).
+        let raw_lock = if in_car && !user.fake_wheel { game::player_steer_lock() } else { None };
+        let vehicle_steer = raw_lock.and_then(|r| shaping::vehicle_steer(Some(r), None, &s).map(|(v, u)| (r, v, u)));
+        for l in lock_news.update(vehicle_steer, s.wheel_range_deg) {
+            log::line(l);
+        }
+        let steer = vehicle_steer.map(|(_, v, _)| v);
         let motion = game::vehicle_motion();
 
         // The test pilot (autotest = 1): while its test runs it drives in place of the driver, through the same
@@ -353,7 +381,7 @@ pub fn run(dir: &Path) {
                     matrix,
                     // The pilot passes no real pad through (it is untouched anyway, or the test stops).
                     handbrake_held,
-                    steer: None,
+                    steer,
                     fake_real: user
                         .fake_wheel
                         .then(|| if pilot_controls.is_some() { PadOut::default() } else { fake.real() }),
@@ -400,6 +428,11 @@ pub fn run(dir: &Path) {
                     refused_until = Some(now + REFUSED_SHAKE);
                 }
                 c.refused = refused_until.is_some_and(|t| now < t);
+                // The end stop past the game's full lock (the driver's own wheel angle).
+                c.past_lock_deg = match (steer, user_input) {
+                    (Some(v), Some(i)) => shaping::past_lock_deg(shaping::wheel_deg(&i, &s), v, s.wheel_range_deg),
+                    _ => 0.0,
+                };
             }
             let effects = ffb::compute(car_ffb.as_ref(), xinput_hook::take_rumble(), &s);
             wheel.apply(&effects);
