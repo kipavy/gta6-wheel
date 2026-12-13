@@ -875,7 +875,9 @@ mod tests {
     #[test]
     fn step_d_needs_the_revs_to_rise() {
         let (lines, _) = run(Sim { dead_revs: true, ..Sim::new() });
-        assert!(step_line(&lines, 'd').contains(" FAIL (rpm 800 -> peak 800"), "{lines:#?}");
+        // Neutral engages 100 ms late: the car drives in 2nd meanwhile (a little rpm), not +300.
+        assert!(step_line(&lines, 'd').contains(" FAIL (rpm 800 -> peak "), "{lines:#?}");
+        assert!(step_line(&lines, 'd').contains("needed +300"), "{lines:#?}");
         let (lines, _) = run(Sim::new());
         assert!(step_line(&lines, 'd').contains(" PASS (rpm 800 -> peak "), "{lines:#?}");
     }
