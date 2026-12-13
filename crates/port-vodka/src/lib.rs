@@ -1,7 +1,12 @@
 //! VODKA mod entry point: a DLL loaded from VODKA's `mods\` folder.
+//!
+//! DllMain only spawns the runtime thread ([`runtime::run`]); everything else happens there.
 
 mod fakewheel;
-pub mod probe;
+mod iat;
+mod probe;
+mod runtime;
+mod window;
 mod xinput_hook;
 
 use core::ffi::c_void;
@@ -16,6 +21,8 @@ use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 /// Directory containing this DLL, if it can be determined.
 fn dll_dir() -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
+    // SAFETY: the address passed is a function of this DLL (so the module found is ours, refcount untouched);
+    // `module` and `buf` are valid out buffers of the sizes given.
     unsafe {
         let mut module: HMODULE = core::ptr::null_mut();
         let ok = GetModuleHandleExW(
@@ -39,7 +46,7 @@ fn dll_dir() -> Option<PathBuf> {
 fn entry() {
     let _ = std::panic::catch_unwind(|| {
         let dir = dll_dir().unwrap_or_default();
-        probe::run(&dir.join("gta6_wheel.log"));
+        runtime::run(&dir);
     });
 }
 

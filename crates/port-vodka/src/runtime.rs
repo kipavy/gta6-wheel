@@ -1,0 +1,208 @@
+//! The 250 Hz loop wiring the wheel (or the fake wheel), the shifter, the gearbox hook, the virtual pad and
+//! the force feedback. Runs on its own thread; the DirectInput `Wheel` is created and used only here.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use game_gta6_xbox_1021 as game;
+use wheel_core::dinput::{Wheel, HWND as DiHwnd};
+use wheel_core::settings::{Settings, Watcher};
+use wheel_core::shaping::{to_input, to_pad};
+use wheel_core::shifter::Shifter;
+use wheel_core::types::{GearCommand, PadOut};
+use wheel_core::{ffb, log};
+use windows_sys::Win32::Foundation::HWND;
+
+use crate::fakewheel::{self, FakeWheel};
+use crate::{probe, window, xinput_hook};
+
+const TICK: Duration = Duration::from_millis(4);
+const HOOK_CHECK: Duration = Duration::from_secs(2);
+const WINDOW_SEARCH: Duration = Duration::from_secs(1);
+/// How long a refused gear change keeps shaking the wheel.
+const REFUSED_SHAKE: Duration = Duration::from_millis(150);
+/// The pad slot the fake wheel reads (and hides from the game while driving).
+const FAKE_SLOT: u32 = 0;
+
+/// The game window, looked for at most once a second while missing.
+struct GameWindow {
+    hwnd: Option<HWND>,
+    next_search: Instant,
+}
+
+impl GameWindow {
+    fn get(&mut self) -> Option<HWND> {
+        if let Some(h) = self.hwnd {
+            if window::exists(h) {
+                return Some(h);
+            }
+            self.hwnd = None;
+            log::line("game window gone");
+        }
+        let now = Instant::now();
+        if now >= self.next_search {
+            self.next_search = now + WINDOW_SEARCH;
+            self.hwnd = window::game_window();
+            if let Some(h) = self.hwnd {
+                log::line(format!("game window found ({:#x})", h as usize));
+            }
+        }
+        self.hwnd
+    }
+}
+
+/// The settings the wheel code runs with: the user's, or the fake wheel's overlay on them.
+fn active(s: &Settings) -> Settings {
+    if s.fake_wheel {
+        fakewheel::settings(s)
+    } else {
+        s.clone()
+    }
+}
+
+fn log_mode(s: &Settings) {
+    if s.fake_wheel {
+        log::line(format!(
+            "mode: fake wheel (pad slot {FAKE_SLOT} + keyboard; the pad is hidden from the game only while driving)"
+        ));
+    } else {
+        log::line("mode: DirectInput wheel");
+    }
+}
+
+/// Runs forever. `dir` is the DLL's folder (ini and log live there).
+pub fn run(dir: &Path) {
+    log::init(&dir.join("gta6_wheel.log"));
+    log::line(format!("gta6_wheel {} started from {}", env!("CARGO_PKG_VERSION"), dir.display()));
+    let (mut watcher, mut user) = Watcher::new(dir.join("gta6_wheel.ini"));
+    if user.probe_env {
+        let path = dir.join("gta6_wheel_probe.log");
+        log::line(format!("probe_env = 1: environment probe logging to {}", path.display()));
+        if let Err(e) = std::thread::Builder::new().name("gta6_wheel probe".into()).spawn(move || probe::run(&path)) {
+            log::line(format!("probe thread not started: {e}"));
+        }
+    }
+    let installer = std::thread::Builder::new().name("gta6_wheel gearbox".into()).spawn(|| {
+        // SAFETY: called once, from this dedicated thread, as `install` requires.
+        let _ = unsafe { game::install() };
+    });
+    if let Err(e) = installer {
+        log::line(format!("gearbox install thread not started: {e}"));
+    }
+    let hooked = match xinput_hook::install() {
+        Ok(()) => true,
+        Err(e) => {
+            log::line(format!("xinput not hooked: {e} (the wheel cannot reach the game as a pad)"));
+            false
+        }
+    };
+
+    log_mode(&user);
+    let mut s = active(&user);
+    let mut shifter = Shifter::new(s.default_mode);
+    let mut wheel = Wheel::new();
+    let mut fake = FakeWheel::new();
+    let mut win = GameWindow { hwnd: None, next_search: Instant::now() };
+    let mut was_focused = false;
+    let mut was_in_car = false;
+    let mut had_input = false;
+    let mut refused_until: Option<Instant> = None;
+    let mut next_check = Instant::now() + HOOK_CHECK;
+    let mut next_tick = Instant::now();
+
+    loop {
+        if let Some(n) = watcher.poll() {
+            if n.fake_wheel != user.fake_wheel {
+                log_mode(&n);
+                if n.fake_wheel {
+                    wheel.release();
+                } else {
+                    xinput_hook::hide_slot(None);
+                }
+            }
+            if n.default_mode != user.default_mode {
+                shifter = Shifter::new(n.default_mode);
+                log::line(format!("gear mode: {:?} (default_mode changed)", n.default_mode));
+            }
+            user = n;
+            s = active(&user);
+        }
+
+        let hwnd = win.get();
+        let focused = hwnd.is_some_and(window::focused);
+        if focused != was_focused {
+            was_focused = focused;
+            log::line(if focused { "game window focused" } else { "game window not focused" });
+        }
+
+        let raw = if user.fake_wheel {
+            Some(fake.read(FAKE_SLOT, focused))
+        } else {
+            wheel.poll(&user, hwnd.map(DiHwnd), focused)
+        };
+        if raw.is_some() != had_input {
+            had_input = raw.is_some();
+            log::line(if had_input { "wheel input: on" } else { "wheel input: off (no wheel or not focused)" });
+        }
+
+        let car = game::player_car();
+        let in_car = car.is_some();
+        if in_car != was_in_car {
+            was_in_car = in_car;
+            log::line(if in_car { "wheel active (player's car)" } else { "wheel idle (on foot)" });
+        }
+
+        let pad = match raw {
+            Some(raw) => {
+                let input = to_input(&raw, &s);
+                let out = shifter.update(&input, &s);
+                if out.mode_changed {
+                    log::line(format!("gear mode: {:?}", out.mode));
+                }
+                game::set_driver(input.brake, input.gas, out.command, out.clutch_disengaged);
+                if user.fake_wheel && !in_car {
+                    // On foot the real pad reaches the game untouched; the virtual one stays neutral.
+                    PadOut::default()
+                } else {
+                    to_pad(&input, &s, in_car, out.consumed)
+                }
+            }
+            None => {
+                game::set_driver(0.0, 0.0, GearCommand::Automatic, false);
+                PadOut::default()
+            }
+        };
+        if hooked {
+            xinput_hook::hide_slot((user.fake_wheel && in_car).then_some(FAKE_SLOT));
+            xinput_hook::set_virtual(Some(pad));
+        }
+
+        if !user.fake_wheel {
+            let now = Instant::now();
+            let mut car_ffb = car;
+            if let Some(c) = car_ffb.as_mut() {
+                if c.refused {
+                    refused_until = Some(now + REFUSED_SHAKE);
+                }
+                c.refused = refused_until.is_some_and(|t| now < t);
+            }
+            let effects = ffb::compute(car_ffb.as_ref(), xinput_hook::take_rumble(), &s);
+            wheel.apply(&effects);
+        }
+
+        game::drain_log(|l| log::line(l));
+
+        if hooked && Instant::now() >= next_check {
+            next_check = Instant::now() + HOOK_CHECK;
+            xinput_hook::check();
+        }
+
+        next_tick += TICK;
+        let now = Instant::now();
+        if next_tick > now {
+            std::thread::sleep(next_tick - now);
+        } else {
+            next_tick = now;
+        }
+    }
+}

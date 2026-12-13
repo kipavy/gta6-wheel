@@ -1,31 +1,204 @@
 //! Pad + keyboard as a wheel, for testing without a wheel (`fake_wheel = 1`).
+//!
+//! The pad in slot 0 (read through the original `XInputGetState`, so hiding the slot from the game does not
+//! hide it from us) and the keyboard become a [`RawWheel`]; [`settings`] lays a synthetic mapping over the
+//! user's settings so the same shaping and shifter code runs as for a real wheel.
+//!
+//! Axes: X = steering from the pad's LX (full deflection = full physical range, i.e. +-`wheel_range_deg`/2,
+//! after a small stick dead zone), Y = gas from RT, Rz = brake from LT, Slider0 = clutch (LB held = 1.0).
+//!
+//! Internal button numbers (1-based, bit n-1 of `RawWheel::buttons`):
+//!
+//! | n     | source                        | mapped to                    |
+//! |-------|-------------------------------|------------------------------|
+//! | 1..4  | pad A, B, X, Y                | pad A, B, X, Y               |
+//! | 5..9  | pad RB, L3, R3, Menu, View    | the same pad buttons         |
+//! | 10    | key `9` (latched)             | shifter reverse              |
+//! | 11..16| keys `1`..`6` (latched)       | shifter positions 1..6       |
+//! | 17    | Page Up                       | paddle up                    |
+//! | 18    | Page Down                     | paddle down                  |
+//! | 19    | F11                           | mode combo                   |
+//!
+//! Key `0` releases the latched position (neutral). The pad's d-pad becomes the hat. Keys are only read
+//! while the game window is focused.
 
+use wheel_core::settings::{Axis, AxisMap, Settings};
 use wheel_core::types::{PadOut, RawWheel};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
-/// Internal button numbers (1-based, bit n-1 of `RawWheel::buttons`).
+use crate::xinput_hook;
+
+pub const BTN_A: u8 = 1;
+pub const BTN_B: u8 = 2;
+pub const BTN_X: u8 = 3;
+pub const BTN_Y: u8 = 4;
+pub const BTN_RB: u8 = 5;
+pub const BTN_L3: u8 = 6;
+pub const BTN_R3: u8 = 7;
+pub const BTN_MENU: u8 = 8;
+pub const BTN_VIEW: u8 = 9;
 pub const BTN_REVERSE: u8 = 10;
 /// Gear n (1..=6) is button `BTN_GEAR0 + n`.
 pub const BTN_GEAR0: u8 = 10;
+pub const BTN_PADDLE_UP: u8 = 17;
+pub const BTN_PADDLE_DOWN: u8 = 18;
+pub const BTN_MODE: u8 = 19;
 
+const VK_PRIOR: i32 = 0x21;
+const VK_NEXT: i32 = 0x22;
+const VK_F11: i32 = 0x7A;
+
+const XI_UP: u16 = 0x0001;
+const XI_DOWN: u16 = 0x0002;
+const XI_LEFT: u16 = 0x0004;
+const XI_RIGHT: u16 = 0x0008;
+const XI_MENU: u16 = 0x0010;
+const XI_VIEW: u16 = 0x0020;
+const XI_L3: u16 = 0x0040;
+const XI_R3: u16 = 0x0080;
+const XI_LB: u16 = 0x0100;
+const XI_RB: u16 = 0x0200;
+const XI_A: u16 = 0x1000;
+const XI_B: u16 = 0x2000;
+const XI_X: u16 = 0x4000;
+const XI_Y: u16 = 0x8000;
+
+/// Pad button -> internal button, passed through.
+const PASS: [(u16, u8); 9] = [
+    (XI_A, BTN_A),
+    (XI_B, BTN_B),
+    (XI_X, BTN_X),
+    (XI_Y, BTN_Y),
+    (XI_RB, BTN_RB),
+    (XI_L3, BTN_L3),
+    (XI_R3, BTN_R3),
+    (XI_MENU, BTN_MENU),
+    (XI_VIEW, BTN_VIEW),
+];
+
+/// Stick values within this of the centre count as centred. A pad stick rests a few hundred units off
+/// centre; with full deflection = full physical range (4x the default steering lock) and `anti_deadzone`,
+/// that noise alone would steer ~20%. Past it the stick is rescaled, so full deflection is still full range.
+const STICK_DEADZONE: f32 = 2500.0;
+
+fn bit(n: u8) -> u128 {
+    1u128 << (n - 1)
+}
+
+/// The user's settings with the fake wheel's axes and buttons.
+pub fn settings(user: &Settings) -> Settings {
+    let mut s = user.clone();
+    let am = |axis| AxisMap { axis, invert: false };
+    s.axis_steer = am(Axis::X);
+    s.axis_gas = am(Axis::Y);
+    s.axis_brake = am(Axis::Rz);
+    s.axis_clutch = am(Axis::Slider0);
+    s.shifter = [
+        BTN_REVERSE,
+        BTN_GEAR0 + 1,
+        BTN_GEAR0 + 2,
+        BTN_GEAR0 + 3,
+        BTN_GEAR0 + 4,
+        BTN_GEAR0 + 5,
+        BTN_GEAR0 + 6,
+    ];
+    s.paddle_up = BTN_PADDLE_UP;
+    s.paddle_down = BTN_PADDLE_DOWN;
+    s.mode_combo = vec![BTN_MODE];
+    s.buttons = PASS.iter().map(|&(xi, n)| (n, xi)).collect();
+    s
+}
+
+fn steer_axis(lx: i16) -> i32 {
+    let x = f32::from(lx).clamp(-32767.0, 32767.0);
+    let s = if x.abs() <= STICK_DEADZONE {
+        0.0
+    } else {
+        x.signum() * (x.abs() - STICK_DEADZONE) / (32767.0 - STICK_DEADZONE)
+    };
+    (32767.5 + s * 32767.5).round().clamp(0.0, 65535.0) as i32
+}
+
+fn pov(buttons: u16) -> Option<u16> {
+    let up = buttons & XI_UP != 0;
+    let down = buttons & XI_DOWN != 0;
+    let left = buttons & XI_LEFT != 0;
+    let right = buttons & XI_RIGHT != 0;
+    match (up && !down, down && !up, left && !right, right && !left) {
+        (true, _, false, false) => Some(0),
+        (true, _, _, true) => Some(4500),
+        (_, false, false, true) => Some(9000),
+        (_, true, _, true) => Some(13500),
+        (_, true, false, false) => Some(18000),
+        (_, true, true, _) => Some(22500),
+        (false, false, true, _) => Some(27000),
+        (true, _, true, _) => Some(31500),
+        _ => None,
+    }
+}
+
+/// The fake wheel; keeps the latched shifter position.
 #[derive(Default)]
 pub struct FakeWheel {
+    /// -1 reverse, 1..=6, `None` neutral.
     latched: Option<i32>,
 }
 
 impl FakeWheel {
-    pub(crate) fn compose(&mut self, _pad: PadOut, _key_down: &dyn Fn(i32) -> bool) -> RawWheel {
-        let _ = self.latched;
-        RawWheel { axes: [0; 8], buttons: 0, pov: None }
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reads the pad in `slot` and, while `focused`, the keyboard.
+    pub fn read(&mut self, slot: u32, focused: bool) -> RawWheel {
+        let pad = xinput_hook::real_state(slot)
+            .map(|st| PadOut { buttons: st.buttons, lt: st.lt, rt: st.rt, lx: st.lx })
+            .unwrap_or_default();
+        let key_down = |vk: i32| {
+            // SAFETY: plain key-state query, no pointers.
+            focused && unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0
+        };
+        self.compose(pad, &key_down)
+    }
+
+    pub(crate) fn compose(&mut self, pad: PadOut, key_down: &dyn Fn(i32) -> bool) -> RawWheel {
+        let digit = |d: u8| key_down(i32::from(b'0' + d));
+        if digit(0) {
+            self.latched = None;
+        } else if digit(9) {
+            self.latched = Some(-1);
+        } else if let Some(g) = (1..=6u8).find(|&g| digit(g)) {
+            self.latched = Some(i32::from(g));
+        }
+        let mut buttons = PASS
+            .iter()
+            .filter(|&&(xi, _)| pad.buttons & xi != 0)
+            .fold(0u128, |m, &(_, n)| m | bit(n));
+        buttons |= match self.latched {
+            Some(-1) => bit(BTN_REVERSE),
+            Some(g @ 1..=6) => bit(BTN_GEAR0 + g as u8),
+            _ => 0,
+        };
+        for (vk, n) in [(VK_PRIOR, BTN_PADDLE_UP), (VK_NEXT, BTN_PADDLE_DOWN), (VK_F11, BTN_MODE)] {
+            if key_down(vk) {
+                buttons |= bit(n);
+            }
+        }
+        let clutch = if pad.buttons & XI_LB != 0 { 65535 } else { 0 };
+        RawWheel {
+            axes: [steer_axis(pad.lx), i32::from(pad.rt) * 257, 0, 0, 0, i32::from(pad.lt) * 257, clutch, 0],
+            buttons,
+            pov: pov(pad.buttons),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn bit(n: u8) -> u128 {
-        1u128 << (n - 1)
-    }
+    use wheel_core::shaping::{to_input, to_pad};
+    use wheel_core::shifter::Shifter;
+    use wheel_core::types::{GearCommand, GearMode};
 
     #[test]
     fn fake_wheel_latches_digits() {
@@ -41,5 +214,39 @@ mod tests {
         let zero = f.compose(pad, &|vk| vk == i32::from(b'0'));
         assert_eq!(zero.buttons & gears, 0);
         assert_eq!(f.compose(pad, &|_| false).buttons & gears, 0);
+    }
+
+    #[test]
+    fn overlay_drives_the_real_shaping_and_shifter() {
+        let s = settings(&Settings::default());
+        let mut f = FakeWheel::new();
+        let pad = PadOut { buttons: XI_A | XI_LB, lt: 0, rt: 255, lx: 32767 };
+        let raw = f.compose(pad, &|vk| vk == i32::from(b'2'));
+        let input = to_input(&raw, &s);
+        assert!(input.steer > 0.999 && input.gas > 0.999 && input.clutch > 0.999, "{input:?}");
+        let out = Shifter::new(GearMode::HPattern).update(&input, &s);
+        assert_eq!(out.command, GearCommand::Hold(2));
+        assert!(out.clutch_disengaged);
+        let p = to_pad(&input, &s, true, out.consumed);
+        assert_eq!((p.lx, p.rt, p.buttons), (32767, 255, XI_A));
+    }
+
+    #[test]
+    fn resting_stick_is_centred_and_full_left_is_full_range() {
+        assert_eq!(steer_axis(0), 32768);
+        assert_eq!(steer_axis(2000), 32768);
+        assert_eq!(steer_axis(-32768), 0);
+        assert_eq!(steer_axis(32767), 65535);
+    }
+
+    #[test]
+    fn dpad_to_hat() {
+        assert_eq!(pov(0), None);
+        assert_eq!(pov(XI_UP), Some(0));
+        assert_eq!(pov(XI_UP | XI_RIGHT), Some(4500));
+        assert_eq!(pov(XI_DOWN), Some(18000));
+        assert_eq!(pov(XI_LEFT), Some(27000));
+        assert_eq!(pov(XI_UP | XI_LEFT), Some(31500));
+        assert_eq!(pov(XI_UP | XI_DOWN), None);
     }
 }
