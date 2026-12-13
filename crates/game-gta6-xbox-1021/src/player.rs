@@ -564,6 +564,7 @@ pub(crate) fn start(base: usize) {
     let seat = std::thread::Builder::new().name("gta6_wheel player".into()).spawn(move || {
         let mut debounce = Debounce::new(None);
         let mut walk_time = Timing::default();
+        let mut link = LinkTrack::default();
         let mut next = Instant::now();
         loop {
             let started = Instant::now();
@@ -571,11 +572,25 @@ pub(crate) fn start(base: usize) {
                 Sample::Seen(v) => {
                     IN_PLAY.store(true, Release);
                     if let Some(v) = debounce.feed(v) {
+                        // The link goes first: the hook loads the vehicle, then the link, so it never pairs the
+                        // new vehicle with the old one's gearbox.
+                        PLAYER_GEARBOX.store(0, SeqCst);
                         publish(v);
                     }
                 }
                 Sample::NotInPlay => IN_PLAY.store(false, Release),
             }
+            // The exact link for the vehicle the wheel drives, walked on every poll (a drivetrain the game
+            // destroyed reads as none at once, never as a stale gearbox).
+            let (veh, handle) = wheel_vehicle_and_handle();
+            let mem = Mem(&read_guarded);
+            let (gearbox, electric, line) = link.feed(veh, handle, || drivetrain_of(&mem, base as u64, veh, handle));
+            LINK_ELECTRIC.store(electric, SeqCst);
+            PLAYER_GEARBOX.store(gearbox, SeqCst);
+            if let Some(line) = line {
+                wheel_core::log::line(line);
+            }
+            crate::gearbox::link_tick(gearbox, IN_PLAY.load(Acquire));
             // How long a walk takes (run 4: the loop took 250 ms), told once after 120 walks while driving.
             if wheel_vehicle() != 0 {
                 if let Some((avg, max)) = walk_time.add(started.elapsed().as_micros() as u64) {
@@ -715,9 +730,45 @@ impl LinkMiss {
 /// The drivetrain of `veh` (its ECS handle `handle`), every hop checked: the component's back-pointer, S's vtable,
 /// the gearbox's and its handling's pointers, its gears (unless gearless). Reads only.
 fn drivetrain_of(m: &Mem, base: u64, veh: u64, handle: u32) -> Result<Drivetrain, LinkMiss> {
-    let _ = (m, base, veh, handle, VEH_COMP_DRIVETRAIN, DT_OWNER, DT_SIM, SIM_VTABLE_RVA, SIM_ENGINE, SIM_GEARBOX);
-    let _ = (GB_HANDLING, GB_GEARS, GB_FIRST, GB_ELECTRIC);
-    Err(LinkMiss::NoComponent)
+    if handle & 0x003e_0000 != 0x0004_0000 {
+        return Err(LinkMiss::Handle(handle));
+    }
+    let u64_at = |at: u64| m.u64(at).ok_or(LinkMiss::Unreadable(at));
+    let stride = u64::from(m.u32(base + VEH_COMP_STRIDE).ok_or(LinkMiss::Unreadable(base + VEH_COMP_STRIDE))?);
+    let (map, pools) = (u64_at(base + VEH_COMP_MAP)?, u64_at(base + VEH_COMP_POOLS)?);
+    let idx = u64::from(handle & INVALID_HANDLE_IDX);
+    let (comp, size) =
+        ecs_slot_with_size(m, idx, stride, map, pools, VEH_COMP_DRIVETRAIN).ok_or(LinkMiss::NoComponent)?;
+    if size < DT_SIM + 8 {
+        return Err(LinkMiss::NoComponent);
+    }
+    let owner = u64_at(comp + DT_OWNER)?;
+    if owner & !0xf != veh {
+        return Err(LinkMiss::Owner(owner));
+    }
+    let sim = u64_at(comp + DT_SIM)?;
+    if !ptr_ok(sim) || sim & 7 != 0 {
+        return Err(LinkMiss::Sim(sim));
+    }
+    let vtable = u64_at(sim)?;
+    if vtable != base + SIM_VTABLE_RVA {
+        return Err(LinkMiss::Vtable(vtable));
+    }
+    let gearbox = u64_at(sim + SIM_GEARBOX)?;
+    let engine = u64_at(sim + SIM_ENGINE)?;
+    // The hook takes only 8-aligned gearboxes.
+    if !ptr_ok(gearbox) || gearbox & 7 != 0 || !ptr_ok(u64_at(gearbox + GB_HANDLING)?) {
+        return Err(LinkMiss::Gearbox(gearbox));
+    }
+    let electric = m.u8(gearbox + GB_ELECTRIC).ok_or(LinkMiss::Unreadable(gearbox + GB_ELECTRIC))? == 1;
+    if !electric {
+        let gears = m.u32(gearbox + GB_GEARS).ok_or(LinkMiss::Unreadable(gearbox + GB_GEARS))?;
+        let first = m.u32(gearbox + GB_FIRST).ok_or(LinkMiss::Unreadable(gearbox + GB_FIRST))?;
+        if !(1..=16).contains(&gears) || first >= gears {
+            return Err(LinkMiss::Gears(gears, first));
+        }
+    }
+    Ok(Drivetrain { comp, sim, engine, gearbox, electric })
 }
 
 /// The link's state on the poller: what to publish for the vehicle the wheel drives, and what to log (once per
@@ -741,8 +792,49 @@ impl LinkTrack {
         handle: u32,
         look: impl FnOnce() -> Result<Drivetrain, LinkMiss>,
     ) -> (u64, bool, Option<String>) {
-        let _ = (vehicle, handle, look, self.told, self.told_none, self.told_lost, self.vehicle, self.handle);
-        (0, false, None)
+        if (vehicle, handle) != (self.vehicle, self.handle) {
+            *self = LinkTrack { vehicle, handle, ..LinkTrack::default() };
+        }
+        if vehicle == 0 {
+            return (0, false, None);
+        }
+        match look() {
+            Ok(d) => {
+                let line = (self.told != d.gearbox).then(|| {
+                    self.told = d.gearbox;
+                    format!(
+                        "link: vehicle {vehicle:#x} handle {handle:#x} → drivetrain {:#x} gearbox {:#x} (exact); \
+                         engine {:#x}, component 0x32 at {:#x}{}",
+                        d.sim,
+                        d.gearbox,
+                        d.engine,
+                        d.comp,
+                        if d.electric {
+                            "; electric (no gearbox): steering and pedals only, no gears"
+                        } else {
+                            "; taken over at its first update"
+                        }
+                    )
+                });
+                (d.gearbox, d.electric, line)
+            }
+            Err(miss) => {
+                // Never a stale gearbox: nothing published until the walk succeeds again.
+                let line = if self.told == 0 {
+                    (!std::mem::replace(&mut self.told_none, true)).then(|| {
+                        format!("link: none for this vehicle ({}); falling back to the throttle finder", miss.reason())
+                    })
+                } else {
+                    (!std::mem::replace(&mut self.told_lost, true)).then(|| {
+                        format!(
+                            "link: lost for this vehicle ({}); the throttle finder stands in until it is back",
+                            miss.reason()
+                        )
+                    })
+                };
+                (0, false, line)
+            }
+        }
     }
 }
 

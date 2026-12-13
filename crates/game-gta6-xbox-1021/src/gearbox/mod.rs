@@ -32,14 +32,27 @@
 //! engine's speed now (rad/s).
 //!
 //! Which gearbox is the player's: only while the player is the seated driver
-//! of a car or a quad ([`crate::player`], memory reads after VODKA), the one
-//! whose throttle follows the pad's RT (see [`Finder`]). Only that one is
-//! touched; every other vehicle drives as before. Gearless (electric) cars go
-//! to another function and never reach this hook.
+//! of a car or a quad ([`crate::player`], memory reads after VODKA), exactly
+//! the one the vehicle links to (its ECS component 0x32 → drivetrain → gearbox,
+//! walked and checked by the poller: [`crate::player::player_gearbox`]); it is
+//! commanded from its first update, and no other gearbox ever is. Without a
+//! link (another build, a chain that does not check out) the one whose throttle
+//! follows the pad's RT (see [`Finder`]). Only that one is touched; every
+//! other vehicle drives as before. Gearless (electric) cars go to another
+//! function and never reach this hook.
+//!
+//! The link's first minute is measured (`link stats`, see [`link`]): the
+//! title also runs the drivetrain on stack copies (prediction sims, 0x145190540
+//! and 0x1424fa420); if one ever updated the real gearbox, it would update about
+//! twice as often as the others. Each update's own work is safe to repeat: the
+//! drive state and the gear limits always go back to the game's (a second
+//! update of the same gearbox, even one starting before the first returns, never
+//! takes ours for the game's: [`DriveCut`], [`LimitGuard`]); a sequential
+//! shift is consumed once; the speed estimate is the latest update's.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -123,6 +136,27 @@ static LOGGED_GEAR: AtomicI32 = AtomicI32::new(i32::MIN);
 static DRIVE: Mutex<DriveCut> = Mutex::new(DriveCut::new());
 /// The player's held gear, watched for the game moving off it (game thread).
 static HOLD_WATCH: Mutex<HoldWatch> = Mutex::new(HoldWatch::new());
+
+/// Whether any gearbox waits for its drive state in [`DRIVE`] (the hook skips the lock otherwise).
+static DRIVE_ANY: AtomicBool = AtomicBool::new(false);
+/// The game's gear limits of the player's gearboxes while ours are in them.
+static LIMITS: Mutex<LimitGuard> = Mutex::new(LimitGuard::new());
+/// The title image's base (for the return-address check of the link stats).
+static IMAGE_BASE: AtomicU64 = AtomicU64::new(0);
+/// The link's update counts, counted while [`STATS_ON`] (the first minute of each link).
+static COUNTS: link::Counts = link::Counts::new();
+static STATS_ON: AtomicBool = AtomicBool::new(false);
+/// The link stats window (poller thread).
+static LINK_WINDOW: Mutex<link::Window> = Mutex::new(link::Window::new());
+/// Until when (ms) the finder runs in shadow beside the link, and its own state (never the fallback finder's: what
+/// it remembers must not leak into the fallback).
+static SHADOW_UNTIL: AtomicU64 = AtomicU64::new(0);
+static SHADOW: Mutex<Finder> = Mutex::new(Finder::new());
+/// The link gearbox the shadow finder's agreement / disagreement was told for.
+static SHADOW_AGREED: AtomicU64 = AtomicU64::new(0);
+static SHADOW_DISAGREED: AtomicU64 = AtomicU64::new(0);
+/// The link gearbox the "not updated in 3 s" diagnostic was told for.
+static LINK_DIAG_TOLD: AtomicU64 = AtomicU64::new(0);
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -215,8 +249,14 @@ fn claim(verdict: &Verdict, gearbox: u64, vehicle: u64, now: u64) -> Option<Clai
 /// With the exact link published (`link` != 0): the verdict on `gearbox`, the player's (commanded at once, no
 /// evidence) exactly when it is the linked one, nobody's otherwise. None without a link: the finder decides.
 fn link_verdict(gearbox: u64, link: u64) -> Option<Verdict> {
-    let _ = (gearbox, link);
-    None
+    if link == 0 {
+        return None;
+    }
+    Some(if gearbox == link {
+        Verdict { player: true, commanded: true, how: How::Link, ..Verdict::default() }
+    } else {
+        Verdict::default()
+    })
 }
 
 /// The player's car: its acquired gearbox, while the player is the seated driver of that vehicle and the gearbox
@@ -723,8 +763,13 @@ fn diagnostic(f: &Finder, vehicle: u64, now: u64, rt: f32, seated_ms: u64) -> Op
 /// (`told`); never a hint to press RT (nothing to do: it is taken over at its first update). A gearless one was
 /// said by the link's own line.
 fn link_diagnostic(link: u64, electric: bool, play_ms: u64, told: &AtomicU64) -> Option<String> {
-    let _ = (link, electric, play_ms, told);
-    None
+    if electric || play_ms < ELECTRIC_MS || told.swap(link, Relaxed) == link {
+        return None;
+    }
+    Some(format!(
+        "link: gearbox {link:#x} of this vehicle not updated in 3 s of play (engine off?); nothing to do, it is taken \
+         over at its first update"
+    ))
 }
 
 /// For the runtime thread, every few seconds while the player drives with no gearbox acquired: why (see
@@ -733,9 +778,69 @@ fn link_diagnostic(link: u64, electric: bool, play_ms: u64, told: &AtomicU64) ->
 /// never waits on it longer than a copy.
 pub fn finder_diagnostic(play_ms: u64) -> Option<String> {
     let (vehicle, _) = crate::player::wheel_vehicle_and_handle();
+    let link = if vehicle != 0 { crate::player::player_gearbox() } else { 0 };
+    if link != 0 {
+        return link_diagnostic(link, crate::player::link_electric(), play_ms, &LINK_DIAG_TOLD);
+    }
     let rt = f32::from_bits(TRIGGERS[1].load(Relaxed));
     let snapshot = FINDER.try_lock().ok()?.clone();
     diagnostic(&snapshot, vehicle, ms(), rt, play_ms)
+}
+
+/// From the poller, every poll, with the link it just published (0: none) and whether the game is in play: starts
+/// the link stats and the shadow finder for a new link, and logs `link stats` every 5 s for its first minute.
+pub(crate) fn link_tick(link: u64, in_play: bool) {
+    let now = ms();
+    let tick = LINK_WINDOW.lock().unwrap_or_else(PoisonError::into_inner).tick(link, now, in_play);
+    match tick {
+        link::Tick::Idle => {}
+        link::Tick::Start => {
+            STATS_ON.store(false, Relaxed);
+            COUNTS.clear();
+            STATS_ON.store(true, Relaxed);
+            SHADOW_UNTIL.store(now + link::SHADOW_MS, Relaxed);
+        }
+        link::Tick::Report { secs, last } => {
+            log::line(link::stats_line(link, &COUNTS.take(), secs));
+            if last {
+                STATS_ON.store(false, Relaxed);
+            }
+        }
+        link::Tick::Drain { last } => {
+            let _ = COUNTS.take();
+            if last {
+                STATS_ON.store(false, Relaxed);
+            }
+        }
+    }
+}
+
+/// The shadow finder (the link's first 30 s): fed like the fallback finder, never commanding; tells once per link
+/// whether it settles on the link's gearbox.
+#[allow(clippy::too_many_arguments)]
+fn shadow_see(
+    vehicle: u64,
+    handle: u32,
+    gb: u64,
+    handling: u64,
+    throttle: f32,
+    rt: f32,
+    cut: bool,
+    now: u64,
+    link: u64,
+) {
+    let v = {
+        let mut shadow = SHADOW.lock().unwrap_or_else(PoisonError::into_inner);
+        shadow.see(vehicle, handle, gb, handling, throttle, rt, cut, now)
+    };
+    match link::shadow_news(v.player, v.commanded, v.acquired || v.confirmed, gb, link) {
+        Some(true) if SHADOW_AGREED.swap(link, Relaxed) != link => queue_log(format!("link: finder agrees ({gb:#x})")),
+        Some(false) if SHADOW_DISAGREED.swap(link, Relaxed) != link => queue_log(format!(
+            "link: finder disagrees ({gb:#x}); the link's gearbox {link:#x} stays the player's, {gb:#x} is never \
+             commanded"
+        )),
+        _ => {}
+    }
 }
 
 /// A gearbox as read at the update's entry.
@@ -1056,8 +1161,9 @@ impl DriveCut {
         if !cut || !(0..=4).contains(&own) {
             return None;
         }
-        if let Some(slot) = self.saved.iter_mut().find(|s| matches!(s, Some((g, _)) if *g == gb)) {
-            *slot = Some((gb, own));
+        if self.saved.iter().any(|s| matches!(s, Some((g, _)) if *g == gb)) {
+            // Not restored since our last cut: no entry of it came in between, so `own` is ours (another update
+            // of it was under way at the same time, a prediction sim). The game's saved state stays.
         } else if let Some(slot) = self.saved.iter_mut().find(|s| s.is_none()) {
             *slot = Some((gb, own));
         } else {
@@ -1086,19 +1192,25 @@ impl LimitGuard {
     /// At an update's entry with `(highest, lowest)` read there: the game's own (the saved ones while another
     /// update of `gb` holds ours in them).
     fn game_limits(&self, gb: u64, at_entry: (i32, i32)) -> (i32, i32) {
-        let _ = gb;
-        at_entry
+        self.saved.iter().flatten().find(|s| s.0 == gb).map_or(at_entry, |s| (s.1, s.2))
     }
 
     /// Ours are written for an update of `gb` whose game limits are `game`.
     fn hold(&mut self, gb: u64, game: (i32, i32)) {
-        let _ = (gb, game);
+        if let Some(s) = self.saved.iter_mut().flatten().find(|s| s.0 == gb) {
+            s.3 += 1;
+        } else if let Some(slot) = self.saved.iter_mut().find(|s| s.is_none()) {
+            *slot = Some((gb, game.0, game.1, 1));
+        }
+        // Full (more than 4 gearboxes under way at once): as before the guard, the update restores what it read.
     }
 
     /// That update returned: the game's limits to put back.
     fn release(&mut self, gb: u64) -> Option<(i32, i32)> {
-        let _ = gb;
-        None
+        let slot = self.saved.iter_mut().find(|s| matches!(s, Some(s) if s.0 == gb))?;
+        let (_, hi, lo, n) = (*slot)?;
+        *slot = if n > 1 { Some((gb, hi, lo, n - 1)) } else { None };
+        Some((hi, lo))
     }
 }
 
@@ -1304,11 +1416,38 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     if !pointer_ok(gb) {
         return;
     }
-    // The drive state the clutch replaced after the last update: the game's own back first.
-    let own = DRIVE.lock().unwrap_or_else(PoisonError::into_inner).entered(gb);
-    if let Some(state) = own {
-        // SAFETY: the gearbox the title is about to update.
-        unsafe { wr(gb, DRIVE_STATE, state) };
+    // The drive state the clutch replaced after the last update: the game's own back first (no lock when no
+    // gearbox waits for one).
+    if DRIVE_ANY.load(SeqCst) {
+        let own = {
+            let mut cut = DRIVE.lock().unwrap_or_else(PoisonError::into_inner);
+            let own = cut.entered(gb);
+            DRIVE_ANY.store(cut.any(), SeqCst);
+            own
+        };
+        if let Some(state) = own {
+            // SAFETY: the gearbox the title is about to update.
+            unsafe { wr(gb, DRIVE_STATE, state) };
+        }
+    }
+    let now = ms();
+    // The player's vehicle and its handle as the poller published them (0 unless driving a car or a quad), then the
+    // exact link: in this order (the poller clears the link before it publishes another vehicle).
+    let (vehicle, handle) = crate::player::wheel_vehicle_and_handle();
+    let link = if vehicle != 0 { crate::player::player_gearbox() } else { 0 };
+    let shadow = link != 0 && now < SHADOW_UNTIL.load(Relaxed);
+    if link != 0 {
+        if STATS_ON.load(Relaxed) {
+            if gb == link {
+                COUNTS.matched(now, regs.ret == IMAGE_BASE.load(Relaxed).wrapping_add(link::RET_RVA));
+            } else {
+                COUNTS.other(gb);
+            }
+        }
+        // With the link every other gearbox is nobody's: never commanded (only the shadow finder watches it).
+        if gb != link && !shadow {
+            return;
+        }
     }
     // SAFETY: the update's float arguments as the thunk saved them; the fifth
     // argument on the caller's stack, above the return address (`ret` is that slot).
@@ -1332,17 +1471,24 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
             first: rd(gb, FIRST),
         }
     };
-    let now = ms();
     let rt = f32::from_bits(TRIGGERS[1].load(Relaxed));
     let shut = b.engaged != b.wanted || (redline > 0.0 && revs_now >= 0.95 * redline);
-    // The player's vehicle and its handle as the poller published them: 0 unless driving a car or a quad.
-    let (vehicle, handle) = crate::player::wheel_vehicle_and_handle();
     // SAFETY: the gearbox the title is about to update (its handling pointer, compared in the finder's links).
     let handling: u64 = unsafe { rd(gb, HANDLING) };
-    let verdict = FINDER
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .see(vehicle, handle, gb, handling, throttle, rt, shut, now);
+    let verdict = match link_verdict(gb, link) {
+        // The exact link: the linked gearbox is the player's, every other one nobody's (the finder only shadows).
+        Some(v) => {
+            if shadow {
+                shadow_see(vehicle, handle, gb, handling, throttle, rt, shut, now, link);
+            }
+            v
+        }
+        // No link (another build, or a vehicle whose chain does not check out): the throttle finder.
+        None => {
+            let mut finder = FINDER.lock().unwrap_or_else(PoisonError::into_inner);
+            finder.see(vehicle, handle, gb, handling, throttle, rt, shut, now)
+        }
+    };
     if verdict.acquired && !verdict.commanded {
         // Latched by edges, not confirmed yet: told, never controlled (no limits, no cut, not the player's car).
         queue_log(format!(
@@ -1388,6 +1534,10 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
         queue_log(format!("vehicle {vehicle:#x} gearbox {gb:#x} (gearbox - vehicle = {})", signed_hex(gb, vehicle)));
         request_calibration(vehicle, gb);
     }
+    // The game's own limits: another update of this gearbox may hold ours in them right now (a prediction sim).
+    let (highest, lowest) =
+        LIMITS.lock().unwrap_or_else(PoisonError::into_inner).game_limits(gb, (b.highest, b.lowest));
+    let b = Box_ { highest, lowest, ..b };
     if !b.sane() {
         return;
     }
@@ -1468,6 +1618,7 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
         u.borrow_mut().push(UnderWay { ret: regs.ret, gb, limits: p.limits.map(|_| (b.highest, b.lowest)), cut: p.cut })
     });
     if let Some((highest, lowest)) = p.limits {
+        LIMITS.lock().unwrap_or_else(PoisonError::into_inner).hold(gb, (b.highest, b.lowest));
         // SAFETY: the player's gearbox during its update; restored on return.
         unsafe {
             wr(gb, HIGHEST, highest);
@@ -1486,7 +1637,10 @@ unsafe extern "C" fn update_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: the stub's slot; the gearbox the update just finished with.
     unsafe {
         *slot = u.ret;
-        if let Some((highest, lowest)) = u.limits {
+        if let Some(read) = u.limits {
+            // The game's own (as saved while ours were in them; as read at entry if the guard was full).
+            let (highest, lowest) =
+                LIMITS.lock().unwrap_or_else(PoisonError::into_inner).release(u.gb).unwrap_or(read);
             wr(u.gb, HIGHEST, highest);
             wr(u.gb, LOWEST, lowest);
         }
@@ -1496,7 +1650,9 @@ unsafe extern "C" fn update_returned(_rax: u64, slot: *mut u64) {
             let own: i32 = rd(u.gb, DRIVE_STATE);
             let (ours, evicted) = {
                 let mut cut = DRIVE.lock().unwrap_or_else(PoisonError::into_inner);
-                (cut.returned(u.gb, own, true), std::mem::take(&mut cut.evicted))
+                let r = (cut.returned(u.gb, own, true), std::mem::take(&mut cut.evicted));
+                DRIVE_ANY.store(cut.any(), SeqCst);
+                r
             };
             if let Some(state) = ours {
                 wr(u.gb, DRIVE_STATE, state);
@@ -1547,6 +1703,7 @@ pub unsafe fn install() -> Result<(), String> {
         Err(e) => return fail(format!("gearbox not hooked: no return stub ({e})")),
     };
     AFTER.store(stub, Relaxed);
+    IMAGE_BASE.store(base as u64, Relaxed);
     // SAFETY: the image's code, its prologue just checked (`hook_entry` checks it again).
     if let Err(e) = unsafe { callhook::hook_entry(base + UPDATE, &UPDATE_PROLOGUE, update_entered) } {
         return fail(format!("gearbox not hooked: {e}"));

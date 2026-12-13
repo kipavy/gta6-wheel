@@ -68,33 +68,99 @@ impl Counts {
 
     /// An update of the linked gearbox at `now` (ms), from the expected return address or not.
     pub(super) fn matched(&self, now: u64, ret_ok: bool) {
-        let _ = (now, ret_ok, &self.matched, &self.close, &self.odd_ret, &self.last_match);
+        self.matched.fetch_add(1, Relaxed);
+        let prev = self.last_match.swap(now, Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < CLOSE_MS {
+            self.close.fetch_add(1, Relaxed);
+        }
+        if !ret_ok {
+            self.odd_ret.fetch_add(1, Relaxed);
+        }
     }
 
     /// An update of another gearbox.
     pub(super) fn other(&self, gearbox: u64) {
-        let _ = (gearbox, &self.slots, &self.full, PROBES);
+        if gearbox == 0 {
+            return;
+        }
+        let start = (gearbox >> 4) as usize;
+        for k in 0..PROBES {
+            let slot = &self.slots[(start + k) % SLOTS];
+            let key = slot.gearbox.load(Relaxed);
+            let mine = key == gearbox
+                || (key == 0
+                    && match slot.gearbox.compare_exchange(0, gearbox, Relaxed, Relaxed) {
+                        Ok(_) => true,
+                        Err(now) => now == gearbox,
+                    });
+            if mine {
+                slot.n.fetch_add(1, Relaxed);
+                return;
+            }
+        }
+        self.full.fetch_add(1, Relaxed);
     }
 
     /// The counts since the last take (counting starts over).
     pub(super) fn take(&self) -> Snapshot {
-        Snapshot::default()
+        Snapshot {
+            matched: self.matched.swap(0, Relaxed),
+            close: self.close.swap(0, Relaxed),
+            odd_ret: self.odd_ret.swap(0, Relaxed),
+            others: self.slots.iter().map(|s| s.n.swap(0, Relaxed)).filter(|&n| n > 0).collect(),
+            full: self.full.swap(0, Relaxed),
+        }
     }
 
-    /// Forgets everything (a new link).
-    pub(super) fn clear(&self) {}
+    /// Forgets everything (a new link). An update counted meanwhile on a game thread may land either side.
+    pub(super) fn clear(&self) {
+        for s in &self.slots {
+            s.gearbox.store(0, Relaxed);
+            s.n.store(0, Relaxed);
+        }
+        self.last_match.store(0, Relaxed);
+        let _ = self.take();
+    }
 }
 
 /// The median of `v` (None when empty).
 pub(super) fn median(v: &mut [u32]) -> Option<f32> {
-    let _ = v;
-    None
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_unstable();
+    let mid = v.len() / 2;
+    Some(if v.len() % 2 == 1 { v[mid] as f32 } else { (v[mid - 1] as f32 + v[mid] as f32) / 2.0 })
 }
+
+/// The linked gearbox updating this many times faster than the others' median: probably updated twice per step.
+const TWICE: f32 = 1.6;
 
 /// The `link stats` line for the linked `gearbox` over `secs` seconds.
 pub(super) fn stats_line(gearbox: u64, s: &Snapshot, secs: f32) -> String {
-    let _ = (gearbox, s, secs);
-    String::new()
+    let secs = secs.max(0.001);
+    let rate = s.matched as f32 / secs;
+    let mut others = s.others.clone();
+    let vs = match median(&mut others) {
+        None => "no other gearbox updated".to_owned(),
+        Some(m) => {
+            let m = m / secs;
+            let twice = if m > 0.0 && rate >= TWICE * m {
+                " (about twice the others: a prediction sim may update it too)"
+            } else {
+                ""
+            };
+            format!("{} other gearbox(es), median {m:.0}/s{twice}", others.len())
+        }
+    };
+    format!(
+        "link stats: gearbox {gearbox:#x} {} updates in {secs:.1} s ({rate:.0}/s); {vs}; {} within {CLOSE_MS} ms of the \
+         previous one, {} from another return address{}",
+        s.matched,
+        s.close,
+        s.odd_ret,
+        if s.full > 0 { format!(", {} other update(s) not counted", s.full) } else { String::new() }
+    )
 }
 
 /// When the poller says what about the link.
@@ -119,19 +185,35 @@ pub(super) enum Tick {
 }
 
 impl Window {
+    pub(super) const fn new() -> Self {
+        Window { link: 0, since: 0, next: 0, last: 0 }
+    }
+
     /// One poll at `now` (ms) with the published link (0: none; a link that drops to 0 for a moment and comes
     /// back to the same gearbox does not start over).
     pub(super) fn tick(&mut self, link: u64, now: u64, in_play: bool) -> Tick {
-        let _ = (link, now, in_play, self.link, self.since, self.next, self.last, STATS_MS, STATS_EVERY_MS);
-        Tick::Idle
+        if link == 0 {
+            return Tick::Idle;
+        }
+        if link != self.link {
+            *self = Window { link, since: now, next: now + STATS_EVERY_MS, last: now };
+            return Tick::Start;
+        }
+        if now < self.next || self.next.saturating_sub(self.since) > STATS_MS {
+            return Tick::Idle;
+        }
+        let secs = now.saturating_sub(self.last) as f32 / 1000.0;
+        self.last = now;
+        self.next += STATS_EVERY_MS;
+        let last = self.next.saturating_sub(self.since) > STATS_MS;
+        if in_play { Tick::Report { secs, last } } else { Tick::Drain { last } }
     }
 }
 
 /// From a shadow finder's verdict on `gearbox` while the link says `link`: `Some(true)` when the finder settles on
 /// the link's gearbox, `Some(false)` on another one, None when it settles on nothing in this update.
 pub(super) fn shadow_news(player: bool, commanded: bool, settled: bool, gearbox: u64, link: u64) -> Option<bool> {
-    let _ = (player, commanded, settled, gearbox, link);
-    None
+    (player && commanded && settled).then_some(gearbox == link)
 }
 
 #[cfg(test)]

@@ -27,8 +27,10 @@ trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul f
 4. Les réglages sont relus pendant que vous jouez : enregistrez le `.ini`, c'est appliqué en une demi-seconde. Une
    valeur invalide garde la valeur par défaut et laisse un avertissement dans le journal.
 
-Le mod identifie la boîte de votre voiture après un instant de gaz partiel (avec les pédales : immédiat) ; d'ici là la
-voiture reste d'origine.
+Le mod reconnaît votre voiture dès que vous montez dedans : il suit le lien exact entre le véhicule et sa boîte de
+vitesses dans la mémoire du jeu (rien à faire, aucune autre voiture n'est touchée). Repli, seulement si ce lien échoue
+(autre version du jeu) : la voiture est reconnue à son accélérateur après un instant de gaz partiel ; d'ici là elle
+reste d'origine.
 
 **Désinstallation** : supprimez `gta6_wheel.dll` et `gta6_wheel.ini` (et `gta6_wheel.log`, ainsi que le dossier vide
 `gta6_wheel_nosdl`).
@@ -86,8 +88,8 @@ vitesses se passent au clavier, touches du haut ou pavé numérique (verrouillag
 - Les manettes PlayStation ne sont pas vues pendant que le mod tourne (voir `keep_sdl`).
 - En marche arrière (boîte manuelle), l'accélérateur fait reculer ; la boîte d'une voiture électrique n'est pas gérée
   (elle n'en a pas).
-- La boîte de votre voiture n'est identifiée qu'après un instant de gaz partiel ; le volant n'est actif qu'une fois la
-  voiture détectée.
+- Si le lien exact véhicule → boîte échoue (autre version du jeu), la boîte n'est reconnue qu'après un instant de gaz
+  partiel.
 - Pas de menu en jeu.
 - Compatibilité Kerosene : attendue, **pas encore vérifiée en jeu**.
 
@@ -128,8 +130,9 @@ with clutch, paddles, force feedback. One file to copy.
 4. Settings are re-read while you play: save the `.ini`, applied within half a second. An invalid value keeps the
    default and logs a warning.
 
-The mod identifies your car's gearbox after a moment of part throttle (with the pedals: instant); until then the car
-is stock.
+The mod recognises your car the moment you get in: it follows the exact link from the vehicle to its gearbox in the
+game's memory (nothing to do, no other car is ever touched). Fallback, only if that link fails (another game build):
+the car is recognised by its throttle after a moment of part throttle; until then it is stock.
 
 **Uninstall**: delete `gta6_wheel.dll` and `gta6_wheel.ini` (plus `gta6_wheel.log` and the empty `gta6_wheel_nosdl`
 folder).
@@ -185,8 +188,8 @@ automatic until you press a gear key. Page Up / Page Down act as the paddles.
 - Pedals have 8 bits (256 steps).
 - PlayStation pads are not seen while the mod runs (see `keep_sdl`).
 - In manual modes, in reverse the throttle drives backward; electric cars have no gearbox to take over.
-- The gearbox of your car is identified after a moment of part throttle; the wheel is active only once the car is
-  detected.
+- If the exact vehicle → gearbox link fails (another game build), the gearbox is recognised only after a moment of part
+  throttle.
 - No in-game menu.
 - Kerosene compatibility: expected, **not yet verified in game**.
 

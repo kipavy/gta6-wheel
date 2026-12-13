@@ -40,7 +40,7 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
   **throttle drives backward** and the brake brakes only while rolling back; in a forward gear or neutral the brake
   brakes while rolling forward (and, on a slope, while rolling back) but never at a standstill, so **braking to a
   stop never backs the car up** (the stock game reverses on the brake at a standstill); the brake lets go a tenth of
-  a second before the stop. Automatic, electric cars and a car not identified yet keep the stock pedals.
+  a second before the stop. Automatic and electric cars keep the stock pedals.
 
 ### Force feedback (phase 1)
 - Centering spring that gets stronger with speed; damping heavy when parked, lighter when moving.
@@ -51,7 +51,7 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 - `gta6_wheel.ini`, created on first start and **re-read while you play** (save, applied within half a second).
   Invalid values fall back to defaults with a warning in the log.
 - **Probe mode** logs every axis and button, to set up any wheel without code.
-- `gta6_wheel.log`: car found, gears, wheel found/lost…
+- `gta6_wheel.log`: car link, car found, gears, wheel found/lost…
 - **Fake wheel mode**: a pad + keyboard stand in for a wheel, for testing without one (gear-mode key: `fake_mode_key`,
   Insert by default). Gears on the top-row keys or the **numpad** (NumLock on): 1-6, 0 neutral, 9 reverse; the
   H-pattern drives as an automatic until you press one. While driving, the pad is **passed through** to the game:
@@ -65,8 +65,11 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
   wheel does not reach the game).
 - Steering still goes through the game's virtual stick (with its smoothing): not 1:1 yet.
 - Pedals have 256 steps.
-- Electric cars: steering, pedals and force feedback work, but no gearbox (they have none). In other cars the gearbox
-  is taken over once your car is identified: about a quarter second of part throttle after getting in.
+- Electric cars: steering, pedals and force feedback work, but no gearbox (they have none); the log says so as soon
+  as you get in. In other cars the gearbox is taken over **the moment you get in**: the mod follows your vehicle to
+  its own gearbox in the game's memory (an exact link, nothing to do, no other car is ever touched). Fallback, only
+  if that link fails (another game build): your car is recognised by its throttle, after about a quarter second of
+  part throttle (or, with a pad, RT pressed fully and let go a few times).
 - No in-game menu.
 
 ### Next: phase 1.5 (in this order)
@@ -78,7 +81,7 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 ### Phase 2 (reverse engineering, not guaranteed)
 - **1:1 steering**: wheel angle = front wheel angle, no game smoothing, a per-car soft lock.
 - **Physics-based force feedback**: grip, wheel going light when understeering, weight transfer, kerbs, impacts.
-- Full-precision pedals; electric cars and car detection without limits.
+- Full-precision pedals; electric cars without limits.
 
 ### Later, maybe
 - A settings window with live wheel / pedals / forces, then perhaps an in-game menu.
