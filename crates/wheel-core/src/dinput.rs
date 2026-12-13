@@ -426,7 +426,8 @@ mod win {
                 Axis::Slider1 => 7,
             };
             let fx = create_fx(&device, axis_offsets()[idx]);
-            fx.all().next().is_some().then_some(fx)
+            let any = fx.spring.is_some() || fx.damper.is_some() || fx.shake.is_some();
+            any.then_some(fx)
         } else {
             None
         };
