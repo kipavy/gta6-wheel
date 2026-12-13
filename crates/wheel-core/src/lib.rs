@@ -2,4 +2,5 @@
 
 pub mod log;
 pub mod settings;
+pub mod shaping;
 pub mod types;
