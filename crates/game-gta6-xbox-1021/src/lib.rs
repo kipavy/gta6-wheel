@@ -7,6 +7,7 @@
 pub mod gearbox;
 pub mod image;
 pub mod player;
+mod research;
 
 #[cfg(windows)]
 pub use gearbox::install;
@@ -14,3 +15,4 @@ pub use gearbox::{
     drain_log, finder_diagnostic, forward_gears, gearbox_identity, gearbox_waiting, player_car, set_driver,
 };
 pub use player::{game_in_play, player_vehicle, vehicle_motion, PlayerVehicle, VehicleKind};
+pub use research::set_research;

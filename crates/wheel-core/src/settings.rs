@@ -61,6 +61,9 @@ pub struct Settings {
     pub autotest: bool,
     /// The key (Windows virtual-key code) that starts the test pilot.
     pub autotest_key: u8,
+    /// Discovery build (development): logs per-vehicle game data (steering lock, steering pipeline, velocity, mass
+    /// scan) while driving. Reads only.
+    pub research: bool,
 }
 
 const fn am(axis: Axis) -> AxisMap {
@@ -100,6 +103,7 @@ fn builtin() -> Settings {
         keep_sdl: false,
         autotest: false,
         autotest_key: VK_DELETE,
+        research: false,
     }
 }
 
@@ -548,6 +552,17 @@ mod tests {
         let (s, w) = Settings::parse("keep_sdl = maybe");
         assert!(!s.keep_sdl);
         assert_eq!(w.len(), 1);
+    }
+
+    #[test]
+    fn research_is_off_by_default_and_parses() {
+        assert!(!Settings::default().research, "the discovery logging is off unless the ini turns it on");
+        let (s, w) = Settings::parse("research = 1");
+        assert!(s.research && w.is_empty(), "{w:?}");
+        let (s, w) = Settings::parse("research = maybe");
+        assert!(!s.research);
+        assert_eq!(w.len(), 1);
+        assert!(Settings::DEFAULT_INI.contains("\nresearch = 0\n"), "documented in the default ini");
     }
 
     #[test]

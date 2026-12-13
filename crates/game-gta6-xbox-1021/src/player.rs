@@ -154,28 +154,31 @@ impl PlayerVehicle {
 pub(crate) type Read<'a> = &'a dyn Fn(u64, usize) -> Option<Vec<u8>>;
 
 /// Little-endian reads through a [`Read`].
-struct Mem<'a>(Read<'a>);
+pub(crate) struct Mem<'a>(pub(crate) Read<'a>);
 
 impl Mem<'_> {
-    fn bytes<const N: usize>(&self, at: u64) -> Option<[u8; N]> {
+    pub(crate) fn bytes<const N: usize>(&self, at: u64) -> Option<[u8; N]> {
         let v = (self.0)(at, N)?;
         v.get(..N)?.try_into().ok()
     }
-    fn u8(&self, at: u64) -> Option<u8> {
+    pub(crate) fn u8(&self, at: u64) -> Option<u8> {
         self.bytes::<1>(at).map(|b| b[0])
     }
-    fn u16(&self, at: u64) -> Option<u16> {
+    pub(crate) fn u16(&self, at: u64) -> Option<u16> {
         self.bytes(at).map(u16::from_le_bytes)
     }
-    fn u32(&self, at: u64) -> Option<u32> {
+    pub(crate) fn u32(&self, at: u64) -> Option<u32> {
         self.bytes(at).map(u32::from_le_bytes)
     }
-    fn u64(&self, at: u64) -> Option<u64> {
+    pub(crate) fn u64(&self, at: u64) -> Option<u64> {
         self.bytes(at).map(u64::from_le_bytes)
+    }
+    pub(crate) fn f32(&self, at: u64) -> Option<f32> {
+        self.bytes(at).map(f32::from_le_bytes)
     }
 }
 
-fn ptr_ok(at: u64) -> bool {
+pub(crate) fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
@@ -374,6 +377,19 @@ fn veh_has_tag(m: &Mem, base: u64, veh_handle: u32, tag_hash: u32) -> Option<boo
     }
     let word = m.u32(comp + word_off)?;
     Some((word >> (bit & 31)) & 1 != 0)
+}
+
+/// A vehicle's ECS component `comp_id` (the per-type vehicle tables, as for the tag component 0x0d and the
+/// drivetrain component 0x32): its address and element size, `None` when it has none or a read fails.
+pub(crate) fn veh_comp(m: &Mem, base: u64, veh_handle: u32, comp_id: u64) -> Option<(u64, u64)> {
+    if (veh_handle & 0x003e_0000) != 0x0004_0000 {
+        return None;
+    }
+    let ent_idx = u64::from(veh_handle & INVALID_HANDLE_IDX);
+    let stride = u64::from(m.u32(base + VEH_COMP_STRIDE)?);
+    let map = m.u64(base + VEH_COMP_MAP)?;
+    let pools = m.u64(base + VEH_COMP_POOLS)?;
+    ecs_slot_with_size(m, ent_idx, stride, map, pools, comp_id)
 }
 
 fn is_wheelchair_veh(m: &Mem, base: u64, veh: u64) -> bool {
@@ -588,6 +604,7 @@ pub(crate) fn start(base: usize) {
         let mut debounce = Debounce::new(None);
         let mut walk_time = Timing::default();
         let mut link = LinkTrack::default();
+        let mut research = crate::research::Research::default();
         let mut next = Instant::now();
         loop {
             let started = Instant::now();
@@ -629,6 +646,17 @@ pub(crate) fn start(base: usize) {
                 }
             } else {
                 walk_time.restart();
+            }
+            // Discovery build (`research = 1`): reads only, after the walk is timed; state kept while paused.
+            if crate::research::on() {
+                if IN_PLAY.load(Acquire) {
+                    let kmh = vehicle_motion().map(|(v, _)| v);
+                    for line in research.tick(&mem, base as u64, veh, handle, gearbox != 0, ms(), kmh) {
+                        wheel_core::log::line(line);
+                    }
+                }
+            } else {
+                research = crate::research::Research::default();
             }
             crate::gearbox::calibrate_pending();
             next += Duration::from_millis(POLL_MS);
@@ -706,7 +734,7 @@ const SIM_GEARBOX: u64 = 0x30d8;
 /// In the gearbox: its handling pointer, gear count (u32, 1..=16), first gear index, and the gearless flag (the
 /// wrapper 0x1451998f0 sends a gearbox with `u8 [+0xf5] == 1` to the electric code, never to the hooked update).
 const GB_HANDLING: u64 = 0x08;
-const GB_GEARS: u64 = 0xd4;
+pub(crate) const GB_GEARS: u64 = 0xd4;
 const GB_FIRST: u64 = 0xe8;
 const GB_ELECTRIC: u64 = 0xf5;
 
@@ -766,7 +794,7 @@ impl LinkMiss {
 
 /// The drivetrain of `veh` (its ECS handle `handle`), every hop checked: the component's back-pointer, S's vtable,
 /// the gearbox's and its handling's pointers, its gears (unless gearless). Reads only.
-fn drivetrain_of(m: &Mem, base: u64, veh: u64, handle: u32) -> Result<Drivetrain, LinkMiss> {
+pub(crate) fn drivetrain_of(m: &Mem, base: u64, veh: u64, handle: u32) -> Result<Drivetrain, LinkMiss> {
     if handle & 0x003e_0000 != 0x0004_0000 {
         return Err(LinkMiss::Handle(handle));
     }
@@ -1289,7 +1317,7 @@ const SPEED_STALE_MS: u64 = 250;
 
 static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
 
-fn ms() -> u64 {
+pub(crate) fn ms() -> u64 {
     START.elapsed().as_millis() as u64
 }
 
