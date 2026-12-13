@@ -3,8 +3,9 @@
 Steering wheel support for **GTA VI story mode** on **[VODKA](https://github.com/skuza-oss/vodka)**: direct wheel
 input, three pedals, H-shifter with clutch, and force feedback. One file dropped into `VODKA\mods`.
 
-> **Status: in development, nothing tested yet.** Phase 1 is being built from known techniques; phase 2 needs
-> reverse engineering and is not guaranteed. Version française plus bas.
+> **Status: in development, first in-game tests (December 2026).** Confirmed in game: the mod loads, hooks the
+> gearbox, and detects when you are driving. Being validated: gear changes, the virtual pad, force feedback on a real
+> wheel. Not released yet. Phase 2 needs reverse engineering and is not guaranteed. Version française plus bas.
 
 > **No game files.** You need your own copy of GTA VI (Xbox Series build 1.0.2.1). Story mode only, never online.
 
@@ -60,6 +61,12 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
   is taken over once your car is identified: about a quarter second of part throttle after getting in.
 - No in-game menu.
 
+### Next: phase 1.5 (in this order)
+1. **Steering lock per vehicle**: wheel rotation matched to each car, van, truck or bus.
+2. **Heavier wheel for heavier vehicles**: force feedback scaled by the vehicle's mass.
+3. **Directional impacts**: a hit from the left pulls the wheel the right way, not just a shake.
+4. **Pads through SDL3**: inject into VODKA's SDL3 pads instead of forcing XInput, so PlayStation pads keep working.
+
 ### Phase 2 (reverse engineering, not guaranteed)
 - **1:1 steering**: wheel angle = front wheel angle, no game smoothing, a per-car soft lock.
 - **Physics-based force feedback**: grip, wheel going light when understeering, weight transfer, kerbs, impacts.
@@ -92,7 +99,9 @@ GPL-3.0-or-later.
 
 ## En bref (français)
 
-Mod volant pour GTA VI (mode histoire) sur VODKA, **en développement, rien de testé pour l'instant**.
+Mod volant pour GTA VI (mode histoire) sur VODKA, **en développement, premiers tests en jeu** : le mod se charge,
+prend la main sur la boîte et détecte quand on conduit ; les vitesses, la manette virtuelle et le retour de force sont
+en cours de validation. Pas encore publié.
 
 - Un seul fichier à copier dans `VODKA\mods`, compatible avec les mises à jour de VODKA.
 - Pour les volants à retour de force (réglé pour le PXN V99 ; Fanatec, Logitech, Thrustmaster… devraient marcher).
@@ -100,4 +109,6 @@ Mod volant pour GTA VI (mode histoire) sur VODKA, **en développement, rien de t
 - Boîte manuelle : levier en H + embrayage, palettes ou automatique.
 - Retour de force : rappel au centre selon la vitesse, vibrations sur les chocs.
 - Réglages dans un fichier `.ini` modifiable en jeu.
-- Prévu ensuite : direction 1:1 et retour de force calculé sur la physique du jeu.
+- Limite actuelle : pendant que le mod tourne, les manettes PlayStation ne sont pas vues (manettes Xbox et volant OK).
+- Prévu ensuite, dans l'ordre : braquage adapté à chaque véhicule, volant plus lourd selon la masse, chocs
+  directionnels, manettes PlayStation via SDL3 ; puis direction 1:1 et retour de force calculé sur la physique du jeu.
