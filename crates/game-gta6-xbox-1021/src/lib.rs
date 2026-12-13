@@ -8,4 +8,4 @@ pub mod image;
 
 #[cfg(windows)]
 pub use gearbox::install;
-pub use gearbox::{player_car, set_driver};
+pub use gearbox::{drain_log, player_car, set_driver};

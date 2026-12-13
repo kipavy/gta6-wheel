@@ -110,7 +110,7 @@ static REFUSED: AtomicBool = AtomicBool::new(false);
 /// The gear last logged (`i32::MIN`: none yet).
 static LOGGED_GEAR: AtomicI32 = AtomicI32::new(i32::MIN);
 /// The drive states the clutch replaced, put back at the next update's entry.
-static DRIVE: Mutex<DriveCut> = Mutex::new(DriveCut { saved: None });
+static DRIVE: Mutex<DriveCut> = Mutex::new(DriveCut::new());
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -160,13 +160,16 @@ struct Driver {
     pending: i32,
     /// The gear sequential mode holds (gearbox index), -1 for none yet.
     held: i32,
+    /// The held gear (gearbox index) that passed the over-rev check: not checked again while it stays (a shift
+    /// under way, the clutch blipped), only when the target changes.
+    checked: Option<i32>,
     /// A `Hold(n)` refused as an over-rev: neutral until the command changes.
     refused_hold: Option<i32>,
 }
 
 impl Driver {
     const fn new() -> Self {
-        Driver { cmd: GearCommand::Automatic, clutch: false, pending: 0, held: -1, refused_hold: None }
+        Driver { cmd: GearCommand::Automatic, clutch: false, pending: 0, held: -1, checked: None, refused_hold: None }
     }
 
     fn command(&mut self, cmd: GearCommand, clutch: bool) {
@@ -174,6 +177,7 @@ impl Driver {
             // Another mode: as Manual-6's switch, nothing held or pending.
             self.held = -1;
             self.pending = 0;
+            self.checked = None;
         }
         if cmd != self.cmd {
             self.refused_hold = None;
@@ -189,6 +193,7 @@ impl Driver {
     fn found(&mut self) {
         self.held = -1;
         self.pending = 0;
+        self.checked = None;
     }
 }
 
@@ -362,13 +367,15 @@ fn over_revs(b: &Box_, g: i32, revs: &impl Fn(i32) -> Option<f32>) -> bool {
     g >= b.first && b.engaged >= b.first && g < b.engaged && revs(g).is_some_and(|r| r > OVER_REV)
 }
 
-/// The share of gear `g`'s top revs at this road speed (the revs scale with the ratio: the wheels turn as fast in
-/// either gear); None for a reverse or unknown gear.
-fn revs_share(ratios: &[f32], engaged: i32, revs_now: f32, redline: f32, g: i32) -> Option<f32> {
-    let now_ratio = *ratios.get(usize::try_from(engaged).ok()?)?;
+/// The share of gear `g`'s top revs at this road speed, from the road-speed estimate (`speed`, a share of the
+/// top speed, see [`speed_fraction`]): `speed * ratio[g] / ratio[top]`. Not from the engine's revs now: with the
+/// clutch out or in neutral the engine revs free and says nothing of the road speed. None for a reverse or
+/// unknown gear.
+fn revs_at_speed(ratios: &[f32], speed: f32, g: i32) -> Option<f32> {
     let r = *ratios.get(usize::try_from(g).ok()?)?;
-    let share = revs_now * r / now_ratio / redline;
-    (share.is_finite() && r > 0.0).then_some(share)
+    let top = *ratios.last()?;
+    let share = speed * r / top;
+    (share.is_finite() && r > 0.0 && top > 0.0).then_some(share)
 }
 
 /// What one update of the player's gearbox gets.
@@ -399,16 +406,22 @@ fn plan(b: &Box_, d: &mut Driver, revs: impl Fn(i32) -> Option<f32>) -> Plan {
         GearCommand::Hold(n) => {
             let target = if d.refused_hold == Some(n) { None } else { hold_index(b, n) };
             match target {
-                Some(g) if over_revs(b, g, &revs) => {
+                // Checked once, when the target changes (as Manual-6 checked at the moment of the shift).
+                Some(g) if d.checked != Some(g) && over_revs(b, g, &revs) => {
                     d.refused_hold = Some(n);
+                    d.checked = None;
                     p.refused = true;
                     p.neutral = true;
                 }
                 Some(g) => {
+                    d.checked = Some(g);
                     d.held = g;
                     p.limits = Some(hold_limits(b, g));
                 }
-                None => p.neutral = true,
+                None => {
+                    d.checked = None;
+                    p.neutral = true;
+                }
             }
         }
     }
@@ -422,15 +435,30 @@ fn plan(b: &Box_, d: &mut Driver, revs: impl Fn(i32) -> Option<f32>) -> Plan {
 
 /// The game's own drive state, while the clutch (or neutral) replaced it after an update: put back at that
 /// gearbox's next entry, so its own logic never sees ours.
+/// Several gearboxes can be waiting (the player's car changed while the drive was cut): one slot each, oldest
+/// first.
 #[derive(Debug)]
 struct DriveCut {
-    saved: Option<(u64, i32)>,
+    saved: [Option<(u64, i32)>; DRIVE_SLOTS],
+    /// An entry was dropped to make room (that gearbox keeps our state until the game's next shift).
+    evicted: bool,
 }
 
+const DRIVE_SLOTS: usize = 4;
+
 impl DriveCut {
+    const fn new() -> Self {
+        DriveCut { saved: [None; DRIVE_SLOTS], evicted: false }
+    }
+
     /// At an update's entry: the state to put back in `gb`, if ours replaced it.
     fn entered(&mut self, gb: u64) -> Option<i32> {
-        self.saved.take_if(|s| s.0 == gb).map(|s| s.1)
+        let i = self.saved.iter().position(|s| matches!(s, Some((g, _)) if *g == gb))?;
+        let state = self.saved[i].map(|s| s.1);
+        // Keep the others in order, oldest first.
+        self.saved[i..].rotate_left(1);
+        self.saved[DRIVE_SLOTS - 1] = None;
+        state
     }
 
     /// At an update's return, with `gb`'s own drive state: the state to write instead, if `cut`.
@@ -438,8 +466,41 @@ impl DriveCut {
         if !cut || !(0..=4).contains(&own) {
             return None;
         }
-        self.saved = Some((gb, own));
+        if let Some(slot) = self.saved.iter_mut().find(|s| matches!(s, Some((g, _)) if *g == gb)) {
+            *slot = Some((gb, own));
+        } else if let Some(slot) = self.saved.iter_mut().find(|s| s.is_none()) {
+            *slot = Some((gb, own));
+        } else {
+            self.saved.rotate_left(1);
+            self.saved[DRIVE_SLOTS - 1] = Some((gb, own));
+            self.evicted = true;
+        }
         Some(DRIVE_NONE)
+    }
+}
+
+/// Log lines from the game's threads, written by the runtime's thread ([`drain_log`]): no file work there.
+static LOG_QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+const LOG_QUEUE_MAX: usize = 64;
+
+/// From a game thread: queues a log line, never blocking (dropped if the queue is busy or full).
+fn queue_log(line: String) {
+    let mut q = match LOG_QUEUE.try_lock() {
+        Ok(q) => q,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if q.len() < LOG_QUEUE_MAX {
+        q.push(line);
+    }
+}
+
+/// The gearbox's queued log lines (car found, gear changes, refusals), oldest first. Call from the runtime's
+/// thread each tick and write them to the log.
+pub fn drain_log(mut f: impl FnMut(&str)) {
+    let lines: Vec<String> = LOG_QUEUE.lock().unwrap_or_else(PoisonError::into_inner).drain(..).collect();
+    for line in &lines {
+        f(line);
     }
 }
 
@@ -518,7 +579,7 @@ fn log_found(gb: u64, b: &Box_) {
     let handling: Option<u64> = checked(gb + HANDLING);
     let flags: Option<u32> = handling.filter(|h| pointer_ok(*h)).and_then(|h| checked(h + HANDLING_FLAGS));
     let count: Option<u16> = handling.filter(|h| pointer_ok(*h)).and_then(|h| checked(h + HANDLING_GEARS));
-    log::line(format!(
+    queue_log(format!(
         "car found: gearbox {gb:#x}, {} gear indices (reverse {}, first {}, allowed {}..={}), handling {} flags {} gear count {}",
         b.gears,
         b.reverse,
@@ -598,12 +659,12 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
         *r = unsafe { ((table + 4 * g as u64) as *const f32).read_unaligned() };
     }
     let ratios = &ratios[..gears];
-    // Only when the numbers look like an engine turning in a forward gear.
-    let now_ratio = ratios.get(b.engaged as usize).copied().unwrap_or(0.0);
-    let trusted = now_ratio > 0.0 && redline > idle && idle > 0.0 && revs_now >= 0.0 && revs_now <= 1.5 * redline;
+    // The over-rev check uses the road-speed estimate (as of the last updates, decayed while not engaged), not
+    // the engine's revs now (free with the clutch out or in neutral).
+    let speed = decayed(f32::from_bits(SPEED.load(Relaxed)), now.saturating_sub(SPEED_AT.load(Relaxed)));
     let p = {
         let mut d = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
-        plan(&b, &mut d, |g| if trusted { revs_share(ratios, b.engaged, revs_now, redline, g) } else { None })
+        plan(&b, &mut d, |g| revs_at_speed(ratios, speed, g))
     };
     // The car's state for the runtime.
     let gear = if p.neutral { 0 } else { b.shown() };
@@ -611,15 +672,18 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     CAR_TOP.store((redline * RPM).max(0.0).to_bits(), Relaxed);
     CAR_GEAR.store(gear, Relaxed);
     if LOGGED_GEAR.swap(gear, Relaxed) != gear {
-        log::line(format!("gear {}", gear_name(gear)));
+        queue_log(format!("gear {}", gear_name(gear)));
     }
     if p.refused {
         REFUSED.store(true, Relaxed);
-        log::line("refused: that gear would over-rev");
+        queue_log("refused: that gear would over-rev".to_owned());
     }
-    // Engaged in a gear (forward or reverse), not shifting, drive in: the revs give the road speed.
+    // Engaged in a gear (forward or reverse), not shifting, drive in, numbers that look like an engine: the revs
+    // give the road speed.
+    let now_ratio = ratios.get(b.engaged as usize).copied().unwrap_or(0.0);
+    let engine_ok = redline > idle && idle > 0.0 && revs_now >= 0.0 && revs_now <= 1.5 * redline;
     let in_gear = b.engaged >= b.first || (b.reverse >= 0 && b.engaged == b.reverse);
-    if in_gear && b.engaged == b.wanted && !p.cut {
+    if engine_ok && in_gear && b.engaged == b.wanted && !p.cut {
         let top = ratios.last().copied().unwrap_or(0.0);
         if let Some(f) = speed_fraction(revs_now, redline, now_ratio, top) {
             SPEED.store(f.to_bits(), Relaxed);
@@ -659,9 +723,16 @@ unsafe extern "C" fn update_returned(_rax: u64, slot: *mut u64) {
         // after the update reads the drive state); the game's own state goes back at the next update's entry.
         if u.cut {
             let own: i32 = rd(u.gb, DRIVE_STATE);
-            let ours = DRIVE.lock().unwrap_or_else(PoisonError::into_inner).returned(u.gb, own, true);
+            let (ours, evicted) = {
+                let mut cut = DRIVE.lock().unwrap_or_else(PoisonError::into_inner);
+                (cut.returned(u.gb, own, true), std::mem::take(&mut cut.evicted))
+            };
             if let Some(state) = ours {
                 wr(u.gb, DRIVE_STATE, state);
+            }
+            static EVICTION_LOGGED: AtomicBool = AtomicBool::new(false);
+            if evicted && !EVICTION_LOGGED.swap(true, Relaxed) {
+                queue_log("drive state: more than 4 gearboxes waiting, the oldest keeps no torque until its next shift".to_owned());
             }
         }
     }
@@ -841,13 +912,14 @@ mod tests {
 
     #[test]
     fn over_rev_hold_goes_neutral_and_flags() {
-        // Engine at 90% of top in 4th; first's ratio is 3x fourth's.
+        // Road speed at 90% of the top of 4th; first's ratio is 3x fourth's.
         let mut b = gearbox();
         b.engaged = 4;
         b.wanted = 4;
         let ratios = [-3.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.7];
-        let redline = 628.3;
-        let revs = |g| revs_share(&ratios, 4, 0.9 * redline, redline, g);
+        // At the top of 4th the speed share is ratio[top] / ratio[4] = 0.7.
+        let speed = 0.9 * 0.7;
+        let revs = |g| revs_at_speed(&ratios, speed, g);
         let mut d = Driver::new();
         d.command(GearCommand::Hold(1), false);
         let p = plan(&b, &mut d, revs);
@@ -874,7 +946,7 @@ mod tests {
         // The gearbox's drive state, the game's own being 1.
         let (gb, other) = (0x7000_0000u64, 0x7000_1000u64);
         let mut state = 1;
-        let mut cut = DriveCut { saved: None };
+        let mut cut = DriveCut::new();
         // After the update returns: 3, no torque.
         if let Some(s) = cut.returned(gb, state, p.cut) {
             state = s;
@@ -914,5 +986,103 @@ mod tests {
         // Not engaged: decays 10% a second from the last value.
         assert!((decayed(0.5, 1000) - 0.45).abs() < 1e-6);
         assert_eq!(decayed(0.5, 0), 0.5);
+    }
+
+    const RATIOS_7: [f32; 7] = [-3.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.7];
+
+    #[test]
+    fn revving_in_neutral_at_a_stop_then_first_is_not_refused() {
+        // Stopped in N after driving in 4th (the box kept on 4th), clutch disengaged, the engine revved high
+        // for a launch: the road speed is ~0, so first is fine whatever the engine does.
+        let mut b = gearbox();
+        b.engaged = 4;
+        b.wanted = 4;
+        let revs = |g| revs_at_speed(&RATIOS_7, 0.0, g);
+        let mut d = Driver::new();
+        d.command(GearCommand::Hold(0), true);
+        assert!(plan(&b, &mut d, revs).neutral);
+        d.command(GearCommand::Hold(1), true);
+        let p = plan(&b, &mut d, revs);
+        assert!(!p.refused && !p.neutral, "{p:?}");
+        assert_eq!(p.limits, Some((1, 1)));
+        assert!(p.cut, "clutch still disengaged");
+    }
+
+    #[test]
+    fn downshift_at_high_road_speed_is_refused() {
+        let mut b = gearbox();
+        b.engaged = 4;
+        b.wanted = 4;
+        // Near the top of 4th: speed share 0.95 * 0.7 / 1.0.
+        let revs = |g| revs_at_speed(&RATIOS_7, 0.95 * 0.7, g);
+        let mut d = Driver::new();
+        d.command(GearCommand::Hold(4), false);
+        assert!(!plan(&b, &mut d, revs).refused);
+        d.command(GearCommand::Hold(1), false);
+        let p = plan(&b, &mut d, revs);
+        assert!(p.refused && p.neutral, "{p:?}");
+        // Third would land at 0.95 * 1.5 = 1.43: refused too; fifth is an upshift: fine.
+        d.command(GearCommand::Hold(3), false);
+        assert!(plan(&b, &mut d, revs).refused);
+        d.command(GearCommand::Hold(5), false);
+        let p = plan(&b, &mut d, revs);
+        assert!(!p.refused && !p.neutral, "{p:?}");
+    }
+
+    #[test]
+    fn no_over_rev_check_again_while_the_gear_stays() {
+        // Down to 3rd at a moderate speed: accepted (0.3 * 1.5 / 0.7 = 0.64).
+        let mut b = gearbox();
+        b.engaged = 4;
+        b.wanted = 4;
+        let mut d = Driver::new();
+        d.command(GearCommand::Hold(3), false);
+        let p = plan(&b, &mut d, |g| revs_at_speed(&RATIOS_7, 0.3, g));
+        assert_eq!(p.limits, Some((3, 3)));
+        // The game's own shift under way (engaged 4, wanted 3) and the estimate jumps (1.35 for 3rd):
+        // the same target is not checked again.
+        b.wanted = 3;
+        for _ in 0..10 {
+            d.command(GearCommand::Hold(3), false);
+            let p = plan(&b, &mut d, |g| revs_at_speed(&RATIOS_7, 0.63, g));
+            assert!(!p.refused && !p.neutral, "{p:?}");
+            assert_eq!(p.limits, Some((3, 3)));
+        }
+    }
+
+    #[test]
+    fn two_gearboxes_cut_in_turn_are_both_restored() {
+        let (a, b) = (0x7000_0000u64, 0x7000_1000u64);
+        let mut cut = DriveCut::new();
+        // The player's car changes from A to B while the drive is cut: A's state must not be lost.
+        assert_eq!(cut.returned(a, 1, true), Some(DRIVE_NONE));
+        assert_eq!(cut.returned(b, 4, true), Some(DRIVE_NONE));
+        assert_eq!(cut.entered(b), Some(4));
+        assert_eq!(cut.entered(a), Some(1));
+        assert_eq!((cut.entered(a), cut.entered(b)), (None, None));
+        // Full: the oldest is dropped (flagged for the log), the newest kept.
+        for gb in 1..=5u64 {
+            cut.returned(gb * 0x1000, gb as i32 % 5, true);
+        }
+        assert!(cut.evicted);
+        assert_eq!(cut.entered(0x1000), None, "the oldest was dropped");
+        assert_eq!(cut.entered(0x5000), Some(0));
+        assert_eq!(cut.entered(0x2000), Some(2));
+    }
+
+    #[test]
+    fn game_thread_log_lines_are_queued_for_the_runtime() {
+        queue_log("gear 3".to_owned());
+        queue_log("refused: that gear would over-rev".to_owned());
+        let mut got = Vec::new();
+        drain_log(|l| got.push(l.to_owned()));
+        assert_eq!(got, ["gear 3", "refused: that gear would over-rev"]);
+        drain_log(|_| panic!("drained already"));
+        for i in 0..LOG_QUEUE_MAX + 10 {
+            queue_log(i.to_string());
+        }
+        let mut n = 0;
+        drain_log(|_| n += 1);
+        assert_eq!(n, LOG_QUEUE_MAX, "bounded");
     }
 }
