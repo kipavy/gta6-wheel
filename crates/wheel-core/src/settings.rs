@@ -1,5 +1,366 @@
-//! Ini settings (tests first).
+//! Ini settings: parsing with defaults and warnings, default ini text, live-reload watcher.
+use crate::log;
 use crate::types::GearMode;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    X,
+    Y,
+    Z,
+    Rx,
+    Ry,
+    Rz,
+    Slider0,
+    Slider1,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AxisMap {
+    pub axis: Axis,
+    pub invert: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub device: String,
+    pub wheel_range_deg: f32,
+    pub steer_lock_deg: f32,
+    pub anti_deadzone: f32,
+    pub axis_steer: AxisMap,
+    pub axis_gas: AxisMap,
+    pub axis_brake: AxisMap,
+    pub axis_clutch: AxisMap,
+    pub pedal_deadzone: f32,
+    pub clutch_threshold: f32,
+    /// Buttons for R,1..6; 0 = none.
+    pub shifter: [u8; 7],
+    pub paddle_up: u8,
+    pub paddle_down: u8,
+    pub mode_combo: Vec<u8>,
+    pub default_mode: GearMode,
+    pub require_clutch: bool,
+    /// Wheel button -> XInput bit.
+    pub buttons: Vec<(u8, u16)>,
+    pub ffb: bool,
+    pub spring: u32,
+    pub spring_speed: u32,
+    pub damper: u32,
+    pub rumble: u32,
+    pub probe: bool,
+    pub probe_env: bool,
+    pub fake_wheel: bool,
+}
+
+const fn am(axis: Axis) -> AxisMap {
+    AxisMap { axis, invert: false }
+}
+
+/// Built-in defaults; must stay in sync with `DEFAULT_INI` (a test checks it).
+fn builtin() -> Settings {
+    Settings {
+        device: String::new(),
+        wheel_range_deg: 900.0,
+        steer_lock_deg: 225.0,
+        anti_deadzone: 0.20,
+        axis_steer: am(Axis::X),
+        axis_gas: am(Axis::Y),
+        axis_brake: am(Axis::Rz),
+        axis_clutch: am(Axis::Slider0),
+        pedal_deadzone: 0.03,
+        clutch_threshold: 0.6,
+        shifter: [0; 7],
+        paddle_up: 0,
+        paddle_down: 0,
+        mode_combo: Vec::new(),
+        default_mode: GearMode::HPattern,
+        require_clutch: false,
+        buttons: Vec::new(),
+        ffb: true,
+        spring: 30,
+        spring_speed: 40,
+        damper: 15,
+        rumble: 50,
+        probe: false,
+        probe_env: false,
+        fake_wheel: false,
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings::parse(Settings::DEFAULT_INI).0
+    }
+}
+
+fn parse_axis(v: &str) -> Result<AxisMap, String> {
+    let (name, invert) = match v.strip_suffix('-') {
+        Some(n) => (n.trim(), true),
+        None => (v, false),
+    };
+    let axis = match name.to_ascii_lowercase().as_str() {
+        "x" => Axis::X,
+        "y" => Axis::Y,
+        "z" => Axis::Z,
+        "rx" => Axis::Rx,
+        "ry" => Axis::Ry,
+        "rz" => Axis::Rz,
+        "slider0" => Axis::Slider0,
+        "slider1" => Axis::Slider1,
+        "none" => Axis::None,
+        _ => return Err("expected X, Y, Z, Rx, Ry, Rz, Slider0, Slider1 or None (trailing - to invert)".into()),
+    };
+    Ok(AxisMap { axis, invert })
+}
+
+fn parse_f32(v: &str, lo: f32, hi: f32) -> Result<f32, String> {
+    match v.parse::<f32>() {
+        Ok(f) if (lo..=hi).contains(&f) => Ok(f),
+        _ => Err(format!("expected a number between {lo} and {hi}")),
+    }
+}
+
+fn parse_pct(v: &str) -> Result<u32, String> {
+    match v.parse::<u32>() {
+        Ok(n) if n <= 100 => Ok(n),
+        _ => Err("expected an integer between 0 and 100".into()),
+    }
+}
+
+fn parse_bool(v: &str) -> Result<bool, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err("expected 0 or 1".into()),
+    }
+}
+
+fn parse_u8(v: &str) -> Result<u8, String> {
+    v.parse::<u8>().map_err(|_| "expected a button number (0..255)".to_string())
+}
+
+fn parse_u8_list(v: &str) -> Result<Vec<u8>, String> {
+    if v.is_empty() {
+        return Ok(Vec::new());
+    }
+    v.split(',').map(|p| parse_u8(p.trim())).collect()
+}
+
+fn parse_mode(v: &str) -> Result<GearMode, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "automatic" => Ok(GearMode::Automatic),
+        "sequential" => Ok(GearMode::Sequential),
+        "hpattern" => Ok(GearMode::HPattern),
+        _ => Err("expected automatic, sequential or hpattern".into()),
+    }
+}
+
+fn xinput_bit(name: &str) -> Option<u16> {
+    Some(match name.to_ascii_uppercase().as_str() {
+        "A" => 0x1000,
+        "B" => 0x2000,
+        "X" => 0x4000,
+        "Y" => 0x8000,
+        "LB" => 0x0100,
+        "RB" => 0x0200,
+        "L3" => 0x0040,
+        "R3" => 0x0080,
+        "UP" => 0x0001,
+        "DOWN" => 0x0002,
+        "LEFT" => 0x0004,
+        "RIGHT" => 0x0008,
+        "MENU" => 0x0010,
+        "VIEW" => 0x0020,
+        _ => return None,
+    })
+}
+
+fn parse_buttons(v: &str) -> Result<Vec<(u8, u16)>, String> {
+    if v.is_empty() {
+        return Ok(Vec::new());
+    }
+    v.split(',')
+        .map(|p| {
+            let (n, name) = p.split_once('=').ok_or("expected n=NAME pairs, e.g. 1=A,2=B")?;
+            let n = parse_u8(n.trim())?;
+            let bit = xinput_bit(name.trim()).ok_or_else(|| format!("unknown button name '{}'", name.trim()))?;
+            Ok((n, bit))
+        })
+        .collect()
+}
+
+fn parse_shifter(v: &str) -> Result<[u8; 7], String> {
+    let list = parse_u8_list(v)?;
+    <[u8; 7]>::try_from(list).map_err(|_| "expected 7 comma-separated button numbers (R,1..6)".to_string())
+}
+
+fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
+    match key {
+        "device" => s.device = v.to_string(),
+        "wheel_range_deg" => s.wheel_range_deg = parse_f32(v, 90.0, 2520.0)?,
+        "steer_lock_deg" => s.steer_lock_deg = parse_f32(v, 10.0, 1260.0)?,
+        "anti_deadzone" => s.anti_deadzone = parse_f32(v, 0.0, 0.6)?,
+        "steer" => s.axis_steer = parse_axis(v)?,
+        "gas" => s.axis_gas = parse_axis(v)?,
+        "brake" => s.axis_brake = parse_axis(v)?,
+        "clutch" => s.axis_clutch = parse_axis(v)?,
+        "pedal_deadzone" => s.pedal_deadzone = parse_f32(v, 0.0, 0.3)?,
+        "clutch_threshold" => s.clutch_threshold = parse_f32(v, 0.1, 0.95)?,
+        "shifter" => s.shifter = parse_shifter(v)?,
+        "paddle_up" => s.paddle_up = parse_u8(v)?,
+        "paddle_down" => s.paddle_down = parse_u8(v)?,
+        "mode_combo" => s.mode_combo = parse_u8_list(v)?,
+        "default_mode" => s.default_mode = parse_mode(v)?,
+        "require_clutch" => s.require_clutch = parse_bool(v)?,
+        "buttons" => s.buttons = parse_buttons(v)?,
+        "ffb" => s.ffb = parse_bool(v)?,
+        "spring" => s.spring = parse_pct(v)?,
+        "spring_speed" => s.spring_speed = parse_pct(v)?,
+        "damper" => s.damper = parse_pct(v)?,
+        "rumble" => s.rumble = parse_pct(v)?,
+        "probe" => s.probe = parse_bool(v)?,
+        "probe_env" => s.probe_env = parse_bool(v)?,
+        "fake_wheel" => s.fake_wheel = parse_bool(v)?,
+        _ => return Err("unknown key".into()),
+    }
+    Ok(())
+}
+
+impl Settings {
+    /// Parse ini text. Bad lines/values keep the default and produce one warning each.
+    pub fn parse(text: &str) -> (Settings, Vec<String>) {
+        let mut s = builtin();
+        let mut warnings = Vec::new();
+        for (i, raw) in text.lines().enumerate() {
+            let l = raw.trim().trim_start_matches('\u{feff}');
+            if l.is_empty() || l.starts_with('#') || l.starts_with(';') || (l.starts_with('[') && l.ends_with(']')) {
+                continue;
+            }
+            let n = i + 1;
+            let Some((k, v)) = l.split_once('=') else {
+                warnings.push(format!("ini line {n}: not 'key = value': {l}"));
+                continue;
+            };
+            let key = k.trim().to_ascii_lowercase();
+            if let Err(e) = apply(&mut s, &key, v.trim()) {
+                warnings.push(format!("ini line {n}: {key} = {}: {e} (keeping default)", v.trim()));
+            }
+        }
+        (s, warnings)
+    }
+
+    pub const DEFAULT_INI: &'static str = "\
+# GTA VI wheel mod settings. Changes apply live (checked every 500 ms).
+# Invalid values keep the default and are reported in gta6_wheel.log.
+
+[wheel]
+# Device name (substring); empty = first force-feedback device that is not an Xbox pad.
+device =
+wheel_range_deg = 900
+steer_lock_deg = 225
+# 0..0.6 : skips the game's steering dead zone
+anti_deadzone = 0.20
+
+[pedals]
+# Axes: X Y Z Rx Ry Rz Slider0 Slider1 None; trailing - inverts (e.g. Rz-)
+steer = X
+gas = Y
+brake = Rz
+clutch = Slider0
+# 0..0.3
+pedal_deadzone = 0.03
+# 0.1..0.95
+clutch_threshold = 0.6
+
+[gearbox]
+# Wheel buttons for R,1,2,3,4,5,6 (0 = none)
+shifter = 0,0,0,0,0,0,0
+paddle_up = 0
+paddle_down = 0
+# Buttons pressed together to cycle gear mode (empty = off)
+mode_combo =
+# automatic | sequential | hpattern
+default_mode = hpattern
+require_clutch = 0
+
+[buttons]
+# Wheel button -> pad button, e.g. 1=A,2=B (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW)
+buttons =
+
+[ffb]
+ffb = 1
+# 0..100
+spring = 30
+spring_speed = 40
+damper = 15
+rumble = 50
+
+[debug]
+probe = 0
+probe_env = 0
+fake_wheel = 0
+";
+}
+
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Watches the ini file and re-parses it when its modified time changes.
+pub struct Watcher {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    last_check: Instant,
+}
+
+impl Watcher {
+    /// Load settings, writing `DEFAULT_INI` first if the file is missing.
+    pub fn new(path: PathBuf) -> (Watcher, Settings) {
+        if !path.exists() {
+            match std::fs::write(&path, Settings::DEFAULT_INI) {
+                Ok(()) => log::line(format_args!("wrote default settings to {}", path.display())),
+                Err(e) => log::line(format_args!("cannot write {}: {e}", path.display())),
+            }
+        }
+        let mut w = Watcher { path, mtime: None, last_check: Instant::now() };
+        let s = w.load().unwrap_or_default();
+        (w, s)
+    }
+
+    fn load(&mut self) -> Option<Settings> {
+        self.mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                let (s, warnings) = Settings::parse(&text);
+                for w in warnings {
+                    log::line(format_args!("settings: {w}"));
+                }
+                Some(s)
+            }
+            Err(e) => {
+                log::line(format_args!("settings: cannot read {}: {e} (using defaults)", self.path.display()));
+                None
+            }
+        }
+    }
+
+    /// Returns new settings if the file changed since the last load; checks at most every 500 ms.
+    pub fn poll(&mut self) -> Option<Settings> {
+        if self.last_check.elapsed() < POLL_INTERVAL {
+            return None;
+        }
+        self.last_check = Instant::now();
+        let m = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok()?;
+        if Some(m) == self.mtime {
+            return None;
+        }
+        let s = self.load();
+        if s.is_some() {
+            log::line("settings reloaded");
+        }
+        s
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -56,5 +417,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(600));
         assert!(w.poll().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_matches_default_ini() {
+        assert_eq!(builtin(), Settings::default());
+        assert_eq!(builtin(), Settings::parse("").0);
     }
 }
