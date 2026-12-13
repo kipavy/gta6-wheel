@@ -1,6 +1,8 @@
 //! VODKA mod entry point: a DLL loaded from VODKA's `mods\` folder.
 
+mod fakewheel;
 pub mod probe;
+mod xinput_hook;
 
 use core::ffi::c_void;
 use std::path::PathBuf;

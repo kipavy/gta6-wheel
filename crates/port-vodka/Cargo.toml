@@ -8,6 +8,9 @@ license.workspace = true
 name = "gta6_wheel"
 crate-type = ["cdylib"]
 
+[dependencies]
+wheel-core = { path = "../wheel-core" }
+game-gta6-xbox-1021 = { path = "../game-gta6-xbox-1021" }
 
 [dependencies.windows-sys]
 version = "0.59"
