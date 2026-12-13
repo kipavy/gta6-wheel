@@ -1,6 +1,6 @@
 //! DirectInput wheel: device discovery, polling, force-feedback effects, probe logging.
 //!
-//! `pick` and `probe_diff` are pure and platform-independent; the device itself
+//! `pick`, `choose` and `Probe` are pure and platform-independent; the device itself
 //! (`Wheel`) only exists on Windows.
 
 use crate::types::RawWheel;
@@ -33,10 +33,7 @@ fn parse_vidpid(s: &str) -> Option<(u16, u16)> {
 pub fn pick(devs: &[Dev], wanted: &str) -> Option<usize> {
     let wanted = wanted.trim();
     if wanted.is_empty() {
-        return devs.iter().position(|d| {
-            let n = d.name.to_lowercase();
-            d.ffb && !n.contains("xbox") && !n.contains("xinput")
-        });
+        return devs.iter().position(|d| d.ffb && !is_xbox_pad(&d.name));
     }
     if let Some(id) = parse_vidpid(wanted) {
         return devs.iter().position(|d| d.vidpid == id);
@@ -58,8 +55,19 @@ pub enum Choice {
 
 /// The device discovery opens: [`pick`]'s, else with `probe` on the first non-Xbox, non-XInput controller.
 pub fn choose(devs: &[Dev], wanted: &str, probe: bool) -> Option<Choice> {
-    let _ = probe;
-    pick(devs, wanted).map(Choice::Wheel)
+    if let Some(i) = pick(devs, wanted) {
+        return Some(Choice::Wheel(i));
+    }
+    if !probe {
+        return None;
+    }
+    devs.iter().position(|d| !is_xbox_pad(&d.name)).map(Choice::ProbeOnly)
+}
+
+/// An Xbox / XInput pad, by its product name (case-insensitive).
+fn is_xbox_pad(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains("xbox") || n.contains("xinput")
 }
 
 const AXIS_NAMES: [&str; 8] = ["X", "Y", "Z", "Rx", "Ry", "Rz", "Slider0", "Slider1"];
@@ -68,14 +76,8 @@ fn pov_text(p: Option<u16>) -> String {
     p.map_or_else(|| "centre".to_owned(), |v| v.to_string())
 }
 
-/// One `probe:` line per axis, button or hat that differs between `a` and `b`.
-pub fn probe_diff(a: &RawWheel, b: &RawWheel) -> Vec<String> {
-    let mut out = Vec::new();
-    for (i, (x, y)) in a.axes.iter().zip(b.axes.iter()).enumerate() {
-        if x != y {
-            out.push(format!("axis {i} {}: {x} -> {y}", AXIS_NAMES[i]));
-        }
-    }
+/// One line per button or hat that differs between `a` and `b`.
+fn buttons_diff(a: &RawWheel, b: &RawWheel, out: &mut Vec<String>) {
     let changed = a.buttons ^ b.buttons;
     for bit in 0..128u32 {
         if (changed >> bit) & 1 != 0 {
@@ -86,11 +88,9 @@ pub fn probe_diff(a: &RawWheel, b: &RawWheel) -> Vec<String> {
     if a.pov != b.pov {
         out.push(format!("pov: {} -> {}", pov_text(a.pov), pov_text(b.pov)));
     }
-    out
 }
 
 /// Full state, for the first probe line after opening.
-#[cfg(windows)]
 fn probe_state(r: &RawWheel) -> String {
     format!("axes {:?} buttons {:#x} pov {}", r.axes, r.buttons, pov_text(r.pov))
 }
@@ -119,13 +119,52 @@ impl Probe {
     /// [`PROBE_AXIS_STEP`] from its last logged value, each button and hat change, and every [`PROBE_SUMMARY_MS`]
     /// one summary line per axis.
     pub fn update(&mut self, raw: &RawWheel, now_ms: u64) -> Vec<String> {
-        let _ = (raw, now_ms);
-        Vec::new()
+        let Some(prev) = self.prev.replace(*raw) else {
+            self.logged = raw.axes;
+            self.rest = raw.axes;
+            self.min = raw.axes;
+            self.max = raw.axes;
+            self.next_summary_ms = now_ms.saturating_add(PROBE_SUMMARY_MS);
+            return vec![probe_state(raw)];
+        };
+        let mut out = Vec::new();
+        for (i, &y) in raw.axes.iter().enumerate() {
+            self.min[i] = self.min[i].min(y);
+            self.max[i] = self.max[i].max(y);
+            let x = self.logged[i];
+            if (i64::from(y) - i64::from(x)).abs() > PROBE_AXIS_STEP {
+                out.push(format!("axis {i} {}: {x} -> {y}", AXIS_NAMES[i]));
+                self.logged[i] = y;
+            }
+        }
+        buttons_diff(&prev, raw, &mut out);
+        if now_ms >= self.next_summary_ms {
+            out.extend(self.summary());
+            self.next_summary_ms = now_ms.saturating_add(PROBE_SUMMARY_MS);
+        }
+        out
+    }
+
+    /// One line per axis: its first value read (rest) and the extremes seen.
+    fn summary(&self) -> Vec<String> {
+        (0..8)
+            .map(|i| {
+                format!(
+                    "axis {i} {} summary: rest {} min {} max {}",
+                    AXIS_NAMES[i], self.rest[i], self.min[i], self.max[i]
+                )
+            })
+            .collect()
     }
 
     /// Probing ends (turned off, device gone): the summary lines if anything was read, then from scratch.
     pub fn finish(&mut self) -> Vec<String> {
-        Vec::new()
+        if self.prev.is_none() {
+            return Vec::new();
+        }
+        let out = self.summary();
+        *self = Probe::default();
+        out
     }
 
     /// Something has been read since the start (or the last [`Probe::finish`]).
@@ -139,7 +178,8 @@ pub use win::{Wheel, HWND};
 
 #[cfg(windows)]
 mod win {
-    use super::{pick, probe_diff, probe_state, Dev};
+    use super::{choose, Choice, Dev, Probe};
+    use crate::ffb::{shake_period, Paced, DEFAULT_SHAKE_PERIOD_US};
     use crate::log;
     use crate::settings::{Axis, Settings};
     use crate::types::{Effects, RawWheel};
@@ -154,7 +194,7 @@ mod win {
         DIEDFL_FORCEFEEDBACK, DIEFFECT, DIEFF_CARTESIAN, DIEFF_OBJECTOFFSETS, DIENUM_CONTINUE, DIEP_TYPESPECIFICPARAMS,
         DIERR_INPUTLOST, DIERR_NOTACQUIRED, DIERR_UNPLUGGED, DIJOYSTATE2, DIOBJECTDATAFORMAT, DIPERIODIC,
         DIPH_BYOFFSET, DIPH_DEVICE, DIPROPAUTOCENTER_OFF, DIPROPDWORD, DIPROPHEADER, DIPROPRANGE, DISCL_BACKGROUND,
-        DISCL_EXCLUSIVE, DISCL_FOREGROUND, GUID_Damper, GUID_POV, GUID_RxAxis, GUID_RyAxis, GUID_RzAxis, GUID_Sine,
+        DISCL_EXCLUSIVE, DISCL_FOREGROUND, DISCL_NONEXCLUSIVE, GUID_Damper, GUID_POV, GUID_RxAxis, GUID_RyAxis, GUID_RzAxis, GUID_Sine,
         GUID_Slider, GUID_Spring, GUID_XAxis, GUID_YAxis, GUID_ZAxis,
     };
     pub use windows::Win32::Foundation::HWND;
@@ -369,8 +409,15 @@ mod win {
         spring: Option<IDirectInputEffect>,
         damper: Option<IDirectInputEffect>,
         shake: Option<IDirectInputEffect>,
-        /// Last values sent; `None` forces a full resend.
-        applied: Option<Effects>,
+        /// Per effect: the value last accepted and when it was last sent (each one paced on its own, so a refused
+        /// effect does not make the others resend).
+        spring_sent: Paced<(i32, u32)>,
+        damper_sent: Paced<i32>,
+        shake_sent: Paced<(u32, u32)>,
+        /// The last sine period sent: kept while the magnitude is 0.
+        shake_period: u32,
+        /// Time origin of the pacing.
+        epoch: Instant,
     }
 
     impl Fx {
@@ -383,7 +430,9 @@ mod win {
                 // SAFETY: an effect of our device, which has just been acquired.
                 let _ = unsafe { e.Start(1, 0) };
             }
-            self.applied = None;
+            self.spring_sent.reset();
+            self.damper_sent.reset();
+            self.shake_sent.reset();
         }
 
         fn stop(&self) {
@@ -409,9 +458,18 @@ mod win {
         let spring = make(&GUID_Spring, "spring", (&mut c as *mut DICONDITION).cast(), size_of::<DICONDITION>());
         let mut c = condition(0, NOMINAL_MAX);
         let damper = make(&GUID_Damper, "damper", (&mut c as *mut DICONDITION).cast(), size_of::<DICONDITION>());
-        let mut p = periodic(0, 60_000);
+        let mut p = periodic(0, DEFAULT_SHAKE_PERIOD_US);
         let shake = make(&GUID_Sine, "sine", (&mut p as *mut DIPERIODIC).cast(), size_of::<DIPERIODIC>());
-        Fx { spring, damper, shake, applied: None }
+        Fx {
+            spring,
+            damper,
+            shake,
+            spring_sent: Paced::default(),
+            damper_sent: Paced::default(),
+            shake_sent: Paced::default(),
+            shake_period: DEFAULT_SHAKE_PERIOD_US,
+            epoch: Instant::now(),
+        }
     }
 
     /// An opened device. Field order matters: effects are released before the device.
@@ -426,7 +484,13 @@ mod win {
         hwnd: usize,
         acquired: bool,
         failing_since: Option<Instant>,
-        last: Option<RawWheel>,
+        /// The steering axis the effects were created on.
+        steer: Axis,
+        /// Opened by probe mode for input logging only ([`Choice::ProbeOnly`]): never the wheel, no effects.
+        probe_only: bool,
+        /// Probe-mode logging, and its time origin.
+        probe: Probe,
+        epoch: Instant,
         /// Opened with the `DISCL_FOREGROUND` fallback.
         foreground: bool,
         /// Turning autocenter off at open failed.
@@ -448,19 +512,34 @@ mod win {
         unsafe { device.SetProperty(prop(PROP_AUTOCENTER), &mut auto.diph) }
     }
 
-    fn open(di: &IDirectInput8W, found: &Found, hwnd: HWND, s: &Settings) -> windows::core::Result<Open> {
+    /// Open `found`: as the wheel, or (`probe_only`) shared, read-only, for probe logging (no autocenter change, no
+    /// effects).
+    fn open(
+        di: &IDirectInput8W,
+        found: &Found,
+        hwnd: HWND,
+        s: &Settings,
+        probe_only: bool,
+    ) -> windows::core::Result<Open> {
         let mut device = None;
         // SAFETY: the instance GUID of an attached device and a live out pointer.
         unsafe { di.CreateDevice(&found.guid, &mut device, None)? };
         let device: IDirectInputDevice8W = device.ok_or_else(|| Error::from(E_FAIL))?;
         set_format(&device)?;
-        // SAFETY: `hwnd` is the game's top-level window, supplied by the port.
-        let foreground = match unsafe { device.SetCooperativeLevel(hwnd, DISCL_EXCLUSIVE | DISCL_BACKGROUND) } {
-            Ok(()) => false,
-            Err(_) => {
-                // SAFETY: as above.
-                unsafe { device.SetCooperativeLevel(hwnd, DISCL_EXCLUSIVE | DISCL_FOREGROUND)? };
-                true
+        let foreground = if probe_only {
+            // SAFETY: `hwnd` is the game's top-level window, supplied by the port. Shared: the pad keeps working
+            // for whoever else reads it.
+            unsafe { device.SetCooperativeLevel(hwnd, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND)? };
+            false
+        } else {
+            // SAFETY: as above.
+            match unsafe { device.SetCooperativeLevel(hwnd, DISCL_EXCLUSIVE | DISCL_BACKGROUND) } {
+                Ok(()) => false,
+                Err(_) => {
+                    // SAFETY: as above.
+                    unsafe { device.SetCooperativeLevel(hwnd, DISCL_EXCLUSIVE | DISCL_FOREGROUND)? };
+                    true
+                }
             }
         };
         for ofs in axis_offsets() {
@@ -478,11 +557,11 @@ mod win {
             // (DIERR_OBJECTNOTFOUND), which is fine.
             let _ = unsafe { device.SetProperty(prop(PROP_RANGE), &mut r.diph) };
         }
-        let autocenter_err = autocenter_off(&device).err();
+        let autocenter_err = if probe_only { None } else { autocenter_off(&device).err() };
         let mut caps = DIDEVCAPS { dwSize: size_of::<DIDEVCAPS>() as u32, ..Default::default() };
         // SAFETY: a sized DIDEVCAPS of our own.
         unsafe { device.GetCapabilities(&mut caps)? };
-        let fx = if caps.dwFlags & DIDC_FORCEFEEDBACK != 0 {
+        let fx = if !probe_only && caps.dwFlags & DIDC_FORCEFEEDBACK != 0 {
             let idx = match s.axis_steer.axis {
                 Axis::X | Axis::None => 0,
                 Axis::Y => 1,
@@ -519,7 +598,10 @@ mod win {
             hwnd: hwnd.0 as usize,
             acquired: false,
             failing_since: None,
-            last: None,
+            steer: s.axis_steer.axis,
+            probe_only,
+            probe: Probe::default(),
+            epoch: Instant::now(),
             foreground,
             autocenter_err,
         })
@@ -601,8 +683,13 @@ mod win {
         /// wheel, no window, or the game window is not focused (forces then released).
         pub fn poll(&mut self, s: &Settings, hwnd: Option<HWND>, focused: bool) -> Option<RawWheel> {
             if let Some(o) = &self.open {
-                if o.wanted != s.device || hwnd.is_some_and(|h| h.0 as usize != o.hwnd) {
-                    self.drop_device("wheel: device setting or game window changed, looking again", false);
+                // The steering axis too: the effects are created on it.
+                if o.wanted != s.device || o.steer != s.axis_steer.axis || hwnd.is_some_and(|h| h.0 as usize != o.hwnd)
+                {
+                    self.drop_device("wheel: device or steering axis setting or game window changed, looking again", false);
+                    self.next_scan = None;
+                } else if o.probe_only && !s.probe {
+                    self.drop_device("probe: off, input-only device closed", false);
                     self.next_scan = None;
                 }
             }
@@ -657,13 +744,29 @@ mod win {
                 log::line(format!("probe: controllers: [{}]", list.join(", ")));
             }
             self.seen = devs;
-            let Some(i) = pick(&self.seen, &s.device) else {
-                self.note(NO_WHEEL);
-                return;
+            let (i, probe_only) = match choose(&self.seen, &s.device, s.probe) {
+                Some(Choice::Wheel(i)) => (i, false),
+                Some(Choice::ProbeOnly(i)) => (i, true),
+                None => {
+                    self.note(NO_WHEEL);
+                    return;
+                }
             };
-            match open(&di, &found[i], hwnd, s) {
+            match open(&di, &found[i], hwnd, s, probe_only) {
                 Ok(mut o) => {
-                    if self.quiet != Some(o.guid) {
+                    if probe_only {
+                        let (v, p) = found[i].dev.vidpid;
+                        self.note(format!(
+                            "probe: no wheel found ({}), logging the input of {:?} VID_{v:04X}&PID_{p:04X} only: \
+                             not used as the wheel, no forces",
+                            if s.device.trim().is_empty() {
+                                "no controller flagged force feedback by DirectInput"
+                            } else {
+                                "nothing matches the device setting"
+                            },
+                            o.name
+                        ));
+                    } else if self.quiet != Some(o.guid) {
                         self.note(format!("wheel found: {}", o.name));
                         log::line(if o.fx.is_some() { "ffb: on" } else { "ffb: unsupported" });
                         if o.foreground {
@@ -691,8 +794,8 @@ mod win {
                 }
                 o.acquired = true;
                 acquired_now = true;
-                // Some FFB drivers restore autocenter on acquire.
-                if let Err(e) = autocenter_off(&o.device) {
+                // Some FFB drivers restore autocenter on acquire (an input-only probe device is left as it is).
+                if let Err(e) = if o.probe_only { Ok(()) } else { autocenter_off(&o.device) } {
                     self.autocenter_failed(&e);
                 }
                 // Re-borrow: `autocenter_failed` needed `self`.
@@ -714,11 +817,13 @@ mod win {
             }
             let raw = to_raw(&st);
             let recovered = o.failing_since.take().is_some();
-            let prev = o.last.replace(raw);
-            let announce = (self.quiet == Some(o.guid)).then(|| (format!("wheel found: {}", o.name), o.fx.is_some()));
-            if let Some((found, ffb)) = announce {
+            let quiet = self.quiet == Some(o.guid);
+            let announce = (quiet && !o.probe_only).then(|| (format!("wheel found: {}", o.name), o.fx.is_some()));
+            if quiet {
                 // The device lost earlier works again: the lines held back are due now.
                 self.quiet = None;
+            }
+            if let Some((found, ffb)) = announce {
                 self.note(found);
                 log::line(if ffb { "ffb: on" } else { "ffb: unsupported" });
             }
@@ -727,17 +832,19 @@ mod win {
             } else if recovered {
                 self.note("wheel: input back");
             }
-            if s.probe {
-                match prev {
-                    Some(p) => {
-                        for l in probe_diff(&p, &raw) {
-                            log::line(format!("probe: {l}"));
-                        }
-                    }
-                    None => log::line(format!("probe: {}", probe_state(&raw))),
-                }
+            let o = self.open.as_mut()?;
+            let lines = if s.probe {
+                let ms = o.epoch.elapsed().as_millis() as u64;
+                o.probe.update(&raw, ms)
+            } else {
+                // Probe turned off: the last summary.
+                o.probe.finish()
+            };
+            for l in lines {
+                log::line(format!("probe: {l}"));
             }
-            Some(raw)
+            // An input-only probe device is never the wheel.
+            (!o.probe_only).then_some(raw)
         }
 
         /// A failed acquire or read: reacquire next tick, drop the device when unplugged or
@@ -761,6 +868,11 @@ mod win {
         /// same device's found/ffb/lost lines are held back until a read on it succeeds.
         fn drop_device(&mut self, msg: &str, lost: bool) {
             let guid = self.open.as_ref().map(|o| o.guid);
+            if let Some(o) = self.open.as_mut() {
+                for l in o.probe.finish() {
+                    log::line(format!("probe: {l}"));
+                }
+            }
             self.release();
             self.open = None;
             self.next_scan = Some(Instant::now() + RETRY);
@@ -780,30 +892,32 @@ mod win {
                 return;
             }
             let Some(fx) = o.fx.as_mut() else { return };
-            let prev = fx.applied;
+            let now = fx.epoch.elapsed().as_millis() as u64;
             let mut errors: Vec<Error> = Vec::new();
-            let mut send = |r: windows::core::Result<()>| {
-                if let Err(err) = r {
-                    errors.push(err);
-                }
-            };
-            if prev.is_none_or(|p| (p.spring_coeff, p.spring_sat) != (e.spring_coeff, e.spring_sat)) {
-                if let Some(x) = &fx.spring {
-                    send(set_params(x, &mut condition(e.spring_coeff, e.spring_sat)));
-                }
+            // Each effect: sent when its value changed, at most every 20 ms; recorded on its own (a refused one is
+            // retried at that pace without the others being resent).
+            let spring = (e.spring_coeff, e.spring_sat);
+            if let Some(x) = fx.spring.as_ref().filter(|_| fx.spring_sent.due(spring, now)) {
+                let r = set_params(x, &mut condition(spring.0, spring.1));
+                fx.spring_sent.record(spring, r.is_ok(), now);
+                errors.extend(r.err());
             }
-            if prev.is_none_or(|p| p.damper_coeff != e.damper_coeff) {
-                if let Some(x) = &fx.damper {
-                    send(set_params(x, &mut condition(e.damper_coeff, NOMINAL_MAX)));
-                }
+            if let Some(x) = fx.damper.as_ref().filter(|_| fx.damper_sent.due(e.damper_coeff, now)) {
+                let r = set_params(x, &mut condition(e.damper_coeff, NOMINAL_MAX));
+                fx.damper_sent.record(e.damper_coeff, r.is_ok(), now);
+                errors.extend(r.err());
             }
-            if prev.is_none_or(|p| (p.shake_magnitude, p.shake_period_us) != (e.shake_magnitude, e.shake_period_us)) {
-                if let Some(x) = &fx.shake {
-                    send(set_params(x, &mut periodic(e.shake_magnitude, e.shake_period_us)));
+            // Silence keeps the last period: no update for the period alone, never a 0 (1 µs) period.
+            let mut period = fx.shake_period;
+            let shake = (e.shake_magnitude, shake_period(e.shake_magnitude, e.shake_period_us, &mut period));
+            if let Some(x) = fx.shake.as_ref().filter(|_| fx.shake_sent.due(shake, now)) {
+                let r = set_params(x, &mut periodic(shake.0, shake.1));
+                if r.is_ok() {
+                    fx.shake_period = period;
                 }
+                fx.shake_sent.record(shake, r.is_ok(), now);
+                errors.extend(r.err());
             }
-            // Only a fully sent update is recorded; after any failure everything is resent.
-            fx.applied = errors.is_empty().then_some(*e);
             if errors.iter().any(|x| is_lost(x.code())) {
                 // Reacquired (and every value resent) by the next poll.
                 o.acquired = false;
@@ -936,21 +1050,5 @@ mod tests {
         assert!(!p.active());
         assert!(p.finish().is_empty());
         assert!(p.update(&rest(), 12_000)[0].starts_with("axes "), "starts over with the full state");
-    }
-
-    #[test]
-    fn probe_diff_lists_only_changes() {
-        let a = RawWheel { axes: [32768; 8], buttons: 0, pov: None };
-        let mut b = a;
-        b.axes[2] = 1000;
-        b.buttons |= 1 << 4; // button 5
-        let d = probe_diff(&a, &b);
-        assert_eq!(d.len(), 2, "{d:?}");
-        assert!(d[0].contains("Z") && d[0].contains("32768") && d[0].contains("1000"), "{d:?}");
-        assert!(d[1].contains("button 5") && d[1].contains("on"), "{d:?}");
-        assert!(probe_diff(&a, &a).is_empty());
-        let mut c = a;
-        c.pov = Some(9000);
-        assert_eq!(probe_diff(&a, &c).len(), 1);
     }
 }

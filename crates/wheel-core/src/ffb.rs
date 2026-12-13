@@ -12,7 +12,8 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
     let speed = if car.speed_fraction.is_nan() { 0.0 } else { car.speed_fraction.clamp(0.0, 1.0) };
 
     let spring_pct = (s.spring as f32 + s.spring_speed as f32 * speed).clamp(0.0, 100.0);
-    let spring_coeff = ((spring_pct * 100.0).round() as i32).clamp(0, 10_000);
+    // In steps of 1% (100 units): the speed changes every tick, the spring needs no finer steps.
+    let spring_coeff = (spring_pct.round() as i32 * 100).clamp(0, 10_000);
 
     let damper = s.damper.min(100) as i32;
     let damper_coeff = if speed <= 0.5 { damper * 100 } else { damper * 50 };
@@ -68,13 +69,13 @@ impl<T: PartialEq + Copy> Paced<T> {
     /// Whether `v` is to be sent at `now_ms`: it differs from the value applied, and the last send is at least
     /// [`MIN_UPDATE_MS`] old.
     pub fn due(&self, v: T, now_ms: u64) -> bool {
-        let _ = (v, now_ms);
-        true
+        self.applied != Some(v) && self.sent_ms.is_none_or(|t| now_ms.saturating_sub(t) >= MIN_UPDATE_MS)
     }
 
     /// `v` was sent at `now_ms`; `ok`: the device accepted it (a refusal is sent again, at the same pace).
     pub fn record(&mut self, v: T, ok: bool, now_ms: u64) {
-        let _ = (v, ok, now_ms);
+        self.applied = ok.then_some(v);
+        self.sent_ms = Some(now_ms);
     }
 
     /// Everything to be sent again (effects restarted).
@@ -86,7 +87,13 @@ impl<T: PartialEq + Copy> Paced<T> {
 /// The sine period to send: with a zero magnitude (or no period) the last one sent (`last`, at first
 /// [`DEFAULT_SHAKE_PERIOD_US`]), so silence is never a period change nor a 1 µs period.
 pub fn shake_period(magnitude: u32, period_us: u32, last: &mut u32) -> u32 {
-    let _ = (magnitude, last);
+    if magnitude == 0 || period_us == 0 {
+        if *last == 0 {
+            *last = DEFAULT_SHAKE_PERIOD_US;
+        }
+        return *last;
+    }
+    *last = period_us;
     period_us
 }
 
