@@ -1,6 +1,6 @@
 # GTA VI wheel mod: design
 
-Date: 2026-12-13. Status: draft for approval.
+Date: 2026-12-13. Status: approved by Killian 2026-12-13.
 
 ## Intent
 
@@ -33,7 +33,10 @@ recommends it to his brother if it does. "Native" means, in order of weight:
 - Online play (story mode only; never load in any online context).
 - Other wheels as a tested target (keep axis/button mapping configurable so they can work, but only the V99 is
   tuned).
-- In-game settings menu (ini + live reload is enough for now).
+- Any settings UI for now: the ini + live reload is the only way to configure, until the mod works well (Killian,
+  2026-12-13). Later candidates: a separate settings window with live axes/FFB display, then maybe an in-game overlay
+  (risky with VODKA's D3D12 + DLSS frame generation). Keep settings and live data behind a clean interface so a UI
+  can be added without touching the core.
 - Support for ports other than VODKA in the first release (the layering only keeps the door open).
 
 ## Anti-goals (it fails even if it "works")
