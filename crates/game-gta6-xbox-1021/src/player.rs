@@ -587,7 +587,13 @@ pub(crate) fn start(base: usize) {
             // destroyed reads as none at once, never as a stale gearbox).
             let (veh, handle) = wheel_vehicle_and_handle();
             let mem = Mem(&read_guarded);
-            let (gearbox, electric, line) = link.feed(veh, handle, || drivetrain_of(&mem, base as u64, veh, handle));
+            // A link kept while the walk fails is re-checked by its gearbox's handling pointer (one guarded read).
+            let (gearbox, electric, line) = link.feed(
+                veh,
+                handle,
+                || drivetrain_of(&mem, base as u64, veh, handle),
+                |gb| mem.u64(gb + GB_HANDLING),
+            );
             LINK_ELECTRIC.store(electric, SeqCst);
             // Its handling pointer before the gearbox: a hook that loads the new gearbox sees the new handling.
             PLAYER_HANDLING.store(link.handling, SeqCst);
@@ -813,6 +819,7 @@ impl LinkTrack {
         vehicle: u64,
         handle: u32,
         look: impl FnOnce() -> Result<Drivetrain, LinkMiss>,
+        _handling_of: impl FnOnce(u64) -> Option<u64>,
     ) -> (u64, bool, Option<String>) {
         if (vehicle, handle) != (self.vehicle, self.handle) {
             *self = LinkTrack { vehicle, handle, ..LinkTrack::default() };
@@ -2076,38 +2083,91 @@ mod tests {
     #[test]
     fn the_link_is_told_once_per_vehicle_and_its_loss_falls_back() {
         let mut t = LinkTrack::default();
-        let (g, e, line) = t.feed(VEH, VEH_HANDLE, || dt(GB, false));
+        let (g, e, line) = t.feed(VEH, VEH_HANDLE, || dt(GB, false), |_| None);
         assert_eq!((g, e, t.handling), (GB, false, GB_HANDLING_PTR));
         let line = line.expect("told");
         let head = format!("link: vehicle {VEH:#x} handle {VEH_HANDLE:#x} → drivetrain {SIM:#x} gearbox {GB:#x} (exact)");
         assert!(line.starts_with(&head), "{line}");
-        assert_eq!(t.feed(VEH, VEH_HANDLE, || dt(GB, false)), (GB, false, None), "told once");
+        assert_eq!(t.feed(VEH, VEH_HANDLE, || dt(GB, false), |_| None), (GB, false, None), "told once");
         // A failed walk: nothing published at once (never a stale gearbox), told once.
-        let (g, _, lost) = t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)));
+        let (g, _, lost) = t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), |_| None);
         assert_eq!((g, t.handling), (0, 0));
         assert!(lost.as_ref().is_some_and(|l| l.contains("drivetrain 0x0") && l.contains("finder")), "{lost:?}");
-        assert_eq!(t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0))), (0, false, None));
+        assert_eq!(t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), |_| None), (0, false, None));
         // Back with the same gearbox: published, not told again.
-        assert_eq!(t.feed(VEH, VEH_HANDLE, || dt(GB, false)), (GB, false, None));
+        assert_eq!(t.feed(VEH, VEH_HANDLE, || dt(GB, false), |_| None), (GB, false, None));
         // A new drivetrain for the same vehicle: told.
-        let (g, _, line) = t.feed(VEH, VEH_HANDLE, || dt(GB + 0x1000, false));
+        let (g, _, line) = t.feed(VEH, VEH_HANDLE, || dt(GB + 0x1000, false), |_| None);
         assert_eq!(g, GB + 0x1000);
         assert!(line.is_some());
         // Off the driver's seat: nothing, and the walk is not even tried.
-        assert_eq!(t.feed(0, 0, || panic!("not walked")), (0, false, None));
+        assert_eq!(t.feed(0, 0, || panic!("not walked"), |_| None), (0, false, None));
         // A vehicle with no link: told once, with the reason, falling back to the finder.
         let h2 = VEH_HANDLE + 0x2_0000;
-        let (g, _, none) = t.feed(VEH, h2, || Err(LinkMiss::Owner(0x1234)));
+        let (g, _, none) = t.feed(VEH, h2, || Err(LinkMiss::Owner(0x1234)), |_| None);
         assert_eq!(g, 0);
         assert_eq!(
             none.as_deref(),
             Some("link: none for this vehicle (component 0x32 belongs to 0x1234); falling back to the throttle finder")
         );
-        assert_eq!(t.feed(VEH, h2, || Err(LinkMiss::Owner(0x1234))), (0, false, None));
+        assert_eq!(t.feed(VEH, h2, || Err(LinkMiss::Owner(0x1234)), |_| None), (0, false, None));
         // A gearless car: published, flagged, said at once.
         let mut t = LinkTrack::default();
-        let (g, e, line) = t.feed(VEH, VEH_HANDLE, || dt(GB, true));
+        let (g, e, line) = t.feed(VEH, VEH_HANDLE, || dt(GB, true), |_| None);
         assert_eq!((g, e), (GB, true));
         assert!(line.is_some_and(|l| l.contains("electric (no gearbox)")));
+    }
+
+    #[test]
+    fn a_link_is_kept_while_its_drivetrain_pointer_is_cleared_and_the_handling_matches() {
+        // Run 6: S (component 0x32 + 0xc0) read null 0.45 s after getting in while the same gearbox kept updating.
+        let same = |gb: u64| {
+            assert_eq!(gb, GB, "the kept gearbox's handling is read");
+            Some(GB_HANDLING_PTR)
+        };
+        let mut t = LinkTrack::default();
+        assert_eq!(t.feed(VEH, VEH_HANDLE, || dt(GB, false), |_| None).0, GB);
+        let (g, e, line) = t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), same);
+        assert_eq!((g, e, t.handling), (GB, false, GB_HANDLING_PTR), "kept");
+        assert_eq!(
+            line.as_deref(),
+            Some(format!("link: drivetrain pointer cleared, keeping gearbox {GB:#x} (handling still matches)").as_str())
+        );
+        // Kept poll after poll (a parked car), told once.
+        for _ in 0..100 {
+            assert_eq!(t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), same), (GB, false, None));
+        }
+        // The walk back with the same gearbox: silent.
+        assert_eq!(t.feed(VEH, VEH_HANDLE, || dt(GB, false), |_| None), (GB, false, None));
+        // The walk now yields another gearbox for the same vehicle: switched, told.
+        let g2 = GB + 0x1000;
+        let (g, _, line) = t.feed(VEH, VEH_HANDLE, || dt(g2, false), |_| None);
+        assert_eq!(g, g2);
+        assert!(line.as_deref().is_some_and(|l| l.contains(&format!("{g2:#x}"))), "{line:?}");
+        let (g, _, _) = t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), |gb| (gb == g2).then_some(GB_HANDLING_PTR));
+        assert_eq!(g, g2, "the new one is the one kept");
+        // The handling no longer matches (the gearbox freed and reused): dropped at once, told, never kept again.
+        let (g, _, line) = t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), |_| Some(GB_HANDLING_PTR + 0x40));
+        assert_eq!((g, t.handling), (0, 0));
+        assert!(line.as_deref().is_some_and(|l| l.contains("handling")), "{line:?}");
+        assert_eq!(t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), |_| panic!("nothing kept")), (0, false, None));
+        // Unreadable handling: dropped too.
+        let mut t = LinkTrack::default();
+        t.feed(VEH, VEH_HANDLE, || dt(GB, false), |_| None);
+        assert_eq!(t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), |_| None).0, 0);
+        // Another handle (another vehicle at that address) or off the seat: nothing kept across.
+        let mut t = LinkTrack::default();
+        t.feed(VEH, VEH_HANDLE, || dt(GB, false), |_| None);
+        let other = VEH_HANDLE + 0x2_0000;
+        assert_eq!(t.feed(VEH, other, || Err(LinkMiss::Sim(0)), |_| panic!("not kept across vehicles")).0, 0);
+        let mut t = LinkTrack::default();
+        t.feed(VEH, VEH_HANDLE, || dt(GB, false), |_| None);
+        assert_eq!(t.feed(0, 0, || panic!("not walked"), |_| panic!("not read")), (0, false, None));
+        assert_eq!(t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), |_| panic!("not kept after leaving")).0, 0);
+        // A gearless link is kept too (flag included).
+        let mut t = LinkTrack::default();
+        t.feed(VEH, VEH_HANDLE, || dt(GB, true), |_| None);
+        let (g, e, _) = t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), same);
+        assert_eq!((g, e), (GB, true));
     }
 }

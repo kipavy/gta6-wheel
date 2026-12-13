@@ -1269,14 +1269,19 @@ mod tests {
             assert!(out.lines[0].starts_with("autotest: refused: "), "{:?}", out.lines);
             assert!(out.lines[0].contains(why), "{:?} should say {why}", out.lines);
         };
-        refused(None, s, wheel(0.0), None, "not in a vehicle");
+        refused(None, s, wheel(0.0), None, "not driving a car (on foot)");
         let mut v = car();
         if let Some(v) = v.as_mut() {
             v.driver = false;
         }
-        refused(v, s, wheel(0.0), None, "not in the driver's seat");
+        refused(v, s, wheel(0.0), None, "not driving a car (passenger of a Car)");
         let quad = Some(PlayerVehicle { ptr: VEH, handle: 7, driver: true, kind: VehicleKind::Quad });
-        refused(quad, s, wheel(0.0), None, "a Quad, not a car");
+        refused(quad, s, wheel(0.0), None, "not driving a car (Quad)");
+        let bike = Some(PlayerVehicle { ptr: VEH, handle: 7, driver: true, kind: VehicleKind::Bike });
+        refused(bike, s, wheel(0.0), None, "not driving a car (Bike)");
+        // Not in a car: told even with no wheel input and no gearbox (run 6: nothing was logged on a bike).
+        refused(bike, Sample { gear: None, identity: (0, 0), speed_kmh: None, ..s }, None, None, "(Bike)");
+        refused(None, Sample { gear: None, identity: (0, 0), vehicle: None, ..s }, None, None, "(on foot)");
         refused(car(), Sample { gear: None, ..s }, wheel(0.0), None, "not taken over");
         refused(car(), Sample { identity: (0, 0), ..s }, wheel(0.0), None, "not taken over");
         refused(car(), s, None, None, "no wheel input");
@@ -1475,5 +1480,29 @@ mod tests {
         let (mut p, mut w) = (Pilot::default(), Watch::default());
         let out = update(&mut p, &mut w, &held, cfg, &sample(0, 12.0, 2, 3000.0), car(), wheel(0.0));
         assert!(!p.active() && out.lines[0].contains("moving at 12.0 km/h"), "{out:?}");
+        // On a bike or on foot, the key is told too (run 6: nothing was logged on a bike).
+        let bike = Some(PlayerVehicle { ptr: VEH, handle: 7, driver: true, kind: VehicleKind::Bike });
+        for (seat, why) in [(bike, "not driving a car (Bike)"), (None, "not driving a car (on foot)")] {
+            let (mut p, mut w) = (Pilot::default(), Watch::default());
+            let away = Sample { gear: None, identity: (0, 0), vehicle: None, speed_kmh: None, ..s(0) };
+            let out = update(&mut p, &mut w, &held, cfg, &away, seat, None);
+            assert!(!p.active(), "{why}");
+            assert_eq!(out.lines, [format!("autotest: refused: {why}")]);
+        }
+    }
+
+    #[test]
+    fn a_car_asleep_at_a_stop_never_aborts_the_test() {
+        // Run 6: the gearbox stops updating ~1 s after the car stops. The link is kept and the car stays the
+        // player's (gear shown, same identity), so steps c to h, all standing still at some point, go on.
+        let mut p = at_step_c();
+        let mut lines = Vec::new();
+        for t in (3004..6000u64).step_by(4) {
+            let out = p.tick(&sample(t, 0.0, 2, 800.0), None);
+            assert!(!out.ended, "{out:?}");
+            lines.extend(out.lines);
+        }
+        assert!(lines.iter().all(|l| !l.contains("ABORT")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("autotest: step c PASS")), "{lines:?}");
     }
 }

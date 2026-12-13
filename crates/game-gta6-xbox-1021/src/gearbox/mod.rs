@@ -205,7 +205,7 @@ impl Lost {
 
 /// Whether the acquired gearbox (`gearbox`, acquired in `car_vehicle`, last updated at `seen`) is the player's car
 /// at `now` while the player drives `vehicle` (0: not driving a car or quad).
-fn presence(vehicle: u64, car_vehicle: u64, gearbox: u64, seen: u64, now: u64) -> Result<(), Lost> {
+fn presence(vehicle: u64, car_vehicle: u64, gearbox: u64, seen: u64, now: u64, _linked: bool) -> Result<bool, Lost> {
     if vehicle == 0 {
         return Err(Lost::NotDriving);
     }
@@ -216,7 +216,36 @@ fn presence(vehicle: u64, car_vehicle: u64, gearbox: u64, seen: u64, now: u64) -
     if age >= LOST_MS {
         return Err(Lost::Stale(age));
     }
-    Ok(())
+    Ok(false)
+}
+
+/// The `car parked` / `car awake` lines for a linked car whose gearbox stops and resumes updating.
+#[derive(Debug, Default)]
+struct Nap {
+    asleep: bool,
+    told: bool,
+    last_told: Option<u64>,
+}
+
+impl Nap {
+    const fn new() -> Self {
+        Nap { asleep: false, told: false, last_told: None }
+    }
+
+    fn sleep(&mut self, _now: u64) -> Option<String> {
+        None
+    }
+
+    fn wake(&mut self, _now: u64) -> Option<String> {
+        None
+    }
+
+    fn reset(&mut self) {}
+}
+
+/// Whether a claimed update makes `gearbox` newly the player's car (`car found`, the driver's state reset).
+fn is_found(verdict: &Verdict, previous: u64, gearbox: u64, resumed: bool) -> bool {
+    verdict.acquired || verdict.confirmed || previous != gearbox || resumed
 }
 
 /// What [`claim`] tells the hook about the player's car.
@@ -241,7 +270,7 @@ fn claim(verdict: &Verdict, gearbox: u64, vehicle: u64, now: u64) -> Option<Clai
     }
     let previous = PLAYER.swap(gearbox, Relaxed);
     let resumed = now.saturating_sub(PLAYER_SEEN.load(Relaxed)) >= LOST_MS;
-    let found = verdict.acquired || verdict.confirmed || previous != gearbox || resumed;
+    let found = is_found(verdict, previous, gearbox, resumed);
     PLAYER_VEHICLE.store(vehicle, Relaxed);
     let fresh = !PRESENT.swap(true, Relaxed);
     PLAYER_SEEN.store(now, Relaxed);
@@ -275,7 +304,7 @@ pub fn player_car() -> Option<CarState> {
     let now = ms();
     let vehicle = crate::player::wheel_vehicle();
     let present =
-        presence(vehicle, PLAYER_VEHICLE.load(Relaxed), PLAYER.load(Relaxed), PLAYER_SEEN.load(Relaxed), now);
+        presence(vehicle, PLAYER_VEHICLE.load(Relaxed), PLAYER.load(Relaxed), PLAYER_SEEN.load(Relaxed), now, false);
     if let Err(lost) = present {
         if PRESENT.swap(false, Relaxed) {
             log::line(format!("car lost: {}", lost.reason()));
@@ -1086,6 +1115,43 @@ fn plan(b: &Box_, d: &mut Driver, revs: impl Fn(i32) -> Option<f32>) -> Plan {
         p.limits = Some(neutral_limits(b));
     }
     p
+}
+
+/// The road-speed estimate kept between updates of the player's gearbox: a share of the top speed (NaN: unknown),
+/// when it was made (ms), and what it reads at idle in the engaged gear.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpeedMemo {
+    speed: f32,
+    at: u64,
+    idle: f32,
+}
+
+/// What one update of the player's gearbox decides.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct UpdateOut {
+    plan: Plan,
+    /// The held gear index (H-pattern, not neutral), for the hold watch.
+    hold_target: Option<i32>,
+    /// Flips of the held gear worth a line.
+    flips: Option<u32>,
+    /// The gear to show (-1 R, 0 N, 1..).
+    gear: i32,
+}
+
+/// The per-update work on the player's (sane) gearbox at `now`: the speed estimate, the plan, the hold watch.
+#[allow(clippy::too_many_arguments)]
+fn per_update(
+    _b: &Box_,
+    _ratios: &[f32],
+    _idle: f32,
+    _redline: f32,
+    _revs_now: f32,
+    _now: u64,
+    _d: &mut Driver,
+    _memo: &mut SpeedMemo,
+    _watch: &mut HoldWatch,
+) -> UpdateOut {
+    UpdateOut::default()
 }
 
 /// Watches a held gear (H-pattern `Hold`) for the game moving off it on its own between our updates (run 3:
@@ -2199,7 +2265,7 @@ mod tests {
         assert_eq!(claim(&tentative, me, CAR, 3000), None);
         assert_eq!((PLAYER.load(Relaxed), PLAYER_VEHICLE.load(Relaxed), PRESENT.load(Relaxed)), (0, 0, false));
         let car = |now| {
-            presence(CAR, PLAYER_VEHICLE.load(Relaxed), PLAYER.load(Relaxed), PLAYER_SEEN.load(Relaxed), now)
+            presence(CAR, PLAYER_VEHICLE.load(Relaxed), PLAYER.load(Relaxed), PLAYER_SEEN.load(Relaxed), now, false)
         };
         assert!(car(3000).is_err());
         let held = Verdict { player: true, ..Verdict::default() };
@@ -2207,7 +2273,7 @@ mod tests {
         let confirming = Verdict { player: true, commanded: true, confirmed: true, ..Verdict::default() };
         let c = claim(&confirming, me, CAR, 5104).expect("controlled");
         assert!(c.found && c.fresh, "{c:?}");
-        assert_eq!(car(5104), Ok(()));
+        assert_eq!(car(5104), Ok(false));
         PLAYER.store(0, Relaxed);
         PLAYER_VEHICLE.store(0, Relaxed);
         PRESENT.store(false, Relaxed);
@@ -2306,11 +2372,11 @@ mod tests {
     #[test]
     fn the_car_is_lost_only_off_the_seat_or_after_a_second_without_updates() {
         const G: u64 = 0x1000;
-        assert_eq!(presence(CAR, CAR, G, 1000, 1999), Ok(()));
-        assert_eq!(presence(CAR, CAR, G, 1000, 2000), Err(Lost::Stale(1000)));
-        assert_eq!(presence(0, CAR, G, 1000, 1001), Err(Lost::NotDriving));
-        assert_eq!(presence(CAR + 0x10, CAR, G, 1000, 1001), Err(Lost::OtherVehicle));
-        assert_eq!(presence(CAR, CAR, 0, 1000, 1001), Err(Lost::OtherVehicle));
+        assert_eq!(presence(CAR, CAR, G, 1000, 1999, false), Ok(false));
+        assert_eq!(presence(CAR, CAR, G, 1000, 2000, false), Err(Lost::Stale(1000)));
+        assert_eq!(presence(0, CAR, G, 1000, 1001, false), Err(Lost::NotDriving));
+        assert_eq!(presence(CAR + 0x10, CAR, G, 1000, 1001, false), Err(Lost::OtherVehicle));
+        assert_eq!(presence(CAR, CAR, 0, 1000, 1001, false), Err(Lost::OtherVehicle));
         assert_eq!(Lost::Stale(1234).reason(), "its gearbox has not been updated for 1234 ms");
         assert!(Lost::NotDriving.reason().contains("seated driver"));
     }
@@ -2774,5 +2840,121 @@ mod tests {
         let mut n = 0;
         drain_log(|_| n += 1);
         assert_eq!(n, LOG_QUEUE_MAX, "bounded");
+    }
+
+    #[test]
+    fn a_linked_car_parks_instead_of_being_lost() {
+        const G: u64 = 0x1000;
+        // Run 6: a stopped car's gearbox stops updating. Linked, it is asleep, still the player's car.
+        assert_eq!(presence(CAR, CAR, G, 1000, 1999, true), Ok(false));
+        assert_eq!(presence(CAR, CAR, G, 1000, 2000, true), Ok(true), "asleep");
+        assert_eq!(presence(CAR, CAR, G, 1000, 600_000, true), Ok(true), "parked for 10 minutes");
+        // Without the link (the throttle finder) the 1 s rule stays.
+        assert_eq!(presence(CAR, CAR, G, 1000, 2000, false), Err(Lost::Stale(1000)));
+        // Off the seat or another vehicle: lost, linked or not.
+        assert_eq!(presence(0, CAR, G, 1000, 5000, true), Err(Lost::NotDriving));
+        assert_eq!(presence(CAR + 0x10, CAR, G, 1000, 1001, true), Err(Lost::OtherVehicle));
+        assert_eq!(presence(CAR, CAR, 0, 1000, 1001, true), Err(Lost::OtherVehicle));
+    }
+
+    #[test]
+    fn parked_and_awake_are_told_rate_limited() {
+        let mut n = Nap::new();
+        assert_eq!(n.wake(500), None, "never asleep");
+        assert_eq!(n.sleep(1000).as_deref(), Some("car parked (gearbox asleep)"));
+        assert_eq!(n.sleep(1004), None, "once per nap");
+        assert_eq!(n.wake(3000).as_deref(), Some("car awake"));
+        assert_eq!(n.wake(3004), None, "once");
+        // Stop-and-go within 10 s of the last line: silent both ways (traffic lights).
+        assert_eq!(n.sleep(5000), None);
+        assert_eq!(n.wake(6000), None);
+        assert_eq!(n.sleep(11_000).as_deref(), Some("car parked (gearbox asleep)"));
+        // Lost (off the seat): a fresh start, nothing pending.
+        n.reset();
+        assert_eq!(n.wake(11_500), None);
+    }
+
+    #[test]
+    fn a_linked_gearbox_waking_up_is_not_found_again() {
+        const G: u64 = 0x1000;
+        let link = Verdict { player: true, commanded: true, how: How::Link, ..Verdict::default() };
+        assert!(!is_found(&link, G, G, true), "the same linked gearbox after a nap: awake, nothing reset");
+        assert!(!is_found(&link, G, G, false));
+        assert!(is_found(&link, 0, G, false), "first update");
+        assert!(is_found(&link, G + 0x100, G, true), "another gearbox");
+        // The finder's path keeps its rule: a gearbox resuming after a second is found again.
+        let finder = Verdict { player: true, commanded: true, how: How::Remembered, ..Verdict::default() };
+        assert!(is_found(&finder, G, G, true));
+        assert!(!is_found(&finder, G, G, false));
+        let acquired = Verdict { acquired: true, how: How::Tracking, ..finder };
+        assert!(is_found(&acquired, G, G, false));
+    }
+
+    /// A frame-driven drive through the per-update path with `n` updates of the gearbox per 16 ms frame (all
+    /// within 4 ms, as run 6 measured for the player's car): per frame, the last update's decision and the driver's
+    /// pending shifts; the refusals and flip lines over the whole drive; the estimate after each frame.
+    #[allow(clippy::type_complexity)]
+    fn drive_substeps(n: u64) -> (Vec<(Option<(i32, i32)>, bool, bool, Option<i32>, i32, i32)>, u32, u32, Vec<f32>) {
+        let ratios = [-3.0f32, 3.0, 2.0, 1.5, 1.0, 0.8, 0.7];
+        let (idle, redline) = (78.54f32, 628.3f32);
+        let mut b = Box_ { engaged: 1, wanted: 1, gears: 7, highest: 6, lowest: 0, reverse: 0, first: 1 };
+        let mut d = Driver::new();
+        let mut memo = SpeedMemo { speed: f32::NAN, at: 0, idle: 0.0 };
+        let mut watch = HoldWatch::new();
+        let mut speed = 0.05f32;
+        let (mut frames, mut refusals, mut flips, mut speeds) = (Vec::new(), 0, 0, Vec::new());
+        for f in 0..160u64 {
+            let cmd = match f {
+                0..=19 => GearCommand::Hold(1),
+                20..=39 => GearCommand::Hold(2),
+                40..=59 => GearCommand::Hold(3),
+                // A downshift that over-revs at this speed: refused once, neutral until the command changes.
+                60..=69 => GearCommand::Hold(1),
+                70 | 75 | 80 => GearCommand::Sequential(1),
+                90 => GearCommand::Sequential(-1),
+                70..=129 => GearCommand::Sequential(0),
+                _ => GearCommand::Hold(0),
+            };
+            d.command(cmd, (95..=99).contains(&f));
+            let mut last = UpdateOut::default();
+            for k in 0..n {
+                let ratio = ratios[b.engaged as usize].abs();
+                let revs_now = speed * redline * ratio / ratios[6];
+                let out = per_update(&b, &ratios, idle, redline, revs_now, f * 16 + k, &mut d, &mut memo, &mut watch);
+                refusals += u32::from(out.plan.refused);
+                flips += u32::from(out.flips.is_some());
+                last = out;
+            }
+            let p = last.plan;
+            frames.push((p.limits, p.cut, p.neutral, p.held, last.gear, d.pending));
+            speeds.push(memo.speed);
+            // The game: shifts to the limits (at once), speeds up in gear with the drive in, else coasts.
+            if let Some((hi, lo)) = p.limits {
+                b.engaged = clamp(b.engaged, lo, hi);
+                b.wanted = b.engaged;
+            }
+            speed = if !p.cut && b.engaged >= b.first { (speed + 0.006).min(0.95) } else { speed * 0.995 };
+            // The game moving off held 2nd three times (run 3's flips): told once.
+            if matches!(f, 30 | 32 | 34) {
+                b.engaged = 1;
+                b.wanted = 1;
+            }
+        }
+        (frames, refusals, flips, speeds)
+    }
+
+    #[test]
+    fn four_updates_per_frame_decide_exactly_as_one() {
+        let one = drive_substeps(1);
+        let four = drive_substeps(4);
+        assert_eq!(one.1, 1, "the over-rev refused once");
+        assert_eq!(one.2, 1, "the flips told once");
+        assert!(one.0.iter().any(|f| f.3 == Some(6)), "sequential reached 6th: {:?}", one.0);
+        assert!(one.0.iter().any(|f| f.2), "neutral after the refusal");
+        assert_eq!(one.0, four.0, "per frame: limits, cut, neutral, held, gear, pending");
+        assert_eq!((one.1, one.2), (four.1, four.2), "refusals and flip lines");
+        for (f, (a, b)) in one.3.iter().zip(&four.3).enumerate() {
+            assert!((a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-6, "frame {f}: estimate {a} vs {b}");
+        }
     }
 }
