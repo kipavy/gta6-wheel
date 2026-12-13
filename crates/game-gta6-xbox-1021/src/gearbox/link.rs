@@ -1,0 +1,229 @@
+//! The exact vehicle → gearbox link's side of the gearbox hook (the link itself is walked by the poller, see
+//! [`crate::player`]): update counts for the `link stats` lines, their window, and the shadow finder's news.
+//!
+//! Everything the hook does here is atomics only (no lock, no allocation, no formatting); the poller thread
+//! drains the counts and logs.
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+
+/// The `link stats` lines: every [`STATS_EVERY_MS`] while driving, for the first [`STATS_MS`] of each link.
+pub(super) const STATS_MS: u64 = 60_000;
+pub(super) const STATS_EVERY_MS: u64 = 5_000;
+/// The finder runs in shadow (read-only, never commanding) for the first [`SHADOW_MS`] of each link.
+pub(super) const SHADOW_MS: u64 = 30_000;
+/// Two updates of the linked gearbox this close (ms) are counted: possibly the same physics step twice (a
+/// prediction sim updating the real gearbox), possibly the game catching up after a hitch.
+pub(super) const CLOSE_MS: u64 = 4;
+/// The return address (RVA) of the drivetrain update's call into the gearbox update (through the wrapper's tail
+/// jump): every live update should come from there.
+pub(super) const RET_RVA: u64 = 0x0519_8b85;
+
+/// Other gearboxes counted, at most.
+const SLOTS: usize = 64;
+/// Slots tried per gearbox (open addressing).
+const PROBES: usize = 8;
+
+struct Slot {
+    gearbox: AtomicU64,
+    n: AtomicU32,
+}
+
+/// Update counts since the last [`Counts::take`]: the linked gearbox's, and every other gearbox's.
+pub(super) struct Counts {
+    slots: [Slot; SLOTS],
+    matched: AtomicU32,
+    close: AtomicU32,
+    odd_ret: AtomicU32,
+    last_match: AtomicU64,
+    full: AtomicU32,
+}
+
+/// What [`Counts::take`] gives.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Snapshot {
+    /// Updates of the linked gearbox; of those, within [`CLOSE_MS`] of the previous one; from another return
+    /// address than [`RET_RVA`].
+    pub matched: u32,
+    pub close: u32,
+    pub odd_ret: u32,
+    /// Updates of each other gearbox updated since the last take.
+    pub others: Vec<u32>,
+    /// Updates of other gearboxes not counted (the table was full).
+    pub full: u32,
+}
+
+impl Counts {
+    pub(super) const fn new() -> Self {
+        #[allow(clippy::declare_interior_mutable_const)]
+        const EMPTY: Slot = Slot { gearbox: AtomicU64::new(0), n: AtomicU32::new(0) };
+        Counts {
+            slots: [EMPTY; SLOTS],
+            matched: AtomicU32::new(0),
+            close: AtomicU32::new(0),
+            odd_ret: AtomicU32::new(0),
+            last_match: AtomicU64::new(0),
+            full: AtomicU32::new(0),
+        }
+    }
+
+    /// An update of the linked gearbox at `now` (ms), from the expected return address or not.
+    pub(super) fn matched(&self, now: u64, ret_ok: bool) {
+        let _ = (now, ret_ok, &self.matched, &self.close, &self.odd_ret, &self.last_match);
+    }
+
+    /// An update of another gearbox.
+    pub(super) fn other(&self, gearbox: u64) {
+        let _ = (gearbox, &self.slots, &self.full, PROBES);
+    }
+
+    /// The counts since the last take (counting starts over).
+    pub(super) fn take(&self) -> Snapshot {
+        Snapshot::default()
+    }
+
+    /// Forgets everything (a new link).
+    pub(super) fn clear(&self) {}
+}
+
+/// The median of `v` (None when empty).
+pub(super) fn median(v: &mut [u32]) -> Option<f32> {
+    let _ = v;
+    None
+}
+
+/// The `link stats` line for the linked `gearbox` over `secs` seconds.
+pub(super) fn stats_line(gearbox: u64, s: &Snapshot, secs: f32) -> String {
+    let _ = (gearbox, s, secs);
+    String::new()
+}
+
+/// When the poller says what about the link.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Window {
+    link: u64,
+    since: u64,
+    next: u64,
+    last: u64,
+}
+
+/// What [`Window::tick`] says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Tick {
+    Idle,
+    /// A new link: counting and the shadow finder start over.
+    Start,
+    /// Time for a `link stats` line over `secs` seconds (`last`: the window ends with it).
+    Report { secs: f32, last: bool },
+    /// As `Report`, but the game is not in play: drain the counts silently.
+    Drain { last: bool },
+}
+
+impl Window {
+    /// One poll at `now` (ms) with the published link (0: none; a link that drops to 0 for a moment and comes
+    /// back to the same gearbox does not start over).
+    pub(super) fn tick(&mut self, link: u64, now: u64, in_play: bool) -> Tick {
+        let _ = (link, now, in_play, self.link, self.since, self.next, self.last, STATS_MS, STATS_EVERY_MS);
+        Tick::Idle
+    }
+}
+
+/// From a shadow finder's verdict on `gearbox` while the link says `link`: `Some(true)` when the finder settles on
+/// the link's gearbox, `Some(false)` on another one, None when it settles on nothing in this update.
+pub(super) fn shadow_news(player: bool, commanded: bool, settled: bool, gearbox: u64, link: u64) -> Option<bool> {
+    let _ = (player, commanded, settled, gearbox, link);
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_tell_the_linked_gearbox_from_the_others() {
+        let c = Counts::new();
+        // The linked gearbox at 60 per second, one pair 2 ms apart, one from another return address.
+        for k in 0..60u64 {
+            c.matched(1000 + k * 16, k != 10);
+        }
+        c.matched(1000 + 59 * 16 + 2, true);
+        for k in 0..60u64 {
+            for gb in [0x1000u64, 0x2000, 0x3000] {
+                if k % (gb / 0x1000) == 0 {
+                    c.other(gb);
+                }
+            }
+        }
+        let mut s = c.take();
+        s.others.sort_unstable();
+        assert_eq!(s, Snapshot { matched: 61, close: 1, odd_ret: 1, others: vec![20, 30, 60], full: 0 });
+        assert_eq!(c.take(), Snapshot::default(), "counting starts over");
+        // A gearbox not updated since the last take is not counted.
+        c.other(0x2000);
+        assert_eq!(c.take().others, vec![1]);
+        c.clear();
+        assert_eq!(c.take(), Snapshot::default());
+    }
+
+    #[test]
+    fn counts_never_lose_an_update_silently_when_full() {
+        let c = Counts::new();
+        for gb in 1..=200u64 {
+            c.other(gb * 0x10);
+        }
+        let s = c.take();
+        assert_eq!(s.others.iter().sum::<u32>() + s.full, 200);
+        assert!(s.others.len() <= SLOTS);
+    }
+
+    #[test]
+    fn the_stats_line_compares_with_the_median_of_the_others() {
+        assert_eq!(median(&mut []), None);
+        assert_eq!(median(&mut [5]), Some(5.0));
+        assert_eq!(median(&mut [9, 1, 5]), Some(5.0));
+        assert_eq!(median(&mut [1, 3, 5, 9]), Some(4.0));
+        let s = Snapshot { matched: 300, close: 2, odd_ret: 0, others: vec![290, 310, 150], full: 0 };
+        let line = stats_line(0xabc0, &s, 5.0);
+        assert!(line.starts_with("link stats: gearbox 0xabc0 300 updates in 5.0 s (60/s); 3 other gearbox(es), median 58/s"), "{line}");
+        assert!(line.contains("2 within 4 ms of the previous one") && line.contains("0 from another return address"), "{line}");
+        assert!(!line.contains("twice"), "{line}");
+        // About twice the others: a prediction sim may update the real gearbox too.
+        let s = Snapshot { matched: 600, close: 280, odd_ret: 0, others: vec![300, 300], full: 0 };
+        assert!(stats_line(0xabc0, &s, 5.0).contains("about twice the others"));
+        // No other gearbox: no median.
+        let s = Snapshot { matched: 300, ..Snapshot::default() };
+        assert!(stats_line(0xabc0, &s, 5.0).contains("no other gearbox"));
+    }
+
+    #[test]
+    fn the_window_reports_every_5_s_for_60_s_of_each_link() {
+        let mut w = Window::default();
+        assert_eq!(w.tick(0, 0, true), Tick::Idle);
+        assert_eq!(w.tick(0xa0, 1000, true), Tick::Start);
+        let mut reports = Vec::new();
+        for t in (1050..=70_000).step_by(50) {
+            match w.tick(0xa0, t, t < 30_000 || t > 40_000) {
+                Tick::Idle => {}
+                r => reports.push((t, r)),
+            }
+        }
+        assert_eq!(reports.len(), 12, "{reports:?}");
+        assert_eq!(reports[0], (6000, Tick::Report { secs: 5.0, last: false }));
+        assert_eq!(reports[5], (31_000, Tick::Drain { last: false }), "not in play: drained silently");
+        assert_eq!(reports[11], (61_000, Tick::Report { secs: 5.0, last: true }));
+        // The link drops for a moment and comes back: no new start.
+        assert_eq!(w.tick(0, 70_050, true), Tick::Idle);
+        assert_eq!(w.tick(0xa0, 70_100, true), Tick::Idle);
+        // Another vehicle's link: a new start.
+        assert_eq!(w.tick(0xb0, 70_150, true), Tick::Start);
+        assert_eq!(w.tick(0xb0, 75_150, true), Tick::Report { secs: 5.0, last: false });
+    }
+
+    #[test]
+    fn the_shadow_finder_settling_is_news_once_it_commands() {
+        assert_eq!(shadow_news(true, true, true, 0xa0, 0xa0), Some(true));
+        assert_eq!(shadow_news(true, true, true, 0xb0, 0xa0), Some(false));
+        assert_eq!(shadow_news(true, false, true, 0xb0, 0xa0), None, "an unconfirmed latch has not settled");
+        assert_eq!(shadow_news(true, true, false, 0xb0, 0xa0), None, "already settled: told before");
+        assert_eq!(shadow_news(false, false, false, 0xb0, 0xa0), None);
+    }
+}

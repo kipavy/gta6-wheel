@@ -640,6 +640,129 @@ pub(crate) fn start(base: usize) {
     }
 }
 
+// ---- The vehicle → gearbox link ----------------------------------------------------------------------------------
+//
+// Found by static analysis of the title image (`.superpowers/sdd/2026-12-13-wheel-mod-phase1/research-gearbox-link.md`):
+// the vehicle's ECS component 0x32 (the per-type vehicle tables, as for the wheelchair tag) holds a tagged pointer
+// back to the `CVehicle` at +0x08 and the drivetrain sim object S at +0xc0 (vtable base + 0x61fa1c0, created and
+// destroyed by the game with the vehicle's parts). S + 0x30d8 is the gearbox, the gearbox update's rcx; S + 0x30d0
+// the engine. The drivetrain update reads them as `[S+0x2e30+0x2a8]` and `[S+0x2e30+0x2a0]`.
+
+const VEH_COMP_DRIVETRAIN: u64 = 0x32;
+/// In component 0x32: a tagged pointer (`& !0xf`) back to the `CVehicle`; the drivetrain sim S.
+const DT_OWNER: u64 = 0x08;
+const DT_SIM: u64 = 0xc0;
+/// S's vtable (RVA), stored by its factory 0x1666700.
+const SIM_VTABLE_RVA: u64 = 0x061f_a1c0;
+/// In S: the engine and the gearbox (`S + 0x2e30 + 0x2a0 / 0x2a8`).
+const SIM_ENGINE: u64 = 0x30d0;
+const SIM_GEARBOX: u64 = 0x30d8;
+/// In the gearbox: its handling pointer, gear count (u32, 1..=16), first gear index, and the gearless flag (the
+/// wrapper 0x1451998f0 sends a gearbox with `u8 [+0xf5] == 1` to the electric code, never to the hooked update).
+const GB_HANDLING: u64 = 0x08;
+const GB_GEARS: u64 = 0xd4;
+const GB_FIRST: u64 = 0xe8;
+const GB_ELECTRIC: u64 = 0xf5;
+
+/// The player's vehicle's drivetrain, as linked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Drivetrain {
+    /// Component 0x32, the drivetrain sim S, its engine and its gearbox.
+    pub comp: u64,
+    pub sim: u64,
+    pub engine: u64,
+    pub gearbox: u64,
+    /// A gearless (electric) gearbox: the hook never sees it.
+    pub electric: bool,
+}
+
+/// Why a vehicle has no link: the first hop that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkMiss {
+    /// Not a vehicle handle.
+    Handle(u32),
+    /// A read failed at this address.
+    Unreadable(u64),
+    /// The vehicle has no component 0x32 (or one too small).
+    NoComponent,
+    /// The component's back-pointer (this value) is not the vehicle.
+    Owner(u64),
+    /// No drivetrain sim (or a bad pointer).
+    Sim(u64),
+    /// The drivetrain sim's vtable (this value) is not S's.
+    Vtable(u64),
+    /// No gearbox (or a bad pointer), or a bad handling pointer.
+    Gearbox(u64),
+    /// The gearbox's gear count and first gear do not look like a gearbox.
+    Gears(u32, u32),
+}
+
+impl LinkMiss {
+    pub(crate) fn reason(self) -> String {
+        match self {
+            LinkMiss::Handle(h) => format!("handle {h:#x} is not a vehicle's"),
+            LinkMiss::Unreadable(at) => format!("unreadable at {at:#x}"),
+            LinkMiss::NoComponent => "no drivetrain component 0x32".to_owned(),
+            LinkMiss::Owner(o) => format!("component 0x32 belongs to {o:#x}"),
+            LinkMiss::Sim(s) => format!("drivetrain {s:#x}"),
+            LinkMiss::Vtable(v) => format!("drivetrain vtable {v:#x}"),
+            LinkMiss::Gearbox(g) => format!("gearbox {g:#x}"),
+            LinkMiss::Gears(n, first) => format!("gearbox with {n} gears, first {first}"),
+        }
+    }
+}
+
+/// The drivetrain of `veh` (its ECS handle `handle`), every hop checked: the component's back-pointer, S's vtable,
+/// the gearbox's and its handling's pointers, its gears (unless gearless). Reads only.
+fn drivetrain_of(m: &Mem, base: u64, veh: u64, handle: u32) -> Result<Drivetrain, LinkMiss> {
+    let _ = (m, base, veh, handle, VEH_COMP_DRIVETRAIN, DT_OWNER, DT_SIM, SIM_VTABLE_RVA, SIM_ENGINE, SIM_GEARBOX);
+    let _ = (GB_HANDLING, GB_GEARS, GB_FIRST, GB_ELECTRIC);
+    Err(LinkMiss::NoComponent)
+}
+
+/// The link's state on the poller: what to publish for the vehicle the wheel drives, and what to log (once per
+/// vehicle: the exact link, or why there is none; again if its gearbox changes or the link is lost).
+#[derive(Debug, Default)]
+pub(crate) struct LinkTrack {
+    vehicle: u64,
+    handle: u32,
+    /// The gearbox last told (0: none yet).
+    told: u64,
+    told_none: bool,
+    told_lost: bool,
+}
+
+impl LinkTrack {
+    /// One poll for the vehicle the wheel drives (0: none) and its handle; `look` walks the chain. Returns the
+    /// gearbox to publish (0: none), whether it is gearless, and a line to log.
+    pub(crate) fn feed(
+        &mut self,
+        vehicle: u64,
+        handle: u32,
+        look: impl FnOnce() -> Result<Drivetrain, LinkMiss>,
+    ) -> (u64, bool, Option<String>) {
+        let _ = (vehicle, handle, look, self.told, self.told_none, self.told_lost, self.vehicle, self.handle);
+        (0, false, None)
+    }
+}
+
+/// The player's gearbox by the link (0: none, or not the seated driver of a car or quad), and whether it is
+/// gearless. Written by the poller: cleared before each change of the published vehicle, so a reader that loads
+/// the vehicle first and this after never pairs a vehicle with another one's gearbox.
+static PLAYER_GEARBOX: AtomicU64 = AtomicU64::new(0);
+static LINK_ELECTRIC: AtomicBool = AtomicBool::new(false);
+
+/// The player's gearbox by the exact link, 0 when there is none (one atomic load: for the gearbox hook). Load the
+/// vehicle ([`wheel_vehicle_and_handle`]) first.
+pub(crate) fn player_gearbox() -> u64 {
+    PLAYER_GEARBOX.load(SeqCst)
+}
+
+/// Whether the linked gearbox is gearless (an electric car).
+pub(crate) fn link_electric() -> bool {
+    LINK_ELECTRIC.load(SeqCst)
+}
+
 // ---- The vehicle's speed, from its entity matrix ----------------------------------------------------------------
 
 /// The entity matrix: 4 rows of 4 f32 at `entity + 0x40` (Kerosene, `src/bodyshape.cpp`, for peds: "the ped's
@@ -1694,5 +1817,155 @@ mod tests {
         // Starting over: 0.
         t.sample(0, None, 1000);
         assert_eq!(t.accel_kmh_s(), 0.0);
+    }
+
+    // ---- The vehicle → gearbox link ----
+
+    /// Vehicle component tables (stride 0x40), component 0x32's pool (elements of 0x200, vehicle 7 in slot 1).
+    const VC_MAP: u64 = 0x8000_0000;
+    const VC_POOLS: u64 = 0x8100_0000;
+    const DT_POOL: u64 = 0x8600_0000;
+    const DT_COMP: u64 = DT_POOL + 0x200;
+    const SIM: u64 = 0x8700_0000;
+    const GB: u64 = 0x8800_0000;
+    const ENGINE: u64 = 0x8900_0000;
+    const GB_HANDLING_PTR: u64 = 0x8a00_0000;
+
+    /// The vehicle's drivetrain as the game lays it out: component 0x32 → S → gearbox (7 gear indices, first 1).
+    fn linked() -> World {
+        let mut w = World::default();
+        w.u32(BASE + VEH_COMP_STRIDE, 0x40);
+        w.u64(BASE + VEH_COMP_MAP, VC_MAP);
+        w.u64(BASE + VEH_COMP_POOLS, VC_POOLS);
+        w.u16(VC_MAP + (7 * 0x40 + VEH_COMP_DRIVETRAIN) * 2, 1);
+        w.u64(VC_POOLS + VEH_COMP_DRIVETRAIN * 16, DT_POOL);
+        w.u64(VC_POOLS + VEH_COMP_DRIVETRAIN * 16 + 8, 0x200);
+        // The back-pointer is tagged in its low bits.
+        w.u64(DT_COMP + DT_OWNER, VEH | 0x5);
+        w.u64(DT_COMP + DT_SIM, SIM);
+        w.u64(SIM, BASE + SIM_VTABLE_RVA);
+        w.u64(SIM + SIM_ENGINE, ENGINE);
+        w.u64(SIM + SIM_GEARBOX, GB);
+        w.u64(GB + GB_HANDLING, GB_HANDLING_PTR);
+        w.u32(GB + GB_GEARS, 7);
+        w.u32(GB + GB_FIRST, 1);
+        w.u8(GB + GB_ELECTRIC, 0);
+        w
+    }
+
+    fn link(w: &World) -> Result<Drivetrain, LinkMiss> {
+        drivetrain_of(&Mem(&|at, len| w.read(at, len)), BASE, VEH, VEH_HANDLE)
+    }
+
+    fn dt(gearbox: u64, electric: bool) -> Result<Drivetrain, LinkMiss> {
+        Ok(Drivetrain { comp: DT_COMP, sim: SIM, engine: ENGINE, gearbox, electric })
+    }
+
+    #[test]
+    fn the_link_follows_the_vehicle_to_its_gearbox() {
+        assert_eq!(link(&linked()), dt(GB, false));
+    }
+
+    #[test]
+    fn a_component_of_another_vehicle_is_no_link() {
+        let mut w = linked();
+        w.u64(DT_COMP + DT_OWNER, VEH + 0x1000);
+        assert_eq!(link(&w), Err(LinkMiss::Owner(VEH + 0x1000)));
+    }
+
+    #[test]
+    fn a_drivetrain_with_another_vtable_is_no_link() {
+        let mut w = linked();
+        w.u64(SIM, BASE + 0x1234);
+        assert_eq!(link(&w), Err(LinkMiss::Vtable(BASE + 0x1234)));
+    }
+
+    #[test]
+    fn no_drivetrain_is_no_link() {
+        let mut w = linked();
+        w.u64(DT_COMP + DT_SIM, 0);
+        assert_eq!(link(&w), Err(LinkMiss::Sim(0)));
+    }
+
+    #[test]
+    fn bad_pointers_and_unreadable_memory_are_no_link() {
+        let mut w = linked();
+        w.u64(SIM + SIM_GEARBOX, 0);
+        assert_eq!(link(&w), Err(LinkMiss::Gearbox(0)), "no gearbox");
+        let mut w = linked();
+        w.u64(SIM + SIM_GEARBOX, GB + 4);
+        assert_eq!(link(&w), Err(LinkMiss::Gearbox(GB + 4)), "misaligned gearbox");
+        let mut w = linked();
+        w.u64(GB + GB_HANDLING, 0x10);
+        assert_eq!(link(&w), Err(LinkMiss::Gearbox(GB)), "bad handling pointer");
+        let mut w = linked();
+        w.u64(DT_COMP + DT_SIM, 0x7fff_ffff_0000_0000);
+        assert_eq!(link(&w), Err(LinkMiss::Sim(0x7fff_ffff_0000_0000)), "not a user-space pointer");
+        let mut w = linked();
+        w.u16(VC_MAP + (7 * 0x40 + VEH_COMP_DRIVETRAIN) * 2, 0xffff);
+        assert_eq!(link(&w), Err(LinkMiss::NoComponent), "no component");
+        let mut w = linked();
+        w.u64(VC_POOLS + VEH_COMP_DRIVETRAIN * 16 + 8, 0x40);
+        assert_eq!(link(&w), Err(LinkMiss::NoComponent), "component too small for +0xc0");
+        let mut w = linked();
+        w.u32(GB + GB_GEARS, 40);
+        assert_eq!(link(&w), Err(LinkMiss::Gears(40, 1)), "40 gears");
+        let mut w = linked();
+        w.u32(GB + GB_FIRST, 7);
+        assert_eq!(link(&w), Err(LinkMiss::Gears(7, 7)), "first gear past the last");
+        let mut w = linked();
+        w.0.remove(&(SIM + SIM_GEARBOX));
+        assert_eq!(link(&w), Err(LinkMiss::Unreadable(SIM + SIM_GEARBOX)), "unreadable");
+        assert_eq!(link(&World::default()), Err(LinkMiss::Unreadable(BASE + VEH_COMP_STRIDE)), "nothing readable");
+        let w = linked();
+        let ped = drivetrain_of(&Mem(&|at, len| w.read(at, len)), BASE, VEH, PED_HANDLE);
+        assert_eq!(ped, Err(LinkMiss::Handle(PED_HANDLE)), "a ped's handle");
+    }
+
+    #[test]
+    fn a_gearless_gearbox_is_linked_and_flagged_electric() {
+        let mut w = linked();
+        w.u8(GB + GB_ELECTRIC, 1);
+        // Its gear fields need not look like a gearbox's.
+        w.u32(GB + GB_GEARS, 0);
+        assert_eq!(link(&w), dt(GB, true));
+    }
+
+    #[test]
+    fn the_link_is_told_once_per_vehicle_and_its_loss_falls_back() {
+        let mut t = LinkTrack::default();
+        let (g, e, line) = t.feed(VEH, VEH_HANDLE, || dt(GB, false));
+        assert_eq!((g, e), (GB, false));
+        let line = line.expect("told");
+        let head = format!("link: vehicle {VEH:#x} handle {VEH_HANDLE:#x} → drivetrain {SIM:#x} gearbox {GB:#x} (exact)");
+        assert!(line.starts_with(&head), "{line}");
+        assert_eq!(t.feed(VEH, VEH_HANDLE, || dt(GB, false)), (GB, false, None), "told once");
+        // A failed walk: nothing published at once (never a stale gearbox), told once.
+        let (g, _, lost) = t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)));
+        assert_eq!(g, 0);
+        assert!(lost.as_ref().is_some_and(|l| l.contains("drivetrain 0x0") && l.contains("finder")), "{lost:?}");
+        assert_eq!(t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0))), (0, false, None));
+        // Back with the same gearbox: published, not told again.
+        assert_eq!(t.feed(VEH, VEH_HANDLE, || dt(GB, false)), (GB, false, None));
+        // A new drivetrain for the same vehicle: told.
+        let (g, _, line) = t.feed(VEH, VEH_HANDLE, || dt(GB + 0x1000, false));
+        assert_eq!(g, GB + 0x1000);
+        assert!(line.is_some());
+        // Off the driver's seat: nothing, and the walk is not even tried.
+        assert_eq!(t.feed(0, 0, || panic!("not walked")), (0, false, None));
+        // A vehicle with no link: told once, with the reason, falling back to the finder.
+        let h2 = VEH_HANDLE + 0x2_0000;
+        let (g, _, none) = t.feed(VEH, h2, || Err(LinkMiss::Owner(0x1234)));
+        assert_eq!(g, 0);
+        assert_eq!(
+            none.as_deref(),
+            Some("link: none for this vehicle (component 0x32 belongs to 0x1234); falling back to the throttle finder")
+        );
+        assert_eq!(t.feed(VEH, h2, || Err(LinkMiss::Owner(0x1234))), (0, false, None));
+        // A gearless car: published, flagged, said at once.
+        let mut t = LinkTrack::default();
+        let (g, e, line) = t.feed(VEH, VEH_HANDLE, || dt(GB, true));
+        assert_eq!((g, e), (GB, true));
+        assert!(line.is_some_and(|l| l.contains("electric (no gearbox)")));
     }
 }

@@ -48,6 +48,7 @@ use wheel_core::types::{CarState, GearCommand};
 
 #[cfg(windows)]
 mod hook;
+mod link;
 #[cfg(windows)]
 use hook as callhook;
 #[cfg(windows)]
@@ -209,6 +210,13 @@ fn claim(verdict: &Verdict, gearbox: u64, vehicle: u64, now: u64) -> Option<Clai
     let fresh = !PRESENT.swap(true, Relaxed);
     PLAYER_SEEN.store(now, Relaxed);
     Some(Claim { found, resumed, previous, fresh })
+}
+
+/// With the exact link published (`link` != 0): the verdict on `gearbox`, the player's (commanded at once, no
+/// evidence) exactly when it is the linked one, nobody's otherwise. None without a link: the finder decides.
+fn link_verdict(gearbox: u64, link: u64) -> Option<Verdict> {
+    let _ = (gearbox, link);
+    None
 }
 
 /// The player's car: its acquired gearbox, while the player is the seated driver of that vehicle and the gearbox
@@ -405,6 +413,8 @@ enum How {
     Remembered,
     Tracking,
     Edges,
+    /// The exact vehicle → gearbox link (no finder).
+    Link,
 }
 
 /// What [`Finder::see`] found.
@@ -707,6 +717,14 @@ fn diagnostic(f: &Finder, vehicle: u64, now: u64, rt: f32, seated_ms: u64) -> Op
         EDGES_NEEDED,
         if blocked { "yes" } else { "no" },
     ))
+}
+
+/// With the exact link (`link`, gearless or not): after 3 s of play with no update of it, say so once per gearbox
+/// (`told`); never a hint to press RT (nothing to do: it is taken over at its first update). A gearless one was
+/// said by the link's own line.
+fn link_diagnostic(link: u64, electric: bool, play_ms: u64, told: &AtomicU64) -> Option<String> {
+    let _ = (link, electric, play_ms, told);
+    None
 }
 
 /// For the runtime thread, every few seconds while the player drives with no gearbox acquired: why (see
@@ -1018,6 +1036,11 @@ impl DriveCut {
         DriveCut { saved: [None; DRIVE_SLOTS], evicted: false }
     }
 
+    /// Whether any gearbox waits for its state (the hook skips the lock otherwise).
+    fn any(&self) -> bool {
+        self.saved.iter().any(Option::is_some)
+    }
+
     /// At an update's entry: the state to put back in `gb`, if ours replaced it.
     fn entered(&mut self, gb: u64) -> Option<i32> {
         let i = self.saved.iter().position(|s| matches!(s, Some((g, _)) if *g == gb))?;
@@ -1043,6 +1066,39 @@ impl DriveCut {
             self.evicted = true;
         }
         Some(DRIVE_NONE)
+    }
+}
+
+/// The game's own gear limits of the player's gearboxes while one of our updates holds ours in them: a second update
+/// of the same gearbox starting before the first returns (a prediction sim on another thread) reads ours at its
+/// entry, and must neither take them for the game's nor leave them there.
+#[derive(Debug, Default)]
+struct LimitGuard {
+    /// (gearbox, the game's highest and lowest, updates under way).
+    saved: [Option<(u64, i32, i32, u32)>; DRIVE_SLOTS],
+}
+
+impl LimitGuard {
+    const fn new() -> Self {
+        LimitGuard { saved: [None; DRIVE_SLOTS] }
+    }
+
+    /// At an update's entry with `(highest, lowest)` read there: the game's own (the saved ones while another
+    /// update of `gb` holds ours in them).
+    fn game_limits(&self, gb: u64, at_entry: (i32, i32)) -> (i32, i32) {
+        let _ = gb;
+        at_entry
+    }
+
+    /// Ours are written for an update of `gb` whose game limits are `game`.
+    fn hold(&mut self, gb: u64, game: (i32, i32)) {
+        let _ = (gb, game);
+    }
+
+    /// That update returned: the game's limits to put back.
+    fn release(&mut self, gb: u64) -> Option<(i32, i32)> {
+        let _ = gb;
+        None
     }
 }
 
@@ -1320,6 +1376,8 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
                 "its throttle followed RT pressed fully and let go 3 times, {:?} ms behind it",
                 verdict.lags
             ),
+            How::Link if resumed && previous == gb => "its gearbox updates again (exact link)".to_owned(),
+            How::Link => "exact link: this vehicle's drivetrain".to_owned(),
             How::Not if resumed => "its gearbox updates again".to_owned(),
             How::Not => "seen again".to_owned(),
         };
@@ -1679,6 +1737,41 @@ mod tests {
 
     fn finder() -> Finder {
         Finder::new()
+    }
+
+    #[test]
+    fn with_the_link_only_its_gearbox_is_the_players_and_commanded_at_once() {
+        let (me, other) = (0x1000u64, 0x2000u64);
+        assert_eq!(link_verdict(me, 0), None, "no link: the finder decides");
+        let mine = link_verdict(me, me).expect("linked");
+        assert_eq!(mine, Verdict { player: true, commanded: true, how: How::Link, ..Verdict::default() });
+        assert_eq!(link_verdict(other, me), Some(Verdict::default()), "any other gearbox: nobody's");
+        PLAYER.store(0, Relaxed);
+        PLAYER_VEHICLE.store(0, Relaxed);
+        PRESENT.store(false, Relaxed);
+        PLAYER_SEEN.store(0, Relaxed);
+        // Another gearbox is never claimed (never commanded); the linked one at its first update, no evidence.
+        assert_eq!(claim(&link_verdict(other, me).unwrap_or_default(), other, CAR, 5000), None);
+        assert_eq!(PLAYER.load(Relaxed), 0);
+        let c = claim(&mine, me, CAR, 5000).expect("the player's car");
+        assert!(c.found && c.fresh, "{c:?}");
+        assert_eq!(claim(&link_verdict(other, me).unwrap_or_default(), other, CAR, 5016), None);
+        assert_eq!(PLAYER.load(Relaxed), me, "still the linked one");
+        assert!(!claim(&mine, me, CAR, 5032).expect("kept").found, "found once");
+        PLAYER.store(0, Relaxed);
+        PLAYER_VEHICLE.store(0, Relaxed);
+        PRESENT.store(false, Relaxed);
+    }
+
+    #[test]
+    fn with_the_link_the_diagnostic_never_asks_for_rt_presses() {
+        let told = AtomicU64::new(0);
+        assert_eq!(link_diagnostic(0xa0, false, 1000, &told), None, "just got in");
+        assert_eq!(link_diagnostic(0xa0, true, 9000, &told), None, "electric: said by the link line already");
+        let line = link_diagnostic(0xa0, false, 3000, &told).expect("3 s without an update");
+        assert!(line.contains("0xa0") && !line.contains("RT"), "{line}");
+        assert_eq!(link_diagnostic(0xa0, false, 6000, &told), None, "once per gearbox");
+        assert!(link_diagnostic(0xb0, false, 3000, &told).is_some());
     }
 
     /// The player's vehicle in these tests.
@@ -2407,6 +2500,44 @@ mod tests {
         assert_eq!(cut.entered(0x1000), None, "the oldest was dropped");
         assert_eq!(cut.entered(0x5000), Some(0));
         assert_eq!(cut.entered(0x2000), Some(2));
+    }
+
+    #[test]
+    fn a_second_update_before_the_first_returns_keeps_the_games_drive_state() {
+        let gb = 0x7000_0000u64;
+        let mut cut = DriveCut::new();
+        // Two updates of the same gearbox under way (a prediction sim on another thread): both entered, nothing
+        // to restore; the first returns and cuts (the game's state 1 saved); the second returns and reads ours.
+        assert_eq!((cut.entered(gb), cut.entered(gb)), (None, None));
+        assert_eq!(cut.returned(gb, 1, true), Some(DRIVE_NONE));
+        assert_eq!(cut.returned(gb, DRIVE_NONE, true), Some(DRIVE_NONE));
+        assert_eq!(cut.entered(gb), Some(1), "the game's own, not ours");
+        // One after the other (the same step twice): each restores, then cuts again.
+        assert_eq!(cut.returned(gb, 2, true), Some(DRIVE_NONE));
+        assert_eq!(cut.entered(gb), Some(2));
+        assert_eq!(cut.returned(gb, 2, true), Some(DRIVE_NONE));
+        assert_eq!(cut.entered(gb), Some(2));
+        assert!(!cut.any());
+    }
+
+    #[test]
+    fn limits_of_overlapping_updates_go_back_to_the_games() {
+        let gb = 0x7000_0000u64;
+        let mut g = LimitGuard::new();
+        // One update: the game's (6, 0) read at entry, ours (3, 3) written, the game's put back.
+        assert_eq!(g.game_limits(gb, (6, 0)), (6, 0));
+        g.hold(gb, (6, 0));
+        // A second update of it enters before the first returns: it reads ours, the game's are still (6, 0).
+        assert_eq!(g.game_limits(gb, (3, 3)), (6, 0));
+        g.hold(gb, (6, 0));
+        assert_eq!(g.game_limits(0x7000_1000, (5, 1)), (5, 1), "another gearbox: as read");
+        assert_eq!(g.release(gb), Some((6, 0)));
+        assert_eq!(g.release(gb), Some((6, 0)), "the second puts the game's back too");
+        assert_eq!(g.release(gb), None, "nothing under way");
+        // One after the other: each reads the game's.
+        g.hold(gb, (6, 0));
+        assert_eq!(g.release(gb), Some((6, 0)));
+        assert_eq!(g.game_limits(gb, (6, 1)), (6, 1), "the game changed its own since: as read");
     }
 
     #[test]
