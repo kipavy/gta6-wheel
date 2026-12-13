@@ -5,8 +5,43 @@ use crate::types::{CarState, Effects};
 
 /// Compute the effects for this tick.
 pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effects {
-    let _ = (car, rumble, s);
-    Effects { spring_sat: 1, ..Effects::default() }
+    let car = match car {
+        Some(c) if s.ffb => c,
+        _ => return Effects::default(),
+    };
+    let speed = if car.speed_fraction.is_nan() { 0.0 } else { car.speed_fraction.clamp(0.0, 1.0) };
+
+    let spring_pct = (s.spring as f32 + s.spring_speed as f32 * speed).clamp(0.0, 100.0);
+    let spring_coeff = ((spring_pct * 100.0).round() as i32).clamp(0, 10_000);
+
+    let damper = s.damper.min(100) as i32;
+    let damper_coeff = if speed <= 0.5 { damper * 100 } else { damper * 50 };
+
+    let (low, high) = rumble;
+    let loud = low.max(high) as u64;
+    let rumble_pct = s.rumble.min(100) as u64;
+    let mut shake_magnitude = ((loud * rumble_pct * 100 + 32_767) / 65_535) as u32;
+    let mut shake_period_us = if loud == 0 {
+        0
+    } else if high >= low {
+        25_000
+    } else {
+        60_000
+    };
+    if car.refused {
+        shake_magnitude = 6000;
+        if shake_period_us == 0 {
+            shake_period_us = 25_000;
+        }
+    }
+
+    Effects {
+        spring_coeff,
+        spring_sat: 10_000,
+        damper_coeff,
+        shake_magnitude: shake_magnitude.min(10_000),
+        shake_period_us,
+    }
 }
 
 #[cfg(test)]
