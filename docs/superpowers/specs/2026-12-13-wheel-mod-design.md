@@ -136,6 +136,9 @@ Three layers, one crate each (Rust workspace), so reuse means writing a new adap
 - Target hardware: PXN V99 with 3 pedals and 6+1 shifter; brother plays on his own PC on VODKA.
 - Nothing installed on Killian's PC; builds on GitHub Actions.
 - Full feel is the goal (real FFB, 1:1 steering, clutch, H-shifter), not just "it works".
+- Phase 1 is a real release for the brother, once Killian has tried it and judges it good enough; it is the fallback
+  if phase 2 stalls. So phase 1 gets polish, a release and a test checklist.
+- Everything ships in one file: the gearbox (Manual-6 code) is built into the mod, nothing else to install.
 
 ## Calls made by Claude (Killian can override)
 
