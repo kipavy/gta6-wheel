@@ -6,7 +6,6 @@ members = ["crates/wheel-core", "crates/game-gta6-xbox-1021", "crates/port-vodka
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/kipavy/gta6-wheel"
 
 [profile.release]
 lto = true

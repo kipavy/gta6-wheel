@@ -18,7 +18,7 @@ fn dll_dir() -> Option<PathBuf> {
         let mut module: HMODULE = core::ptr::null_mut();
         let ok = GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            dll_dir as usize as *const u16,
+            dll_dir as fn() -> Option<PathBuf> as usize as *const u16,
             &mut module,
         );
         if ok == 0 {
