@@ -60,7 +60,17 @@ pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
     let gear = pedals::pedal_gear(d.command, d.car.map(|c| c.gear), d.car.and_then(|c| c.seq_held));
     // The speed a tenth of a second ahead from the matrix; else the gearbox estimate, the gear giving the sign.
     let (speed, source) = match (d.matrix, d.car) {
-        (Some((v, a)), _) => (pedals::predicted_kmh(v, a), SpeedSource::Matrix),
+        (Some((v, a)), car) => {
+            let mut kmh = pedals::predicted_kmh(v, a);
+            // Reading backward while the gearbox clearly drives forward: not believed for this tick (a spike, run 4);
+            // R11 would put the brake on the game's RT, an accelerator. The source stays the matrix.
+            let forward = |c: &CarState| pedals::gearbox_moves_forward(c.gear, c.speed_fraction, c.idle_fraction);
+            if let Some(c) = car.filter(|c| kmh < 0.0 && forward(c)) {
+                // The shown gear is forward here: the estimate reads forward.
+                kmh = pedals::fallback_speed_kmh(c.gear, c.speed_fraction, c.idle_fraction);
+            }
+            (kmh, SpeedSource::Matrix)
+        }
         // Never negative in a forward gear: rolling back (R11, the brake on RT) only from the trusted matrix.
         (None, Some(c)) => (
             pedals::fallback_speed_kmh(gear.unwrap_or(c.gear), c.speed_fraction, c.idle_fraction),
@@ -198,6 +208,36 @@ mod tests {
         // The matrix (trusted) rolling back: R11.
         let d = tick(0.0, 0.9, GearMode::HPattern, GearCommand::Hold(1), car(1), Some((-6.0, 0.0)));
         assert_eq!(d.pad.rt, trigger(0.9));
+    }
+
+    #[test]
+    fn a_backward_spike_while_the_gearbox_drives_forward_never_puts_the_brake_on_rt() {
+        // Run 4: the matrix read -196 km/h while driving forward. In 3rd at 30% of top speed: the brake stays the
+        // game's brake (LT), from the gearbox estimate; the routing still says matrix (no source flip).
+        let mut c = car(3);
+        if let Some(c) = c.as_mut() {
+            c.speed_fraction = 0.3;
+        }
+        let d = tick(0.0, 0.9, GearMode::HPattern, GearCommand::Hold(3), c, Some((-196.0, -2000.0)));
+        assert_eq!((d.pad.lt, d.pad.rt, d.routing), (trigger(0.9), 0, Some(SpeedSource::Matrix)));
+        // Truly rolling back in 1st on a slope (the gearbox at idle): R11 still works.
+        let d = tick(0.0, 0.9, GearMode::HPattern, GearCommand::Hold(1), car(1), Some((-6.0, 0.0)));
+        assert_eq!((d.pad.lt, d.pad.rt), (0, trigger(0.9)));
+    }
+
+    #[test]
+    fn a_lost_car_is_stock_whatever_the_gear_and_the_speed() {
+        // No gearbox (lost, or not found yet): stock triggers in every gear, whatever the matrix reads.
+        for cmd in [GearCommand::Hold(-1), GearCommand::Hold(0), GearCommand::Hold(3), GearCommand::Sequential(0)] {
+            for matrix in [None, Some((-196.0, 0.0)), Some((0.0, 0.0)), Some((80.0, 0.0))] {
+                let mode =
+                    if matches!(cmd, GearCommand::Sequential(_)) { GearMode::Sequential } else { GearMode::HPattern };
+                let d = tick(0.3, 0.7, mode, cmd, None, matrix);
+                let stock = (trigger(0.7), trigger(0.3), None);
+                assert_eq!((d.pad.lt, d.pad.rt, d.routing), stock, "{cmd:?} {matrix:?}");
+                assert_eq!(d.finder_rt, 0.3, "the finder sees the throttle pedal");
+            }
+        }
     }
 
     #[test]

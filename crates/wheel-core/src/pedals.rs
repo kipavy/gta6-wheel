@@ -91,6 +91,12 @@ pub fn predicted_kmh(speed_kmh: f32, accel_kmh_s: f32) -> f32 {
     if ahead * speed_kmh <= 0.0 { 0.0 } else { ahead }
 }
 
+/// Whether the gearbox clearly says the car moves forward: a forward gear shown, its estimate well above what it
+/// reads at idle (twice, plus 3% of the top speed). A matrix reading backward then is not believed (a spike, run 4).
+pub fn gearbox_moves_forward(gear: i32, speed_fraction: f32, idle_fraction: f32) -> bool {
+    gear >= 1 && speed_fraction > idle_fraction.max(0.0) * 2.0 + 0.03
+}
+
 /// Whether the vehicle's own (matrix) speed is trusted, per vehicle: dropped for good (until [`MatrixTrust::reset`])
 /// when the gearbox clearly says the car moves (in 2nd or higher, well above its idle reading: not a launch or a
 /// burnout in first) while the matrix speed (signed) stays under [`STOPPED_KMH`] for more than [`DISTRUST_MS`]:
@@ -122,7 +128,7 @@ impl MatrixTrust {
         idle_fraction: f32,
         now_ms: u64,
     ) -> Option<bool> {
-        let gearbox_moves = gear >= 2 && speed_fraction > idle_fraction.max(0.0) * 2.0 + 0.03;
+        let gearbox_moves = gear >= 2 && gearbox_moves_forward(gear, speed_fraction, idle_fraction);
         // Signed: a matrix reading backward while the gearbox moves forward (an inverted forward row) disagrees too;
         // with R11 it would put the brake on the game's RT, an accelerator.
         let disagree = gearbox_moves && matrix_kmh.is_some_and(|v| v < STOPPED_KMH);
@@ -268,6 +274,18 @@ mod tests {
         assert_eq!(predicted_kmh(10.0, 0.0), 10.0);
         // Garbage acceleration: as is.
         assert_eq!(predicted_kmh(10.0, f32::NAN), 10.0);
+    }
+
+    #[test]
+    fn the_gearbox_clearly_moving_forward() {
+        // 3rd at 30% of top speed, idle reading 5%: moving. At idle, in N or R, or with no numbers: not.
+        assert!(gearbox_moves_forward(3, 0.3, 0.05));
+        assert!(gearbox_moves_forward(1, 0.3, 0.05));
+        assert!(!gearbox_moves_forward(3, 0.1, 0.05), "under twice the idle reading plus 3%");
+        assert!(!gearbox_moves_forward(0, 0.3, 0.05));
+        assert!(!gearbox_moves_forward(-1, 0.3, 0.05));
+        assert!(!gearbox_moves_forward(3, f32::NAN, 0.05));
+        assert!(gearbox_moves_forward(3, 0.3, f32::NAN), "an unknown idle reading counts as 0");
     }
 
     #[test]

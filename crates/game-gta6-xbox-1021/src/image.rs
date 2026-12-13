@@ -52,33 +52,30 @@ pub fn base() -> Option<usize> {
     }
 }
 
-/// Whether `len` bytes at `at` are committed and readable (one region). Manual-6's `readable()`, also refusing
-/// execute-only pages.
-#[cfg(windows)]
-pub(crate) fn readable(at: usize, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE, PAGE_GUARD, PAGE_NOACCESS,
-    };
-    // SAFETY: an all-zero MEMORY_BASIC_INFORMATION is a valid value (plain integers and pointers).
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a query of our own address space into a struct of ours, of the size given.
-    let n = unsafe { VirtualQuery(at as *const _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
-    n != 0
-        && info.State == MEM_COMMIT
-        && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
-        && info.Protect & 0xff != PAGE_EXECUTE
-        && at.checked_add(len).is_some_and(|end| end <= (info.BaseAddress as usize).saturating_add(info.RegionSize))
-}
-
-/// Copies `out.len()` bytes from `at` if they are readable.
+/// Copies `out.len()` bytes from `at` if they are readable: `ReadProcessMemory` on our own process, which fails
+/// cleanly on memory that is not committed or not readable, and cannot race a free between a check and the copy.
+///
+/// Not a `VirtualQuery` check then a copy: `VirtualQuery` works out the size of the whole region holding `at`
+/// by walking its pages, and VODKA keeps the title's memory in huge committed regions, so one query can take
+/// milliseconds. Run 4: the player poller loop took 250 ms instead of 16 ms, the seat walk (about 45 reads)
+/// being its only heavy work.
+/// (Guard pages only sit at the bottom of thread stacks; the pointers read here are checked heap entities.)
 #[cfg(windows)]
 pub(crate) fn read_into(at: usize, out: &mut [u8]) -> bool {
-    if !readable(at, out.len()) {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if out.is_empty() {
+        return true;
+    }
+    if at < 0x1_0000 || at.checked_add(out.len()).map_or(true, |end| end >> 47 != 0) {
         return false;
     }
-    // SAFETY: committed and readable memory of our own process, `out.len()` bytes, into our buffer.
-    unsafe { std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), out.len()) };
-    true
+    let mut got: usize = 0;
+    // SAFETY: our own process (pseudo handle), into our buffer of `out.len()` bytes; the kernel checks the source.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), at as *const _, out.as_mut_ptr().cast(), out.len(), &mut got)
+    };
+    ok != 0 && got == out.len()
 }
 
 /// Looks through the loaded modules for the title image.

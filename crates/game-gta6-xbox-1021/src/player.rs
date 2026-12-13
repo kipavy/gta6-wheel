@@ -6,8 +6,9 @@
 //! ad61e45734ef790fe2de3f16e425eb566e48fc2d, by its authors. License: GPL-3.0 (this crate is GPL-3.0-or-later).
 //! The chain is VODKA's, offset for offset and check for check (every `ptr_ok`, bound and type-byte check);
 //! what differs: every read goes through a reader that refuses memory that is not committed and readable
-//! (VirtualQuery), so a freed entity gives "unknown" instead of a fault, and any failed read means "not in a
-//! vehicle". VODKA's map-screen check (`mouselook::map_active`) is VODKA's own state and is not ported.
+//! (`ReadProcessMemory` on our own process), so a freed entity gives "unknown" instead of a fault, and any failed
+//! read means "not in a vehicle". VODKA's map-screen check (`mouselook::map_active`) is VODKA's own state and is
+//! not ported.
 //!
 //! Memory reads only, no natives, no hook: [`start`] runs a poller on our own thread (every 50 ms, like VODKA's
 //! pad thread) that publishes the result to atomics; [`player_vehicle`] reads them (cheap, from any thread,
@@ -18,7 +19,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Release};
 
 const UI_FRONTEND_ACTIVE: u64 = 0x0984_8c01;
 const USER_PAUSE: u64 = 0x0abb_e2e0;
@@ -472,6 +473,12 @@ pub(crate) fn wheel_vehicle() -> u64 {
     wheel_ptr(PUBLISHED.load(Acquire))
 }
 
+/// The ECS handle of the vehicle the player sits in (as last published; with [`wheel_vehicle`] it tells a vehicle
+/// from a later one at the same address). One atomic load.
+pub(crate) fn wheel_vehicle_handle() -> u32 {
+    PUBLISHED_EXTRA.load(Acquire) as u32
+}
+
 /// [`wheel_vehicle`] from the packed word.
 fn wheel_ptr(a: u64) -> u64 {
     let kind = VehicleKind::from_code((a >> 48) as u8, 0);
@@ -489,63 +496,129 @@ pub(crate) fn read_guarded(at: u64, len: usize) -> Option<Vec<u8>> {
     crate::image::read_into(usize::try_from(at).ok()?, &mut v).then_some(v)
 }
 
-/// Starts the poller for the image at `base` (once, after the image is found): every 50 ms it samples the
-/// player's vehicle, publishes debounced changes, and runs the gearbox calibration scan when one is pending. While
-/// the player drives, the vehicle's matrix speed every 16 ms.
+/// Whether the game is in play (not paused, not in its frontend), as the seat walk last saw it.
+static IN_PLAY: AtomicBool = AtomicBool::new(false);
+
+/// How long something takes, over its first [`TIMING_SAMPLES`] measurements while the player drives: told once.
+#[derive(Debug, Default)]
+pub(crate) struct Timing {
+    n: u32,
+    total_us: u64,
+    max_us: u64,
+    told: bool,
+}
+
+/// Measurements before [`Timing`] tells its average and maximum.
+const TIMING_SAMPLES: u32 = 120;
+
+impl Timing {
+    /// One measurement (µs): `Some((average ms, max ms))` once, at the [`TIMING_SAMPLES`]th.
+    pub(crate) fn add(&mut self, us: u64) -> Option<(f32, f32)> {
+        if self.told {
+            return None;
+        }
+        self.n += 1;
+        self.total_us = self.total_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+        if self.n < TIMING_SAMPLES {
+            return None;
+        }
+        self.told = true;
+        Some((self.total_us as f32 / self.n as f32 / 1000.0, self.max_us as f32 / 1000.0))
+    }
+
+    /// Out of the car or paused before it told: the count starts over.
+    pub(crate) fn restart(&mut self) {
+        if !self.told {
+            *self = Timing::default();
+        }
+    }
+}
+
+/// Starts the player's threads for the image at `base` (once, after the image is found):
+/// - the seat poller, every 50 ms: samples the player's vehicle, publishes debounced changes, and runs the gearbox
+///   calibration scan when one is pending;
+/// - the speed sampler, every 16 ms while the player drives: the vehicle's matrix speed. Its own thread, so the
+///   seat walk (or a calibration scan) never delays it.
 #[cfg(windows)]
 pub(crate) fn start(base: usize) {
-    let spawned = std::thread::Builder::new().name("gta6_wheel player".into()).spawn(move || {
+    use std::time::{Duration, Instant};
+    let seat = std::thread::Builder::new().name("gta6_wheel player".into()).spawn(move || {
         let mut debounce = Debounce::new(None);
-        let mut track = SpeedTrack::default();
-        let mut news = SpeedNews::default();
-        let mut in_play = false;
-        let mut period_count: Option<(std::time::Instant, u32)> = None;
-        let mut period_told: Option<f32> = None;
-        let mut next_walk = std::time::Instant::now();
+        let mut walk_time = Timing::default();
+        let mut next = Instant::now();
         loop {
-            let now = std::time::Instant::now();
-            if now >= next_walk {
-                next_walk = now + std::time::Duration::from_millis(POLL_MS);
-                match walk(base as u64, &read_guarded) {
-                    Sample::Seen(v) => {
-                        in_play = true;
-                        if let Some(v) = debounce.feed(v) {
-                            publish(v);
-                        }
+            let started = Instant::now();
+            match walk(base as u64, &read_guarded) {
+                Sample::Seen(v) => {
+                    IN_PLAY.store(true, Release);
+                    if let Some(v) = debounce.feed(v) {
+                        publish(v);
                     }
-                    Sample::NotInPlay => in_play = false,
                 }
-                crate::gearbox::calibrate_pending();
+                Sample::NotInPlay => IN_PLAY.store(false, Release),
             }
-            // The speed every 16 ms while the player drives (the brake cut needs it fresh), with the seat otherwise.
-            if in_play {
-                sample_speed(&mut track, &mut news);
-                // The real sampling period while driving (Windows sleeps may round 16 ms up to the timer's 15.6 ms
-                // ticks), measured once over 120 samples.
-                if wheel_vehicle() != 0 && period_told.is_none() {
-                    let (first, n) = period_count.get_or_insert((std::time::Instant::now(), 0));
-                    *n += 1;
-                    if *n > 120 {
-                        let avg = first.elapsed().as_secs_f32() * 1000.0 / (*n - 1) as f32;
-                        period_told = Some(avg);
-                        wheel_core::log::line(format!("speed: sampling every {avg:.1} ms while driving (measured)"));
-                    }
-                } else if period_told.is_none() {
-                    // Out of the car (or paused): the count starts over.
-                    period_count = None;
+            // How long a walk takes (run 4: the loop took 250 ms), told once after 120 walks while driving.
+            if wheel_vehicle() != 0 {
+                if let Some((avg, max)) = walk_time.add(started.elapsed().as_micros() as u64) {
+                    wheel_core::log::line(format!("player vehicle: a seat walk takes {avg:.2} ms (max {max:.2} ms)"));
                 }
             } else {
-                period_count = None;
+                walk_time.restart();
             }
-            let period = if wheel_vehicle() != 0 { SPEED_POLL_MS } else { POLL_MS };
-            std::thread::sleep(std::time::Duration::from_millis(period));
+            crate::gearbox::calibrate_pending();
+            next += Duration::from_millis(POLL_MS);
+            let now = Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            } else {
+                next = now;
+            }
         }
     });
-    match spawned {
+    if let Err(e) = seat {
+        wheel_core::log::line(format!("player vehicle poller not started: {e} (the wheel stays idle)"));
+        return;
+    }
+    let speed = std::thread::Builder::new().name("gta6_wheel speed".into()).spawn(move || {
+        let mut track = SpeedTrack::default();
+        let mut news = SpeedNews::default();
+        let mut period = Timing::default();
+        let mut last: Option<Instant> = None;
+        loop {
+            let driving = IN_PLAY.load(Acquire) && wheel_vehicle() != 0;
+            if driving {
+                sample_speed(&mut track, &mut news);
+                // The real sampling period while driving, measured once over 120 samples.
+                let now = Instant::now();
+                if let Some(at) = last {
+                    if let Some((avg, max)) = period.add(now.duration_since(at).as_micros() as u64) {
+                        wheel_core::log::line(format!(
+                            "speed: sampling every {avg:.1} ms while driving (max {max:.1} ms, measured)"
+                        ));
+                    }
+                }
+                last = Some(now);
+            } else {
+                last = None;
+                period.restart();
+                // In play on foot: one sample with no vehicle resets the track. Paused: nothing (the track starts
+                // over on the gap).
+                if IN_PLAY.load(Acquire) {
+                    sample_speed(&mut track, &mut news);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(if driving { SPEED_POLL_MS } else { POLL_MS }));
+        }
+    });
+    match speed {
         Ok(_) => wheel_core::log::line(
-            "player vehicle: polling every 50 ms (memory reads, after VODKA); its speed every 16 ms while driving",
+            "player vehicle: polling every 50 ms (memory reads, after VODKA); its speed every 16 ms while driving \
+             (own thread)",
         ),
-        Err(e) => wheel_core::log::line(format!("player vehicle poller not started: {e} (the wheel stays idle)")),
+        Err(e) => {
+            wheel_core::log::line(format!("speed sampler not started: {e} (the pedals use the gearbox estimate)"))
+        }
     }
 }
 
@@ -592,11 +665,58 @@ pub(crate) fn read_matrix(read: Read, veh: u64) -> Option<Matrix> {
     Some(Matrix { rows: [row(0)?, row(1)?, row(2)?, row(3)?] })
 }
 
+/// A matrix read the game was not writing at the time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Stable {
+    /// Two reads in a row agreed (`None`: unreadable).
+    Read(Option<Matrix>),
+    /// Every pair of reads differed: the game kept writing it (a torn copy would mix two frames); skip the sample.
+    Torn,
+}
+
+/// Read pairs tried by [`read_matrix_stable`].
+const STABLE_TRIES: usize = 3;
+
+/// The entity matrix of `veh`, read until two reads in a row agree (at most [`STABLE_TRIES`] pairs): a 64-byte
+/// copy is not atomic, and one taken while the physics writes the matrix mixes two frames (run 4's spikes).
+pub(crate) fn read_matrix_stable(read: Read, veh: u64) -> Stable {
+    let mut last = read_matrix(read, veh);
+    for _ in 0..STABLE_TRIES {
+        let again = read_matrix(read, veh);
+        // Bit-for-bit (`PartialEq` on f32 would never call two NaNs equal).
+        let same = match (last, again) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.rows.iter().flatten().zip(b.rows.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits())
+            }
+            _ => false,
+        };
+        if same {
+            return Stable::Read(again);
+        }
+        last = again;
+    }
+    Stable::Torn
+}
+
 /// The speed is the position change over at least [`SPEED_WINDOW_MS`] (physics may step slower than the 16 ms
 /// poll; a shorter window would read 0 or double). Samples closer than [`SPEED_MIN_DT_MS`] are not taken; a
 /// sample more than [`SPEED_GAP_MS`] after the last starts over (a pause, a hitch). A speed above
 /// [`SPEED_JUMP_KMH`] is a teleport. The acceleration is the speed change over at least [`ACCEL_WINDOW_MS`].
+///
+/// A reading further from the smoothed speed than the car can change speed in the time is an outlier: dropped (its
+/// position is not kept), the previous speed stays. The limit is [`OUTLIER_FLOOR_KMH`] plus [`MAX_ACCEL_KMH_S`]
+/// for the time, plus [`OUTLIER_SHARE`] of the speed: the window holds a whole number of physics steps (30 Hz:
+/// one step is 2/3 of the 48 ms window), so an honest reading can be off by that share. Run 4's spikes (-196 km/h
+/// forward and -252 sideways while driving forward) are far outside it. After [`OUTLIER_MAX`] in a row the car
+/// really did change speed (a crash): it starts over from there. The first reading after a start is used once the
+/// next agrees.
 const SPEED_WINDOW_MS: u64 = 48;
+/// 15 m/s² in km/h per s (hard braking is about 10 m/s²).
+const MAX_ACCEL_KMH_S: f32 = 54.0;
+const OUTLIER_FLOOR_KMH: f32 = 10.0;
+const OUTLIER_SHARE: f32 = 0.7;
+const OUTLIER_MAX: u32 = 3;
 const SPEED_MIN_DT_MS: u64 = 5;
 const SPEED_GAP_MS: u64 = 500;
 const SPEED_JUMP_KMH: f32 = 600.0;
@@ -647,8 +767,28 @@ pub(crate) struct SpeedTrack {
     fwd: Ring<f32>,
     /// The smoothed speeds (km/h) along rows 0, 1, 2.
     smoothed: Option<[f32; 3]>,
+    /// The first reading since the start, waiting for the next one to agree.
+    first: Option<[f32; 3]>,
+    /// Outliers in a row.
+    rejects: u32,
+    /// Outliers dropped in this vehicle (for the log; kept across starts over).
+    pub(crate) dropped: u32,
     /// The smoothed forward acceleration (km/h per s).
     accel: f32,
+}
+
+/// The largest difference (any axis, km/h) between two readings `dt_ms` apart that a car moving at `speed_kmh`
+/// (any direction) can show: see [`SPEED_WINDOW_MS`].
+fn speed_change_limit(dt_ms: u64, speed_kmh: f32) -> f32 {
+    OUTLIER_FLOOR_KMH + MAX_ACCEL_KMH_S * dt_ms as f32 / 1000.0 + OUTLIER_SHARE * speed_kmh.abs()
+}
+
+fn norm(v: &[f32; 3]) -> f32 {
+    dot(v, v).sqrt()
+}
+
+fn far(a: &[f32; 3], b: &[f32; 3], limit: f32) -> bool {
+    a.iter().zip(b).any(|(x, y)| (x - y).abs() > limit)
 }
 
 impl SpeedTrack {
@@ -659,7 +799,7 @@ impl SpeedTrack {
 
     /// One sample at `now_ms`: the vehicle (0: none) and its matrix (None: unreadable). Returns the speed (km/h,
     /// smoothed) along the matrix's rows 0 (right), 1 (forward), 2 (up), or None (no vehicle, an implausible
-    /// matrix, the first samples, a gap or a jump: it starts over).
+    /// matrix, the first samples, a gap or a jump: it starts over). An outlier keeps the previous speed.
     pub(crate) fn sample(&mut self, veh: u64, m: Option<Matrix>, now_ms: u64) -> Option<[f32; 3]> {
         let m = match m {
             Some(m) if veh != 0 && m.plausible() => m,
@@ -670,7 +810,8 @@ impl SpeedTrack {
         };
         let pos = m.rows[3];
         let restart = |t: &mut SpeedTrack| {
-            *t = SpeedTrack { veh, ..SpeedTrack::default() };
+            let dropped = if t.veh == veh { t.dropped } else { 0 };
+            *t = SpeedTrack { veh, dropped, ..SpeedTrack::default() };
             t.pos.push(pos, now_ms);
             None
         };
@@ -685,8 +826,8 @@ impl SpeedTrack {
         if dt_last > SPEED_GAP_MS {
             return restart(self);
         }
-        self.pos.push(pos, now_ms);
         let Some((old, at)) = self.pos.at_least(now_ms, SPEED_WINDOW_MS) else {
+            self.pos.push(pos, now_ms);
             return self.smoothed;
         };
         let dt = now_ms.saturating_sub(at).max(1);
@@ -697,13 +838,37 @@ impl SpeedTrack {
         if dot(&d, &d).sqrt() * per_s * 3.6 > SPEED_JUMP_KMH || raw.iter().any(|v| !v.is_finite()) {
             return restart(self);
         }
-        let s = match self.smoothed {
-            Some(o) => {
+        let s = match (self.smoothed, self.first) {
+            (Some(o), _) => {
+                if far(&raw, &o, speed_change_limit(dt_last + dt, norm(&o))) {
+                    // Not physical: dropped, its position not kept (it would spoil the next readings too).
+                    self.rejects += 1;
+                    self.dropped = self.dropped.saturating_add(1);
+                    if self.rejects >= OUTLIER_MAX {
+                        // That many in a row: the car really changed speed (a crash). Start over from here.
+                        return restart(self);
+                    }
+                    return self.smoothed;
+                }
                 let mix = |i: usize| (1.0 - SPEED_NEW) * o[i] + SPEED_NEW * raw[i];
                 [mix(0), mix(1), mix(2)]
             }
-            None => raw,
+            (None, None) => {
+                self.first = Some(raw);
+                self.pos.push(pos, now_ms);
+                return None;
+            }
+            (None, Some(f)) => {
+                if far(&raw, &f, speed_change_limit(dt_last + dt, norm(&f))) {
+                    // The two first readings disagree: one is wrong; start over.
+                    self.dropped = self.dropped.saturating_add(1);
+                    return restart(self);
+                }
+                raw
+            }
         };
+        self.rejects = 0;
+        self.pos.push(pos, now_ms);
         if let Some((v0, t0)) = self.fwd.at_least(now_ms, ACCEL_WINDOW_MS) {
             let a = (s[1] - v0) * 1000.0 / now_ms.saturating_sub(t0).max(1) as f32;
             if a.is_finite() {
@@ -752,6 +917,8 @@ struct SpeedNews {
     told_ok: bool,
     told_bad: bool,
     bad_samples: u32,
+    /// Samples skipped because the game kept writing the matrix.
+    torn: u32,
     next_diag: u64,
 }
 
@@ -759,7 +926,18 @@ struct SpeedNews {
 #[cfg(windows)]
 fn sample_speed(track: &mut SpeedTrack, news: &mut SpeedNews) {
     let veh = wheel_vehicle();
-    let m = (veh != 0).then(|| read_matrix(&read_guarded, veh)).flatten();
+    let m = if veh == 0 {
+        None
+    } else {
+        match read_matrix_stable(&read_guarded, veh) {
+            Stable::Read(m) => m,
+            // The game kept writing it: skip this sample (the last speed stays published).
+            Stable::Torn => {
+                news.torn = news.torn.saturating_add(1);
+                return;
+            }
+        }
+    };
     let now = ms();
     if veh != news.veh {
         *news = SpeedNews { veh, ..SpeedNews::default() };
@@ -803,7 +981,11 @@ fn sample_speed(track: &mut SpeedTrack, news: &mut SpeedNews) {
     if let Some([a, b, c]) = speeds {
         if now >= news.next_diag && (a.abs() > 3.0 || b.abs() > 3.0) {
             news.next_diag = now + 5000;
-            wheel_core::log::line(format!("speed: {b:+.1} km/h forward (row 1); row 0 {a:+.1}, row 2 {c:+.1}"));
+            wheel_core::log::line(format!(
+                "speed: {b:+.1} km/h forward (row 1); row 0 {a:+.1}, row 2 {c:+.1} ({} outlier(s) dropped, {} torn \
+                 read(s) skipped in this vehicle)",
+                track.dropped, news.torn
+            ));
         }
     }
 }
@@ -1090,27 +1272,33 @@ mod tests {
         assert!(!bad.plausible());
     }
 
+    /// Samples a matrix heading `fwd` moving by `step` (m) every 100 ms from `start`: the first two give nothing (a
+    /// start, then a first reading waiting for the next to agree), the third the speed.
+    fn steady(fwd: [f32; 2], start: [f32; 3], step: [f32; 3]) -> [Option<[f32; 3]>; 3] {
+        let mut t = SpeedTrack::default();
+        let mut out = [None; 3];
+        for (k, o) in out.iter_mut().enumerate() {
+            let p = [start[0] + step[0] * k as f32, start[1] + step[1] * k as f32, start[2] + step[2] * k as f32];
+            *o = t.sample(VEH, Some(heading(fwd, p)), k as u64 * 100);
+        }
+        out
+    }
+
     #[test]
     fn speed_along_the_vehicles_own_axes() {
-        // Heading north (+y): 1 m in 100 ms along +y is 36 km/h forward.
-        let mut t = SpeedTrack::default();
-        assert_eq!(t.sample(VEH, Some(heading([0.0, 1.0], [10.0, 20.0, 5.0])), 1000), None, "first sample");
-        let v = t.sample(VEH, Some(heading([0.0, 1.0], [10.0, 21.0, 5.0])), 1100).expect("speed");
+        // Heading north (+y): 1 m every 100 ms along +y is 36 km/h forward.
+        let [a, b, v] = steady([0.0, 1.0], [10.0, 20.0, 5.0], [0.0, 1.0, 0.0]);
+        assert_eq!((a, b), (None, None), "a start, then a first reading waiting for the next");
+        let v = v.expect("speed");
         assert!((v[1] - 36.0).abs() < 0.01 && v[0].abs() < 0.01 && v[2].abs() < 0.01, "{v:?}");
         // Heading east (+x), rolling back west: negative.
-        let mut t = SpeedTrack::default();
-        t.sample(VEH, Some(heading([1.0, 0.0], [10.0, 20.0, 5.0])), 0);
-        let v = t.sample(VEH, Some(heading([1.0, 0.0], [9.5, 20.0, 5.0])), 100).expect("speed");
+        let v = steady([1.0, 0.0], [10.0, 20.0, 5.0], [-0.5, 0.0, 0.0])[2].expect("speed");
         assert!((v[1] + 18.0).abs() < 0.01, "{v:?}");
         // Sliding sideways: nothing forward.
-        let mut t = SpeedTrack::default();
-        t.sample(VEH, Some(heading([1.0, 0.0], [0.0, 0.0, 0.0])), 0);
-        let v = t.sample(VEH, Some(heading([1.0, 0.0], [0.0, 1.0, 0.0])), 100).expect("speed");
+        let v = steady([1.0, 0.0], [0.0; 3], [0.0, 1.0, 0.0])[2].expect("speed");
         assert!(v[1].abs() < 0.01 && (v[0].abs() - 36.0).abs() < 0.01, "{v:?}");
         // Standing still: zero.
-        let mut t = SpeedTrack::default();
-        t.sample(VEH, Some(heading([0.0, 1.0], [5.0, 5.0, 5.0])), 0);
-        let v = t.sample(VEH, Some(heading([0.0, 1.0], [5.0, 5.0, 5.0])), 50).expect("speed");
+        let v = steady([0.0, 1.0], [5.0; 3], [0.0; 3])[2].expect("speed");
         assert_eq!(v, [0.0, 0.0, 0.0]);
     }
 
@@ -1118,29 +1306,147 @@ mod tests {
     fn speed_is_smoothed_and_starts_over_on_change() {
         let mut t = SpeedTrack::default();
         let at = |y: f32| Some(heading([0.0, 1.0], [0.0, y, 0.0]));
+        // 36 km/h (1 m per 100 ms).
         t.sample(VEH, at(0.0), 0);
-        assert!((t.sample(VEH, at(1.0), 100).expect("speed")[1] - 36.0).abs() < 0.01);
+        t.sample(VEH, at(1.0), 100);
+        assert!((t.sample(VEH, at(2.0), 200).expect("speed")[1] - 36.0).abs() < 0.01);
         // Then still: 30% left (light smoothing), not 0 at once.
-        let v = t.sample(VEH, at(1.0), 200).expect("speed")[1];
+        let v = t.sample(VEH, at(2.0), 300).expect("speed")[1];
         assert!((v - 10.8).abs() < 0.01, "{v}");
         // Samples closer than 5 ms: the last value, the position not taken.
-        assert_eq!(t.sample(VEH, at(1.0), 202).map(|v| v[1]), Some(v));
-        // Another vehicle: starts over.
-        assert_eq!(t.sample(VEH + 0x100, at(1.0), 300), None);
-        assert!(t.sample(VEH + 0x100, at(1.0), 400).is_some());
+        assert_eq!(t.sample(VEH, at(2.0), 302).map(|v| v[1]), Some(v));
+        // Another vehicle: starts over (a start, a first reading, then the speed).
+        assert_eq!(t.sample(VEH + 0x100, at(2.0), 400), None);
+        assert_eq!(t.sample(VEH + 0x100, at(2.0), 500), None);
+        assert!(t.sample(VEH + 0x100, at(2.0), 600).is_some());
         // No vehicle, an unreadable or implausible matrix: None and start over.
-        assert_eq!(t.sample(0, at(1.0), 500), None);
-        assert_eq!(t.sample(VEH, None, 600), None);
-        assert_eq!(t.sample(VEH, at(1.0), 700), None);
-        assert_eq!(t.sample(VEH, Some(Matrix { rows: [[0.0; 3]; 4] }), 800), None);
-        assert_eq!(t.sample(VEH, at(1.0), 900), None);
-        assert!(t.sample(VEH, at(1.0), 1000).is_some());
+        assert_eq!(t.sample(0, at(2.0), 700), None);
+        assert_eq!(t.sample(VEH, None, 800), None);
+        assert_eq!(t.sample(VEH, at(2.0), 900), None);
+        assert_eq!(t.sample(VEH, Some(Matrix { rows: [[0.0; 3]; 4] }), 1000), None);
+        assert_eq!(t.sample(VEH, at(2.0), 1100), None);
+        assert_eq!(t.sample(VEH, at(2.0), 1200), None);
+        assert!(t.sample(VEH, at(2.0), 1300).is_some());
         // A gap (paused, a hitch over 500 ms): starts over.
-        assert_eq!(t.sample(VEH, at(1.0), 1600), None);
-        assert!(t.sample(VEH, at(1.0), 1650).is_some());
+        assert_eq!(t.sample(VEH, at(2.0), 1900), None);
+        assert_eq!(t.sample(VEH, at(2.0), 1950), None);
+        assert!(t.sample(VEH, at(2.0), 2000).is_some());
         // A jump (teleport: 100 m in 50 ms): starts over.
-        assert_eq!(t.sample(VEH, at(101.0), 1700), None);
-        assert!(t.sample(VEH, at(101.0), 1750).is_some());
+        assert_eq!(t.sample(VEH, at(102.0), 2050), None);
+        assert_eq!(t.sample(VEH, at(102.0), 2100), None);
+        assert!(t.sample(VEH, at(102.0), 2150).is_some());
+    }
+
+    /// Positions of a car heading north at 72 km/h (2 m per 100 ms), `dy` / `dx` m off its true place.
+    fn north_72(ms: u64, dy: f32, dx: f32) -> Option<Matrix> {
+        Some(heading([0.0, 1.0], [dx, ms as f32 * 0.02 + dy, 0.0]))
+    }
+
+    #[test]
+    fn a_spike_is_dropped_and_the_speed_stays() {
+        let mut t = SpeedTrack::default();
+        let mut last = None;
+        for k in 0..=30u64 {
+            last = t.sample(VEH, north_72(k * 16, 0.0, 0.0), k * 16);
+        }
+        let before = last.expect("speed");
+        assert!((before[1] - 72.0).abs() < 1.0, "{before:?}");
+        // Run 4: one reading 4 m behind and 3 m to the side (about -228 km/h forward, -225 sideways): dropped,
+        // the speed stays.
+        assert_eq!(t.sample(VEH, north_72(31 * 16, -4.0, -3.0), 31 * 16), Some(before));
+        assert_eq!(t.dropped, 1);
+        // The next honest readings carry on (the spike's position was not kept).
+        for k in 32..=40u64 {
+            let v = t.sample(VEH, north_72(k * 16, 0.0, 0.0), k * 16).expect("speed");
+            assert!((v[1] - 72.0).abs() < 1.0 && v[0].abs() < 1.0, "{k}: {v:?}");
+        }
+        assert_eq!(t.dropped, 1);
+    }
+
+    #[test]
+    fn three_outliers_in_a_row_are_believed() {
+        // The car really is elsewhere now (a crash, the game moving it): after 3 readings, it starts over and
+        // reads the speed again from there.
+        let mut t = SpeedTrack::default();
+        for k in 0..=30u64 {
+            t.sample(VEH, north_72(k * 16, 0.0, 0.0), k * 16);
+        }
+        let before = t.sample(VEH, north_72(31 * 16, 0.0, 0.0), 31 * 16).expect("speed");
+        assert_eq!(t.sample(VEH, north_72(32 * 16, -6.0, 0.0), 32 * 16), Some(before));
+        assert_eq!(t.sample(VEH, north_72(33 * 16, -6.0, 0.0), 33 * 16), Some(before));
+        assert_eq!(t.sample(VEH, north_72(34 * 16, -6.0, 0.0), 34 * 16), None, "started over");
+        let mut v = None;
+        for k in 35..=42u64 {
+            v = t.sample(VEH, north_72(k * 16, -6.0, 0.0), k * 16);
+        }
+        let v = v.expect("speed again");
+        assert!((v[1] - 72.0).abs() < 1.0, "{v:?}");
+        assert_eq!(t.dropped, 3);
+    }
+
+    #[test]
+    fn a_first_reading_after_a_start_waits_for_the_next_to_agree() {
+        let mut t = SpeedTrack::default();
+        assert_eq!(t.sample(VEH, north_72(0, 0.0, 0.0), 0), None);
+        assert_eq!(t.sample(VEH, north_72(16, 0.0, 0.0), 16), None);
+        assert_eq!(t.sample(VEH, north_72(32, 0.0, 0.0), 32), None);
+        // The first reading (48 ms) is a spike: 5 m ahead.
+        assert_eq!(t.sample(VEH, north_72(48, 5.0, 0.0), 48), None);
+        // The next disagrees: started over, nothing published from the spike.
+        assert_eq!(t.sample(VEH, north_72(64, 0.0, 0.0), 64), None);
+        let mut got = Vec::new();
+        for k in 5..=12u64 {
+            got.push(t.sample(VEH, north_72(k * 16, 0.0, 0.0), k * 16));
+        }
+        assert!(got.iter().flatten().all(|v| (v[1] - 72.0).abs() < 1.0), "{got:?}");
+        assert!(got.last().is_some_and(|v| v.is_some()), "{got:?}");
+    }
+
+    #[test]
+    fn a_matrix_read_while_the_game_writes_it_is_read_again_or_skipped() {
+        use std::cell::{Cell, RefCell};
+        let m = heading([0.0, 1.0], [10.0, 20.0, 5.0]);
+        let w = RefCell::new(World::default());
+        put_matrix(&mut w.borrow_mut(), VEH, &m);
+        let plain = |at: u64, len: usize| w.borrow().read(at, len);
+        assert_eq!(read_matrix_stable(&plain, VEH), Stable::Read(Some(m)));
+        assert_eq!(read_matrix_stable(&plain, VEH + 0x1000), Stable::Read(None), "unreadable both times");
+        // The game moves the car between the first two reads: the next pair agrees on the new place.
+        let moved = heading([0.0, 1.0], [10.0, 20.5, 5.0]);
+        let reads = Cell::new(0);
+        let once = |at: u64, len: usize| {
+            reads.set(reads.get() + 1);
+            if reads.get() == 2 {
+                put_matrix(&mut w.borrow_mut(), VEH, &moved);
+            }
+            w.borrow().read(at, len)
+        };
+        assert_eq!(read_matrix_stable(&once, VEH), Stable::Read(Some(moved)));
+        // Written before every read: skipped.
+        let y = Cell::new(20.0f32);
+        let always = |at: u64, len: usize| {
+            y.set(y.get() + 0.1);
+            put_matrix(&mut w.borrow_mut(), VEH, &heading([0.0, 1.0], [10.0, y.get(), 5.0]));
+            w.borrow().read(at, len)
+        };
+        assert_eq!(read_matrix_stable(&always, VEH), Stable::Torn);
+    }
+
+    #[test]
+    fn timing_tells_its_average_and_max_once() {
+        let mut t = Timing::default();
+        for _ in 0..50 {
+            assert_eq!(t.add(250_000), None);
+        }
+        // Out of the car before it told: starts over.
+        t.restart();
+        for _ in 0..119 {
+            assert_eq!(t.add(1_000), None);
+        }
+        assert_eq!(t.add(121_000), Some((2.0, 121.0)));
+        assert_eq!(t.add(1_000), None, "told once");
+        t.restart();
+        assert_eq!(t.add(1_000), None, "not again after a restart");
     }
 
     #[test]

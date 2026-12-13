@@ -79,8 +79,9 @@ const DRIVE_NONE: i32 = 3;
 /// (a "money shift"); up to it the car lands at or past the top and the
 /// game's own limiter and engine braking take it from there.
 const OVER_REV: f32 = 1.15;
-/// The player's car counts as gone when its gearbox was not seen for this long (ms).
-const LOST_MS: u64 = 300;
+/// The player's car counts as gone when its gearbox was not updated for this long (ms): only that, or the player
+/// leaving its driver's seat, loses it (run 4: a shorter or throttle-based loss dropped it while driving).
+const LOST_MS: u64 = 1000;
 /// Sequential shifts kept while no car takes them.
 const MAX_PENDING: i32 = 8;
 /// rad/s to rpm.
@@ -144,18 +145,53 @@ pub fn set_driver(lt: f32, rt: f32, cmd: GearCommand, clutch_disengaged: bool, s
     d.speed = speed_kmh;
 }
 
+/// Why the player's car is not there (the `car lost: <reason>` line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lost {
+    /// The player is not the seated driver of a car or a quad any more.
+    NotDriving,
+    /// The player drives another vehicle than the one the gearbox was acquired in.
+    OtherVehicle,
+    /// The gearbox was not updated for this long (ms).
+    Stale(u64),
+}
+
+impl Lost {
+    fn reason(self) -> String {
+        match self {
+            Lost::NotDriving => "the player is no longer the seated driver of a car".to_owned(),
+            Lost::OtherVehicle => "the player now drives another vehicle".to_owned(),
+            Lost::Stale(ms) => format!("its gearbox has not been updated for {ms} ms"),
+        }
+    }
+}
+
+/// Whether the acquired gearbox (`gearbox`, acquired in `car_vehicle`, last updated at `seen`) is the player's car
+/// at `now` while the player drives `vehicle` (0: not driving a car or quad).
+fn presence(vehicle: u64, car_vehicle: u64, gearbox: u64, seen: u64, now: u64) -> Result<(), Lost> {
+    if vehicle == 0 {
+        return Err(Lost::NotDriving);
+    }
+    if gearbox == 0 || car_vehicle != vehicle {
+        return Err(Lost::OtherVehicle);
+    }
+    let age = now.saturating_sub(seen);
+    if age >= LOST_MS {
+        return Err(Lost::Stale(age));
+    }
+    Ok(())
+}
+
 /// The player's car: its acquired gearbox, while the player is the seated driver of that vehicle and the gearbox
-/// was seen less than 300 ms ago. `refused` is true once per refusal.
+/// was updated less than [`LOST_MS`] ago. `refused` is true once per refusal.
 pub fn player_car() -> Option<CarState> {
     let now = ms();
     let vehicle = crate::player::wheel_vehicle();
-    let present = vehicle != 0
-        && PLAYER_VEHICLE.load(Relaxed) == vehicle
-        && PLAYER.load(Relaxed) != 0
-        && now.saturating_sub(PLAYER_SEEN.load(Relaxed)) < LOST_MS;
-    if !present {
+    let present =
+        presence(vehicle, PLAYER_VEHICLE.load(Relaxed), PLAYER.load(Relaxed), PLAYER_SEEN.load(Relaxed), now);
+    if let Err(lost) = present {
         if PRESENT.swap(false, Relaxed) {
-            log::line("car lost");
+            log::line(format!("car lost: {}", lost.reason()));
         }
         return None;
     }
@@ -227,24 +263,45 @@ impl Driver {
     }
 }
 
-/// The player's gearbox, among the gearboxes updated while the player drives a car ([`crate::player`]): the
-/// one whose throttle follows the pad's RT. Nothing is considered while the player is not the seated driver of
-/// a car or a quad, and everything is forgotten when that vehicle changes.
+/// The player's gearbox, among the gearboxes updated while the player drives a car ([`crate::player`]). Nothing
+/// is considered while the player is not the seated driver of a car or a quad; the candidates are forgotten when
+/// that vehicle changes.
 ///
-/// Acquired only on strong evidence: a partly pressed trigger (0.05..0.95) the throttle follows within 0.1, at
-/// least [`STRONG_UPDATES`] updates in a row spread over [`STRONG_SPAN_MS`] (a disagreement starts over). Weak
-/// evidence (a released trigger and a shut throttle, a full trigger and a full throttle: parked and AI cars
-/// agree with those) never acquires. Once acquired the player keeps a score: strong +3, weak +1, a
-/// disagreement -4; it is dropped below [`KEEP_MIN`], so a moment where every car looks alike (a red light)
-/// changes nothing. Never acquired while another gearbox updated in the last [`RIVAL_MS`] is on a strong streak
-/// too (an AI car at the same part throttle): the ambiguity waits until one of them diverges.
+/// Acquired (one of, in this order):
+/// - **remembered**: the gearbox this same vehicle (pointer and handle) had when last acquired, as soon as it
+///   updates: getting back in, or its updates resuming after a pause, needs no evidence;
+/// - **tracking**: a partly pressed trigger (0.05..0.95) the throttle follows within 0.1, at least
+///   [`STRONG_UPDATES`] updates in a row spread over [`STRONG_SPAN_MS`] (a disagreement starts over), and no other
+///   gearbox updated in the last [`RIVAL_MS`] on a strong streak too (an AI car at the same part throttle);
+/// - **edges**: the throttle going from shut to full and back with the trigger, within [`EDGE_MS`] of it, for
+///   [`EDGES_NEEDED`] edges in a row, and no other gearbox close to that (a pad's trigger is mostly fully pressed or
+///   released, run 4).
+///
+/// Weak evidence (a released trigger and a shut throttle, a full trigger and a full throttle: parked and AI cars
+/// agree with those) never acquires. Once acquired, the gearbox stays the player's while the player drives that
+/// vehicle and the gearbox keeps updating (dropped after [`LOST_MS`] without an update): throttle evidence never
+/// drops it. Run 4: the routed pedals (R11 putting the brake on RT during a speed spike, the game's smoothing of
+/// a slammed trigger) made the throttle disagree with RT and the score-based keep dropped the player's car while
+/// it drove.
 #[derive(Clone)]
 struct Finder {
-    /// The vehicle the candidates belong to (0: none).
+    /// The vehicle the candidates belong to (0: none) and its handle.
     vehicle: u64,
+    handle: u32,
     candidates: Vec<Candidate>,
     player: u64,
-    score: u32,
+    /// The pad's RT as a level (full or released) and since when; None in reverse (no trigger) or not yet known.
+    rt: Option<Level>,
+    /// The last vehicles' gearboxes: (vehicle, handle, gearbox), 0 for none.
+    links: [(u64, u32, u64); LINKS],
+    next_link: usize,
+}
+
+/// A trigger or a throttle fully pressed (`high`) or released, since `since` (ms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Level {
+    high: bool,
+    since: u64,
 }
 
 /// A gearbox seen while looking for the player's.
@@ -256,6 +313,9 @@ struct Candidate {
     since: u64,
     /// When it was last updated (ms).
     seen: u64,
+    /// Its throttle's last level (full or shut), and its edges matching the trigger's in a row.
+    level: Option<bool>,
+    edges: u32,
 }
 
 /// What one update says about a gearbox.
@@ -267,25 +327,39 @@ enum Evidence {
     Nothing,
 }
 
+/// How a gearbox became the player's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum How {
+    #[default]
+    Not,
+    Remembered,
+    Tracking,
+    Edges,
+}
+
 /// What [`Finder::see`] found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Verdict {
     /// The gearbox is the player's.
     player: bool,
-    /// It became the player's in this update.
+    /// It became the player's in this update, and how.
     acquired: bool,
+    how: How,
 }
 
 const STRONG_UPDATES: u32 = 5;
 const STRONG_SPAN_MS: u64 = 200;
-/// The player's score when acquired, below which it is dropped, and its cap.
-const KEEP_START: u32 = 20;
-const KEEP_MIN: u32 = 10;
-const KEEP_MAX: u32 = 80;
+/// Edges (shut to full or back) of a throttle matching the trigger's, needed in a row, and how long after the
+/// trigger's edge the throttle's may come (the game smooths the throttle).
+const EDGES_NEEDED: u32 = 3;
+const EDGE_MS: u64 = 400;
 /// Candidates not updated for this long are forgotten (ms).
 const CANDIDATE_MS: u64 = 2000;
-/// Another gearbox with a strong streak, updated within this long (ms), makes the acquisition ambiguous.
+/// Another gearbox with a strong streak (or nearly enough edges), updated within this long (ms), makes the
+/// acquisition ambiguous.
 const RIVAL_MS: u64 = 100;
+/// Vehicles whose gearbox is remembered.
+const LINKS: usize = 4;
 
 static FINDER: Mutex<Finder> = Mutex::new(Finder::new());
 
@@ -316,38 +390,118 @@ fn evidence(throttle: f32, rt: f32, cut: bool) -> Evidence {
     if e == Evidence::Against && cut && throttle < 0.05 { Evidence::Nothing } else { e }
 }
 
+/// Full (> 0.9) or released / shut (< 0.05); None in between.
+fn level_of(v: f32) -> Option<bool> {
+    if v > 0.9 {
+        Some(true)
+    } else if v < 0.05 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// One update of a candidate's throttle against the trigger's level: an edge of the throttle (shut to full or
+/// back) counts when the trigger made the same edge at most [`EDGE_MS`] before; any other edge starts over. No
+/// trigger level (reverse): nothing. A throttle shut while the game cuts it (a shift, the limiter) is not an edge.
+fn see_edge(c: &mut Candidate, throttle: f32, rt: Option<Level>, cut: bool, now: u64) {
+    let (Some(rt), Some(level)) = (rt, level_of(throttle)) else { return };
+    if !level && cut {
+        return;
+    }
+    if c.level.is_some_and(|old| old != level) {
+        if rt.high == level && now.saturating_sub(rt.since) <= EDGE_MS {
+            c.edges = c.edges.saturating_add(1);
+        } else {
+            c.edges = 0;
+        }
+    }
+    c.level = Some(level);
+}
+
 impl Finder {
     const fn new() -> Self {
-        Finder { vehicle: 0, candidates: Vec::new(), player: 0, score: 0 }
+        Finder {
+            vehicle: 0,
+            handle: 0,
+            candidates: Vec::new(),
+            player: 0,
+            rt: None,
+            links: [(0, 0, 0); LINKS],
+            next_link: 0,
+        }
     }
 
-    fn forget(&mut self, vehicle: u64) {
+    /// Another vehicle: the candidates and the player go (the links stay).
+    fn forget(&mut self, vehicle: u64, handle: u32) {
         self.vehicle = vehicle;
+        self.handle = handle;
         self.candidates.clear();
         self.player = 0;
-        self.score = 0;
     }
 
-    /// One update of `gearbox` while the player drives `vehicle` (0: not the driver of a car or quad).
-    fn see(&mut self, vehicle: u64, gearbox: u64, throttle: f32, rt: f32, cut: bool, now: u64) -> Verdict {
-        if vehicle != self.vehicle {
-            self.forget(vehicle);
+    /// The trigger's level and since when (NaN: none, in reverse).
+    fn see_rt(&mut self, rt: f32, now: u64) {
+        if rt.is_nan() {
+            self.rt = None;
+            return;
+        }
+        if let Some(high) = level_of(rt) {
+            if self.rt.map(|l| l.high) != Some(high) {
+                self.rt = Some(Level { high, since: now });
+            }
+        }
+    }
+
+    fn remembered(&self, vehicle: u64, handle: u32, gearbox: u64) -> bool {
+        gearbox != 0 && self.links.contains(&(vehicle, handle, gearbox))
+    }
+
+    fn remember(&mut self, vehicle: u64, handle: u32, gearbox: u64) {
+        if let Some(l) = self.links.iter_mut().find(|l| l.0 == vehicle && l.1 == handle) {
+            l.2 = gearbox;
+            return;
+        }
+        self.links[self.next_link % LINKS] = (vehicle, handle, gearbox);
+        self.next_link = (self.next_link + 1) % LINKS;
+    }
+
+    /// One update of `gearbox` while the player drives `vehicle` (0: not the driver of a car or quad) with this
+    /// `handle`.
+    #[allow(clippy::too_many_arguments)]
+    fn see(
+        &mut self,
+        vehicle: u64,
+        handle: u32,
+        gearbox: u64,
+        throttle: f32,
+        rt: f32,
+        cut: bool,
+        now: u64,
+    ) -> Verdict {
+        if vehicle != self.vehicle || handle != self.handle {
+            self.forget(vehicle, handle);
         }
         if vehicle == 0 {
             return Verdict::default();
         }
         self.candidates.retain(|c| now.saturating_sub(c.seen) < CANDIDATE_MS);
-        if self.player != 0 && !self.candidates.iter().any(|c| c.gearbox == self.player) {
+        // The player's gearbox not updated for [`LOST_MS`]: not the player's any more (remembered if it resumes).
+        let player = self.player;
+        if player != 0 && !self.candidates.iter().any(|c| c.gearbox == player && now.saturating_sub(c.seen) < LOST_MS)
+        {
             self.player = 0;
         }
+        self.see_rt(rt, now);
         let e = evidence(throttle, rt, cut);
         let at = match self.candidates.iter().position(|c| c.gearbox == gearbox) {
             Some(at) => at,
             None => {
-                self.candidates.push(Candidate { gearbox, strong: 0, since: now, seen: now });
+                self.candidates.push(Candidate { gearbox, strong: 0, since: now, seen: now, level: None, edges: 0 });
                 self.candidates.len() - 1
             }
         };
+        let rt_level = self.rt;
         let c = &mut self.candidates[at];
         c.seen = now;
         match e {
@@ -360,28 +514,27 @@ impl Finder {
             Evidence::Against => c.strong = 0,
             Evidence::Weak | Evidence::Nothing => {}
         }
+        see_edge(c, throttle, rt_level, cut, now);
+        let (strong, since, edges) = (c.strong, c.since, c.edges);
         if self.player == gearbox {
-            self.score = match e {
-                Evidence::Strong => (self.score + 3).min(KEEP_MAX),
-                Evidence::Weak => (self.score + 1).min(KEEP_MAX),
-                Evidence::Against => self.score.saturating_sub(4),
-                Evidence::Nothing => self.score,
-            };
-            if self.score < KEEP_MIN {
-                self.player = 0;
-                c.strong = 0;
-            }
-            return Verdict { player: self.player == gearbox, acquired: false };
+            return Verdict { player: true, ..Verdict::default() };
         }
-        let ready = c.strong >= STRONG_UPDATES && now.saturating_sub(c.since) >= STRONG_SPAN_MS;
-        // Ambiguous while another gearbox updated lately also tracks the trigger (an AI car at the same part
-        // throttle): wait until only one does.
-        if self.player == 0 && ready && !rival_blocks(&self.candidates, gearbox, now) {
-            self.player = gearbox;
-            self.score = KEEP_START;
-            return Verdict { player: true, acquired: true };
+        if self.player != 0 {
+            return Verdict::default();
         }
-        Verdict::default()
+        let tracking = strong >= STRONG_UPDATES && now.saturating_sub(since) >= STRONG_SPAN_MS;
+        let how = if self.remembered(vehicle, handle, gearbox) {
+            How::Remembered
+        } else if tracking && !rival_blocks(&self.candidates, gearbox, now) {
+            How::Tracking
+        } else if edges >= EDGES_NEEDED && !edge_rival(&self.candidates, gearbox, now) {
+            How::Edges
+        } else {
+            return Verdict::default();
+        };
+        self.player = gearbox;
+        self.remember(vehicle, handle, gearbox);
+        Verdict { player: true, acquired: true, how }
     }
 }
 
@@ -390,34 +543,48 @@ fn rival_blocks(candidates: &[Candidate], gearbox: u64, now: u64) -> bool {
     candidates.iter().any(|o| o.gearbox != gearbox && o.strong > 0 && now.saturating_sub(o.seen) < RIVAL_MS)
 }
 
+/// Whether another gearbox than `gearbox`, updated in the last [`RIVAL_MS`], is one edge from acquiring too.
+fn edge_rival(candidates: &[Candidate], gearbox: u64, now: u64) -> bool {
+    candidates
+        .iter()
+        .any(|o| o.gearbox != gearbox && o.edges + 1 >= EDGES_NEEDED && now.saturating_sub(o.seen) < RIVAL_MS)
+}
+
 /// Why no gearbox is acquired while the player drives `vehicle` (0: not driving, None): a one-line summary of a
 /// snapshot of the finder. None once a gearbox is acquired in that vehicle.
 fn diagnostic(f: &Finder, vehicle: u64, now: u64, rt: f32) -> Option<String> {
     if vehicle == 0 || (f.vehicle == vehicle && f.player != 0) {
         return None;
     }
-    let hint = if rt > 0.05 && rt < 0.95 { "" } else { " (hold RT part-way, 0.05..0.95, to be found)" };
+    let hint = if rt > 0.05 && rt < 0.95 {
+        ""
+    } else {
+        " (hold RT part-way, 0.05..0.95, or press RT fully and let go 3 times, to be found)"
+    };
     // Candidates of another vehicle (no gearbox update since getting in) do not count.
     let live: Vec<&Candidate> = if f.vehicle == vehicle {
         f.candidates.iter().filter(|c| now.saturating_sub(c.seen) < CANDIDATE_MS).collect()
     } else {
         Vec::new()
     };
-    let Some(best) = live.iter().max_by_key(|c| (c.strong, now.saturating_sub(c.since))) else {
+    let Some(best) = live.iter().max_by_key(|c| (c.strong, c.edges, now.saturating_sub(c.since))) else {
         return Some(format!(
             "finder: driving, no gearbox yet: no gearbox updated since getting in (electric car?), RT {rt:.2}{hint}"
         ));
     };
     let span = if best.strong > 0 { now.saturating_sub(best.since) } else { 0 };
-    let blocked = best.strong > 0 && rival_blocks(&f.candidates, best.gearbox, now);
+    let blocked = (best.strong > 0 && rival_blocks(&f.candidates, best.gearbox, now))
+        || (best.edges > 0 && edge_rival(&f.candidates, best.gearbox, now));
     Some(format!(
-        "finder: driving, no gearbox yet: {} gearbox(es) updated in the last 2 s, best {:#x} strong {} over {} ms (needs {} over {} ms), rival blocking: {}, RT {rt:.2}{hint}",
+        "finder: driving, no gearbox yet: {} gearbox(es) updated in the last 2 s, best {:#x} strong {} over {} ms (needs {} over {} ms), edges {} (needs {}), rival blocking: {}, RT {rt:.2}{hint}",
         live.len(),
         best.gearbox,
         best.strong,
         span,
         STRONG_UPDATES,
         STRONG_SPAN_MS,
+        best.edges,
+        EDGES_NEEDED,
         if blocked { "yes" } else { "no" },
     ))
 }
@@ -905,19 +1072,23 @@ fn pointer_ok(at: u64) -> bool {
 /// Reads a `T` at `at` if it is readable.
 #[cfg(windows)]
 fn checked<T: Copy>(at: u64) -> Option<T> {
-    // SAFETY: only read once VirtualQuery says the bytes are committed and readable.
-    (pointer_ok(at & !7) && crate::image::readable(at as usize, std::mem::size_of::<T>()))
-        .then(|| unsafe { (at as *const T).read_unaligned() })
+    let size = std::mem::size_of::<T>();
+    let mut buf = [0u8; 8];
+    if size > buf.len() || !pointer_ok(at & !7) || !crate::image::read_into(at as usize, &mut buf[..size]) {
+        return None;
+    }
+    // SAFETY: `size` bytes of `T` (u16/u32/u64: any bit pattern is valid) copied into our buffer.
+    Some(unsafe { (buf.as_ptr() as *const T).read_unaligned() })
 }
 
 /// The `car found` line: the gearbox, its gears, and the handling flags (to tell vehicle classes apart).
 #[cfg(windows)]
-fn log_found(gb: u64, b: &Box_) {
+fn log_found(gb: u64, b: &Box_, why: &str) {
     let handling: Option<u64> = checked(gb + HANDLING);
     let flags: Option<u32> = handling.filter(|h| pointer_ok(*h)).and_then(|h| checked(h + HANDLING_FLAGS));
     let count: Option<u16> = handling.filter(|h| pointer_ok(*h)).and_then(|h| checked(h + HANDLING_GEARS));
     queue_log(format!(
-        "car found: gearbox {gb:#x}, {} gear indices (reverse {}, first {}, allowed {}..={}), handling {} flags {} gear count {}",
+        "car found ({why}): gearbox {gb:#x}, {} gear indices (reverse {}, first {}, allowed {}..={}), handling {} flags {} gear count {}",
         b.gears,
         b.reverse,
         b.first,
@@ -970,12 +1141,15 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     let shut = b.engaged != b.wanted || (redline > 0.0 && revs_now >= 0.95 * redline);
     // The player's vehicle as the poller published it (one atomic load): 0 unless driving a car or a quad.
     let vehicle = crate::player::wheel_vehicle();
-    let verdict = FINDER.lock().unwrap_or_else(PoisonError::into_inner).see(vehicle, gb, throttle, rt, shut, now);
+    let handle = crate::player::wheel_vehicle_handle();
+    let verdict =
+        FINDER.lock().unwrap_or_else(PoisonError::into_inner).see(vehicle, handle, gb, throttle, rt, shut, now);
     if !verdict.player {
         return;
     }
     let previous = PLAYER.swap(gb, Relaxed);
-    let found = verdict.acquired || previous != gb || now.saturating_sub(PLAYER_SEEN.load(Relaxed)) >= LOST_MS;
+    let resumed = now.saturating_sub(PLAYER_SEEN.load(Relaxed)) >= LOST_MS;
+    let found = verdict.acquired || previous != gb || resumed;
     PLAYER_VEHICLE.store(vehicle, Relaxed);
     let fresh = !PRESENT.swap(true, Relaxed);
     PLAYER_SEEN.store(now, Relaxed);
@@ -986,9 +1160,17 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
         IDLE_SPEED.store(0f32.to_bits(), Relaxed);
         SEQ_HELD.store(i32::MIN, Relaxed);
         SPEED_AT.store(now, Relaxed);
-        log_found(gb, &b);
+        let why = match verdict.how {
+            How::Remembered if resumed && previous == gb => "its gearbox updates again",
+            How::Remembered => "the gearbox this vehicle had",
+            How::Tracking => "its throttle follows the part-pressed RT",
+            How::Edges => "its throttle followed RT pressed fully and let go 3 times",
+            How::Not if resumed => "its gearbox updates again",
+            How::Not => "seen again",
+        };
+        log_found(gb, &b, why);
     }
-    if verdict.acquired {
+    if verdict.acquired && verdict.how != How::Remembered {
         queue_log(format!("vehicle {vehicle:#x} gearbox {gb:#x} (gearbox - vehicle = {})", signed_hex(gb, vehicle)));
         request_calibration(vehicle, gb);
     }
@@ -1282,14 +1464,16 @@ mod tests {
         assert_eq!(evidence(0.6, f32::NAN, false), Evidence::Nothing);
         assert_eq!(evidence(0.0, f32::NAN, false), Evidence::Nothing);
         assert_eq!(evidence(1.0, f32::NAN, true), Evidence::Nothing);
-        // Reversing with the pedals remapped (throttle on the game's LT): the player keeps its place and score.
+        // Reversing with the pedals remapped (throttle on the game's LT): the player keeps its place, and the
+        // throttle's edges (no trigger level) count for nobody.
         let mut f = finder();
         assert!(strong(&mut f, 0x1000, 20, 0).iter().any(|v| v.acquired));
-        let score = f.score;
         for i in 0..100 {
-            assert!(see(&mut f, 0x1000, if i % 2 == 0 { 0.0 } else { 0.7 }, f32::NAN, false, 400 + i * STEP));
+            let throttle = if i % 20 < 10 { 0.0 } else { 1.0 };
+            assert!(see(&mut f, 0x1000, throttle, f32::NAN, false, 400 + i * STEP));
+            assert!(!see(&mut f, 0x2000, throttle, f32::NAN, false, 400 + i * STEP));
         }
-        assert_eq!(f.score, score);
+        assert!(f.candidates.iter().all(|c| c.edges == 0));
     }
 
     #[test]
@@ -1338,17 +1522,19 @@ mod tests {
 
     /// The player's vehicle in these tests.
     const CAR: u64 = 0x7000_0000;
+    /// Its handle.
+    const H: u32 = 0x0004_0007;
     /// Physics updates about 60 times a second (ms).
     const STEP: u64 = 16;
 
     /// `f.see` for `gb` in the player's car: whether it is the player's.
     fn see(f: &mut Finder, gb: u64, throttle: f32, rt: f32, cut: bool, now: u64) -> bool {
-        f.see(CAR, gb, throttle, rt, cut, now).player
+        f.see(CAR, H, gb, throttle, rt, cut, now).player
     }
 
     /// Strong evidence for `gb` for `n` updates from `t0`: the verdicts.
     fn strong(f: &mut Finder, gb: u64, n: u64, t0: u64) -> Vec<Verdict> {
-        (0..n).map(|i| f.see(CAR, gb, 0.47, 0.5, false, t0 + i * STEP)).collect()
+        (0..n).map(|i| f.see(CAR, H, gb, 0.47, 0.5, false, t0 + i * STEP)).collect()
     }
 
     #[test]
@@ -1362,27 +1548,124 @@ mod tests {
             assert!(!see(&mut f, 0x2000, 1.0, t, false, i * STEP), "an AI car at full throttle");
         }
         assert!(player);
-        // The throttle stops following: no longer.
-        for i in 0..20 {
+        // The throttle stops following (run 4: the game's smoothing of a slammed trigger, the brake routed to RT
+        // during a speed spike): still the player's car. Throttle evidence never drops it.
+        for i in 0..200 {
             player = see(&mut f, 0x1000, 0.9, 0.4, false, 400 + i * STEP);
         }
-        assert!(!player);
+        assert!(player);
+        for i in 0..200 {
+            let t = 4000 + i * STEP;
+            // Braking (pedal RT 0) with the brake on the game's RT; then floored with the throttle lagging.
+            assert!(see(&mut f, 0x1000, 1.0, 0.0, false, t));
+            assert!(see(&mut f, 0x1000, 0.5, 1.0, false, t + 8));
+        }
+    }
+
+    /// Another handle for the player's vehicle pointer: a later vehicle at the same address.
+    const H2: u32 = H + 0x2_0000;
+
+    #[test]
+    fn the_players_car_goes_only_when_it_stops_updating_or_the_seat_changes_and_comes_back_at_once() {
+        let (me, other) = (0x1000, 0x2000);
+        let mut f = finder();
+        assert!(strong(&mut f, me, 20, 0).iter().any(|v| v.acquired));
+        // Its gearbox not updated for 1 s (others are): not the player's any more...
+        for i in 0..70 {
+            assert!(!see(&mut f, other, 0.0, 0.0, false, 400 + i * STEP));
+        }
+        assert_eq!(f.player, 0);
+        // ...until it updates again: remembered, no evidence needed (RT released, throttle shut).
+        assert_eq!(
+            f.see(CAR, H, me, 0.0, 0.0, false, 1600),
+            Verdict { player: true, acquired: true, how: How::Remembered }
+        );
+        // Out of the car and back in: remembered too.
+        assert_eq!(f.see(0, 0, me, 0.0, 0.0, false, 1700), Verdict::default());
+        assert_eq!(
+            f.see(CAR, H, me, 1.0, 1.0, false, 1800),
+            Verdict { player: true, acquired: true, how: How::Remembered }
+        );
+        // A later vehicle at the same address (another handle): needs evidence.
+        assert_eq!(f.see(CAR, H2, me, 1.0, 1.0, false, 1900), Verdict::default());
+        assert_eq!(f.player, 0);
+    }
+
+    #[test]
+    fn a_pad_trigger_pressed_fully_and_let_go_acquires_by_edges() {
+        let (me, parked, ai, late) = (0x1000, 0x2000, 0x3000, 0x4000);
+        let mut f = finder();
+        // RT full for 1 s, released 1 s, full again (a pad, run 4: RT 1.00 / 0.00, never part-way).
+        let rt = |t: u64| if (t / 1000) % 2 == 0 { 1.0 } else { 0.0 };
+        let mut acquired = None;
+        for i in 0..200u64 {
+            let t = i * STEP;
+            // The player's throttle follows 100 ms late (the game smooths it); an AI car at full throttle, a parked
+            // car, and a car changing its throttle 700 ms after the trigger.
+            let mine = if t < 100 { 0.0 } else { rt(t - 100) };
+            let v = f.see(CAR, H, me, mine, rt(t), false, t);
+            assert!(!see(&mut f, parked, 0.0, rt(t), false, t));
+            assert!(!see(&mut f, ai, 1.0, rt(t), false, t));
+            let theirs = if t < 700 { 0.0 } else { rt(t - 700) };
+            assert!(!see(&mut f, late, theirs, rt(t), false, t));
+            if v.acquired {
+                acquired = Some((t, v.how));
+                break;
+            }
+        }
+        // Edges at 112 (up), 1104 (down), 2112 (up): acquired at the third.
+        assert_eq!(acquired, Some((2112, How::Edges)));
+    }
+
+    #[test]
+    fn an_edge_needs_the_trigger_first_and_ignores_the_games_cut() {
+        let mut c = Candidate { gearbox: 1, strong: 0, since: 0, seen: 0, level: Some(true), edges: 2 };
+        let high = Some(Level { high: true, since: 1000 });
+        // Shut by the game (a shift) under a full trigger: not an edge, the level stays full.
+        see_edge(&mut c, 0.0, high, true, 1200);
+        assert_eq!((c.level, c.edges), (Some(true), 2));
+        // Shut with no cut while the trigger is full: an edge the trigger did not make: starts over.
+        see_edge(&mut c, 0.0, high, false, 1300);
+        assert_eq!((c.level, c.edges), (Some(false), 0));
+        // Full again 300 ms after the trigger went full: matched. 500 ms after: not.
+        let mut c2 = c;
+        see_edge(&mut c2, 1.0, high, false, 1300);
+        assert_eq!(c2.edges, 1);
+        see_edge(&mut c, 1.0, high, false, 1500);
+        assert_eq!(c.edges, 0);
+        // No trigger level (reverse) or a throttle in between: nothing.
+        let before = (c.level, c.edges);
+        see_edge(&mut c, 0.0, None, false, 1600);
+        see_edge(&mut c, 0.5, high, false, 1600);
+        assert_eq!((c.level, c.edges), before);
+    }
+
+    #[test]
+    fn the_car_is_lost_only_off_the_seat_or_after_a_second_without_updates() {
+        const G: u64 = 0x1000;
+        assert_eq!(presence(CAR, CAR, G, 1000, 1999), Ok(()));
+        assert_eq!(presence(CAR, CAR, G, 1000, 2000), Err(Lost::Stale(1000)));
+        assert_eq!(presence(0, CAR, G, 1000, 1001), Err(Lost::NotDriving));
+        assert_eq!(presence(CAR + 0x10, CAR, G, 1000, 1001), Err(Lost::OtherVehicle));
+        assert_eq!(presence(CAR, CAR, 0, 1000, 1001), Err(Lost::OtherVehicle));
+        assert_eq!(Lost::Stale(1234).reason(), "its gearbox has not been updated for 1234 ms");
+        assert!(Lost::NotDriving.reason().contains("seated driver"));
     }
 
     #[test]
     fn no_latch_while_not_the_seated_driver() {
         let mut f = finder();
         for i in 0..40 {
-            let v = f.see(0, 0x1000, 0.47, 0.5, false, i * STEP);
+            let v = f.see(0, 0, 0x1000, 0.47, 0.5, false, i * STEP);
             assert_eq!(v, Verdict::default(), "on foot / passenger / not a car: nothing considered");
         }
         assert!(f.candidates.is_empty());
-        // Latched, then the player gets out: dropped at once, and it starts over on getting back in.
+        // Latched, then the player gets out: dropped at once; back in the same car, remembered at once.
         let got = strong(&mut f, 0x1000, 20, 1000);
         assert!(got.iter().any(|v| v.acquired));
-        assert_eq!(f.see(0, 0x1000, 0.47, 0.5, false, 1400), Verdict::default());
+        assert_eq!(f.see(0, 0, 0x1000, 0.47, 0.5, false, 1400), Verdict::default());
         assert_eq!(f.player, 0);
-        assert!(!see(&mut f, 0x1000, 0.47, 0.5, false, 1420), "back in: needs strong evidence again");
+        assert_eq!(f.see(CAR, H, 0x1000, 0.0, 0.0, false, 1420).how, How::Remembered, "back in");
     }
 
     #[test]
@@ -1413,12 +1696,15 @@ mod tests {
         let mut f = finder();
         let got = strong(&mut f, 0x1000, 14, 0);
         assert!(got[..13].iter().all(|v| !v.player), "{got:?}");
-        assert_eq!(got[13], Verdict { player: true, acquired: true });
+        assert_eq!(got[13], Verdict { player: true, acquired: true, how: How::Tracking });
         // Kept afterwards, acquired only once.
-        assert_eq!(f.see(CAR, 0x1000, 0.47, 0.5, false, 14 * STEP), Verdict { player: true, acquired: false });
+        assert_eq!(
+            f.see(CAR, H, 0x1000, 0.47, 0.5, false, 14 * STEP),
+            Verdict { player: true, acquired: false, how: How::Not }
+        );
         // Five updates spread wide (60 ms apart) are enough.
         let mut f = finder();
-        let v: Vec<_> = (0..5).map(|i| f.see(CAR, 0x1000, 0.5, 0.5, false, i * 60)).collect();
+        let v: Vec<_> = (0..5).map(|i| f.see(CAR, H, 0x1000, 0.5, 0.5, false, i * 60)).collect();
         assert!(!v[3].player && v[4].acquired, "{v:?}");
         // A disagreement in the middle starts over.
         let mut f = finder();
@@ -1426,7 +1712,7 @@ mod tests {
         assert!(!see(&mut f, 0x1000, 0.0, 0.5, false, 170));
         let got = strong(&mut f, 0x1000, 13, 186);
         assert!(got.iter().all(|v| !v.player), "streak restarted at 186 ms: {got:?}");
-        assert!(f.see(CAR, 0x1000, 0.47, 0.5, false, 186 + 13 * STEP).acquired);
+        assert!(f.see(CAR, H, 0x1000, 0.47, 0.5, false, 186 + 13 * STEP).acquired);
     }
 
     #[test]
@@ -1436,25 +1722,28 @@ mod tests {
         // Both follow the part-pressed trigger for half a second: ambiguous, nobody is acquired.
         for i in 0..30 {
             let t = i * STEP;
-            assert_eq!(f.see(CAR, me, 0.47, 0.5, false, t), Verdict::default());
-            assert_eq!(f.see(CAR, ai, 0.52, 0.5, false, t), Verdict::default());
+            assert_eq!(f.see(CAR, H, me, 0.47, 0.5, false, t), Verdict::default());
+            assert_eq!(f.see(CAR, H, ai, 0.52, 0.5, false, t), Verdict::default());
         }
         // The AI car's throttle goes elsewhere: the one still tracking is acquired at its next update.
         let t = 30 * STEP;
         assert!(!see(&mut f, ai, 0.9, 0.5, false, t));
-        assert_eq!(f.see(CAR, me, 0.47, 0.5, false, t), Verdict { player: true, acquired: true });
+        assert_eq!(
+            f.see(CAR, H, me, 0.47, 0.5, false, t),
+            Verdict { player: true, acquired: true, how: How::Tracking }
+        );
         assert!(!see(&mut f, ai, 0.5, 0.5, false, t + STEP), "the AI car never takes over");
         assert!(see(&mut f, me, 0.47, 0.5, false, t + STEP));
 
         // A rival that stops being updated (gone) stops blocking after 100 ms.
         let mut f = finder();
         for i in 0..20 {
-            f.see(CAR, me, 0.47, 0.5, false, i * STEP);
-            f.see(CAR, ai, 0.47, 0.5, false, i * STEP);
+            f.see(CAR, H, me, 0.47, 0.5, false, i * STEP);
+            f.see(CAR, H, ai, 0.47, 0.5, false, i * STEP);
         }
         let last = 19 * STEP;
         assert!(!see(&mut f, me, 0.47, 0.5, false, last + 96), "rival seen 96 ms ago");
-        assert!(f.see(CAR, me, 0.47, 0.5, false, last + 112).acquired, "rival gone for 112 ms");
+        assert!(f.see(CAR, H, me, 0.47, 0.5, false, last + 112).acquired, "rival gone for 112 ms");
     }
 
     #[test]
@@ -1479,8 +1768,8 @@ mod tests {
         assert!(none.contains("no gearbox updated since getting in") && none.contains("hold RT part-way"), "{none}");
         // Two gearboxes tracking together: blocked by a rival.
         for i in 0..10 {
-            f.see(CAR, 0x1000, 0.47, 0.5, false, i * STEP);
-            f.see(CAR, 0x2000, 0.5, 0.5, false, i * STEP);
+            f.see(CAR, H, 0x1000, 0.47, 0.5, false, i * STEP);
+            f.see(CAR, H, 0x2000, 0.5, 0.5, false, i * STEP);
         }
         let now = 9 * STEP;
         let line = diagnostic(&f, CAR, now, 0.5).expect("not acquired");
@@ -1489,8 +1778,8 @@ mod tests {
         assert!(line.contains("rival blocking: yes") && line.contains("RT 0.50"), "{line}");
         assert!(!line.contains("hold RT"), "{line}");
         // The rival diverges, the other is acquired: nothing more to say.
-        f.see(CAR, 0x2000, 0.9, 0.5, false, 20 * STEP);
-        assert!(f.see(CAR, 0x1000, 0.47, 0.5, false, 20 * STEP).acquired);
+        f.see(CAR, H, 0x2000, 0.9, 0.5, false, 20 * STEP);
+        assert!(f.see(CAR, H, 0x1000, 0.47, 0.5, false, 20 * STEP).acquired);
         assert_eq!(diagnostic(&f, CAR, 20 * STEP, 0.5), None);
         // Another vehicle: the old candidates do not count.
         let other = diagnostic(&f, CAR + 0x1_0000, 20 * STEP, 0.5).expect("new car");
@@ -1504,7 +1793,7 @@ mod tests {
         strong(&mut f, 0x2000, 3, 400);
         // Another car: the old gearbox is not the player's, nor half-way to it.
         let other = CAR + 0x1_0000;
-        assert_eq!(f.see(other, 0x1000, 0.47, 0.5, false, 500), Verdict::default());
+        assert_eq!(f.see(other, H, 0x1000, 0.47, 0.5, false, 500), Verdict::default());
         assert_eq!((f.vehicle, f.player), (other, 0));
         assert_eq!(f.candidates.len(), 1, "only the gearbox seen since the change");
     }
