@@ -1,0 +1,96 @@
+# gta6-wheel
+
+Steering wheel support for **GTA VI story mode** on **[VODKA](https://github.com/skuza-oss/vodka)**: direct wheel
+input, three pedals, H-shifter with clutch, and force feedback. One file dropped into `VODKA\mods`.
+
+> **Status: in development, nothing tested yet.** Phase 1 is being built from known techniques; phase 2 needs
+> reverse engineering and is not guaranteed. Version française plus bas.
+
+> **No game files.** You need your own copy of GTA VI (Xbox Series build 1.0.2.1). Story mode only, never online.
+
+## Features
+
+### Install and compatibility
+- **One file** (`gta6_wheel.dll`) in `VODKA\mods`; delete it to uninstall. No VODKA fork: official VODKA updates keep
+  working.
+- Checks the game's code before hooking it; on another game build the affected feature turns itself off instead of
+  crashing the game.
+- Works with **any DirectInput wheel** with its driver (PXN, Fanatec, Logitech, Thrustmaster, Moza…). Tuned and tested
+  on a **PXN V99** only.
+
+### Steering and pedals (phase 1)
+- Wheel read directly (PC mode), at full precision. **No dead zone**: the car reacts to the smallest correction.
+- Adjustable wheel rotation (900° by default) and steering lock.
+- **Three analog pedals**: throttle, brake, clutch; a small rest dead zone ignores Hall-sensor noise.
+- Wheel buttons can be mapped to any pad button (horn, camera, exit vehicle…).
+- **Active only in a car**: on foot the wheel sends nothing, and your pad / keyboard work as usual.
+
+### Gearbox (phase 1, built on [Manual-6](https://github.com/jackonick/Manual-6))
+- Drives the **game's own gearbox**: its shift timing, torque cut, rev limiter and engine braking.
+- **Three modes**, switched with a wheel button combo:
+  - **H-shifter + clutch** (default): lever position = gear (R, 1–6); lever in neutral = neutral.
+  - **Sequential**: paddles up/down.
+  - **Automatic**: stock gearbox; a paddle press switches to sequential, like real cars.
+- Clutch pedal past an adjustable point frees the engine. Optional "clutch required": no clutch, no gear.
+- Over-revving downshifts are refused (neutral + a jolt in the wheel). Mission gear limits are respected. Only your
+  car is affected.
+
+### Force feedback (phase 1)
+- Centering spring that gets stronger with speed; damping heavy when parked, lighter when moving.
+- The game's rumble (impacts, kerbs) as shakes in the wheel.
+- Forces released instantly on Alt-Tab; unplugged wheel retried every 3 s, no crash.
+
+### Settings and diagnostics
+- `gta6_wheel.ini`, created on first start and **re-read while you play** (save, applied within half a second).
+  Invalid values fall back to defaults with a warning in the log.
+- **Probe mode** logs every axis and button, to set up any wheel without code.
+- `gta6_wheel.log`: car found, gears, wheel found/lost…
+- **Fake wheel mode**: a pad + keyboard stand in for a wheel, for testing without one.
+
+### Known phase 1 limits
+- Steering still goes through the game's virtual stick (with its smoothing): not 1:1 yet.
+- Pedals have 256 steps.
+- No steering in electric cars; the wheel turns on once the car is detected (first touch of the throttle); the wheel
+  may stay active on motorbikes.
+- No in-game menu.
+
+### Phase 2 (reverse engineering, not guaranteed)
+- **1:1 steering**: wheel angle = front wheel angle, no game smoothing, a per-car soft lock.
+- **Physics-based force feedback**: grip, wheel going light when understeering, weight transfer, kerbs, impacts.
+- Full-precision pedals; electric cars and car detection without limits.
+
+### Later, maybe
+- A settings window with live wheel / pedals / forces, then perhaps an in-game menu.
+- Ready-made settings for other wheels; other ports (LarpCity, ReVIctory) and maybe the official PC release.
+
+## Building
+
+Built by GitHub Actions on every push (`windows-latest`, stable Rust); download the `gta6_wheel` artifact. Workspace:
+`crates/wheel-core` (wheel input, settings, gearbox modes, force-feedback model), `crates/game-gta6-xbox-1021` (game
+hooks), `crates/port-vodka` (the DLL).
+
+## Credits
+
+- [Manual-6](https://github.com/jackonick/Manual-6) by jackonick: gearbox hook and game research (GPL-3.0).
+- [wheel-support](https://github.com/ChuangHoward902/wheel-support) by ChuangHoward902: DirectInput force feedback
+  (GPL-3.0).
+- [VODKA](https://github.com/skuza-oss/vodka) and the VIctory family of runtimes.
+- ikt's *Manual Transmission & Steering Wheel Support* for GTA V, as the model for force feedback.
+
+## License
+
+GPL-3.0-or-later.
+
+---
+
+## En bref (français)
+
+Mod volant pour GTA VI (mode histoire) sur VODKA, **en développement, rien de testé pour l'instant**.
+
+- Un seul fichier à copier dans `VODKA\mods`, compatible avec les mises à jour de VODKA.
+- Pour les volants à retour de force (réglé pour le PXN V99 ; Fanatec, Logitech, Thrustmaster… devraient marcher).
+- Direction sans zone morte, 3 pédales (embrayage compris).
+- Boîte manuelle : levier en H + embrayage, palettes ou automatique.
+- Retour de force : rappel au centre selon la vitesse, vibrations sur les chocs.
+- Réglages dans un fichier `.ini` modifiable en jeu.
+- Prévu ensuite : direction 1:1 et retour de force calculé sur la physique du jeu.
