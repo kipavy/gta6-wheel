@@ -167,6 +167,8 @@ pub fn run(dir: &Path) {
     let mut watch = Watch::default();
     // R13 told for this vehicle.
     let mut told_handbrake = false;
+    // R13: the handbrake held last tick (hysteresis).
+    let mut handbrake_held = false;
     let mut next_tick = Instant::now();
 
     loop {
@@ -207,6 +209,7 @@ pub fn run(dir: &Path) {
             // Another vehicle (or none): its matrix speed is trusted until the gearbox disagrees.
             trust.reset();
             told_handbrake = false;
+            handbrake_held = false;
             play.reset();
             match seat {
                 Some(v) => log::line(format!(
@@ -328,6 +331,7 @@ pub fn run(dir: &Path) {
                     car,
                     matrix,
                     // The pilot passes no real pad through (it is untouched anyway, or the test stops).
+                    handbrake_held,
                     fake_real: user
                         .fake_wheel
                         .then(|| if pilot_controls.is_some() { PadOut::default() } else { fake.real() }),
@@ -345,6 +349,7 @@ pub fn run(dir: &Path) {
                         None => "pedals: stock (brake = LT, throttle = RT)",
                     });
                 }
+                handbrake_held = d.handbrake;
                 if d.handbrake && !told_handbrake {
                     told_handbrake = true;
                     log::line("pedals: holding with the handbrake at a stop (R13)");
@@ -353,6 +358,7 @@ pub fn run(dir: &Path) {
                 d.pad
             }
             None => {
+                handbrake_held = false;
                 game::set_driver(0.0, 0.0, GearCommand::Automatic, false, None);
                 PadOut::default()
             }

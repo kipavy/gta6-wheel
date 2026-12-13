@@ -10,7 +10,8 @@
 //!   the car rolls forward faster than [`STOPPED_KMH`], so braking to a stop never engages the game's reverse;
 //!   rolling backward faster than that (a slope), the brake is the game's RT, which brakes a car rolling back
 //!   (ruling R11);
-//! - at a stop (under [`STOPPED_KMH`]), the brake pedal holds the car with the game's handbrake (pad RB) while
+//! - at a stop (measured trusted speed under [`HOLD_ENGAGE_KMH`], released over [`HOLD_RELEASE_KMH`]), the brake
+//!   pedal holds the car with the game's handbrake (pad RB) while
 //!   the throttle is released (ruling R13, [`hold_with_handbrake`]).
 //!
 //! The speed given is the one [`predicted_kmh`] expects a moment ahead, so the brake is let go just before the
@@ -153,18 +154,34 @@ impl MatrixTrust {
 
 /// A pedal past this counts as pressed for [`hold_with_handbrake`].
 pub const HOLD_PEDAL: f32 = 0.05;
+/// R13 engages under this measured speed (km/h, either way)...
+pub const HOLD_ENGAGE_KMH: f32 = 1.5;
+/// ...and, once holding, lets go over this one (hysteresis: no alternation around a threshold).
+pub const HOLD_RELEASE_KMH: f32 = 3.0;
 
 /// Ruling R13: with a manual gearbox (H-pattern or sequential, the pedals routed by gear), the brake pedal pressed
-/// while the car is stopped (under [`STOPPED_KMH`] either way, any gear) holds the car with the game's handbrake
-/// (pad RB) instead of sending nothing, so it stays put on a slope or at a light without the game's
-/// brake-to-reverse. Let go as soon as the brake is released or the throttle pressed. Same arguments as
-/// [`map_pedals`]; an unknown (NaN) speed never holds.
-pub fn hold_with_handbrake(gear: Option<i32>, mode: GearMode, speed_kmh: f32, throttle: f32, brake: f32) -> bool {
+/// while the car is stopped holds it with the game's handbrake (pad RB) instead of sending nothing, so it stays put
+/// on a slope or at a light without the game's brake-to-reverse. Let go as soon as the brake is released or the
+/// throttle pressed.
+///
+/// Stopped is judged on `measured_kmh`, the vehicle's own trusted (matrix) speed as measured, never a prediction
+/// (braking hard, or an impact, would read 0 at speed) nor the gearbox estimate (its creep reads 0): None never
+/// holds. Engages under [`HOLD_ENGAGE_KMH`]; while `held` (last tick's answer) stays until over
+/// [`HOLD_RELEASE_KMH`]. A NaN speed never holds.
+pub fn hold_with_handbrake(
+    gear: Option<i32>,
+    mode: GearMode,
+    measured_kmh: Option<f32>,
+    throttle: f32,
+    brake: f32,
+    held: bool,
+) -> bool {
+    let limit = if held { HOLD_RELEASE_KMH } else { HOLD_ENGAGE_KMH };
     gear.is_some()
         && mode != GearMode::Automatic
         && brake > HOLD_PEDAL
         && !(throttle > HOLD_PEDAL)
-        && speed_kmh.abs() < STOPPED_KMH
+        && measured_kmh.is_some_and(|v| v.abs() < limit)
 }
 
 #[cfg(test)]
@@ -176,18 +193,42 @@ mod tests {
 
     #[test]
     fn the_brake_at_a_stop_holds_with_the_handbrake() {
+        let hold = |gear, mode, v: Option<f32>, throttle, brake, held| hold_with_handbrake(gear, mode, v, throttle, brake, held);
         for gear in [-1, 0, 1, 3] {
-            assert!(hold_with_handbrake(Some(gear), H, 0.0, 0.0, 0.8), "gear {gear}");
-            assert!(hold_with_handbrake(Some(gear), SEQ, -1.9, 0.0, 0.3), "gear {gear}");
+            assert!(hold(Some(gear), H, Some(0.0), 0.0, 0.8, false), "gear {gear}");
+            assert!(hold(Some(gear), SEQ, Some(-1.4), 0.0, 0.3, false), "gear {gear}");
         }
-        assert!(!hold_with_handbrake(Some(1), H, 2.0, 0.0, 0.8), "rolling: the brake brakes");
-        assert!(!hold_with_handbrake(Some(-1), H, -2.5, 0.0, 0.8));
-        assert!(!hold_with_handbrake(Some(1), H, 0.0, 0.0, 0.0), "released");
-        assert!(!hold_with_handbrake(Some(1), H, 0.0, 0.0, 0.05), "pedal noise");
-        assert!(!hold_with_handbrake(Some(1), H, 0.0, 0.3, 0.8), "throttle pressed: let go");
-        assert!(!hold_with_handbrake(Some(1), GearMode::Automatic, 0.0, 0.0, 0.8), "automatic: stock");
-        assert!(!hold_with_handbrake(None, H, 0.0, 0.0, 0.8), "no gearbox: stock");
-        assert!(!hold_with_handbrake(Some(1), H, f32::NAN, 0.0, 0.8), "unknown speed");
+        assert!(!hold(Some(1), H, Some(1.5), 0.0, 0.8, false), "engages only under 1.5 km/h");
+        assert!(!hold(Some(1), H, Some(5.0), 0.0, 0.8, false), "rolling: the brake brakes");
+        assert!(!hold(Some(-1), H, Some(-2.5), 0.0, 0.8, false));
+        assert!(!hold(Some(1), H, None, 0.0, 0.8, false), "no measured speed (gearbox estimate): never");
+        assert!(!hold(Some(1), H, None, 0.0, 0.8, true));
+        assert!(!hold(Some(1), H, Some(0.0), 0.0, 0.0, true), "released");
+        assert!(!hold(Some(1), H, Some(0.0), 0.0, 0.05, false), "pedal noise");
+        assert!(!hold(Some(1), H, Some(0.0), 0.3, 0.8, true), "throttle pressed: let go");
+        assert!(!hold(Some(1), GearMode::Automatic, Some(0.0), 0.0, 0.8, false), "automatic: stock");
+        assert!(!hold(None, H, Some(0.0), 0.0, 0.8, false), "no gearbox: stock");
+        assert!(!hold(Some(1), H, Some(f32::NAN), 0.0, 0.8, true), "unknown speed");
+    }
+
+    #[test]
+    fn the_handbrake_has_hysteresis() {
+        // Held: stays up to 3 km/h (pushed on a slope, noise), lets go over it.
+        assert!(hold_with_handbrake(Some(1), H, Some(2.9), 0.0, 0.8, true));
+        assert!(hold_with_handbrake(Some(-1), H, Some(-2.5), 0.0, 0.8, true));
+        assert!(!hold_with_handbrake(Some(1), H, Some(3.0), 0.0, 0.8, true));
+        // A speed wandering around 2 km/h: one engagement, no alternation.
+        let mut held = false;
+        let mut changes = 0;
+        for (i, v) in [2.4, 1.9, 1.4, 2.1, 1.8, 2.6, 2.2, 1.7, 2.5, 1.0, 0.0].into_iter().enumerate() {
+            let now = hold_with_handbrake(Some(2), H, Some(v), 0.0, 1.0, held);
+            if now != held {
+                changes += 1;
+                assert!(now && v < HOLD_ENGAGE_KMH, "tick {i}: only engages, under 1.5 km/h");
+            }
+            held = now;
+        }
+        assert_eq!((changes, held), (1, true));
     }
 
     #[test]

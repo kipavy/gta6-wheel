@@ -790,6 +790,8 @@ mod tests {
         flap: bool,
         lurch: bool,
         lurched: bool,
+        /// R13 held last tick.
+        hb: bool,
         dead_revs: bool,
         no_first: bool,
         wrong_first: bool,
@@ -812,6 +814,7 @@ mod tests {
                 flap: false,
                 lurch: false,
                 lurched: false,
+                hb: false,
                 dead_revs: false,
                 no_first: false,
                 wrong_first: false,
@@ -874,11 +877,13 @@ mod tests {
                 in_car: true,
                 car: Some(car),
                 matrix: Some((self.v, self.a)),
+                handbrake_held: self.hb,
                 fake_real: None,
             });
             let lt = f32::from(d.pad.lt) / 255.0;
             let rt = f32::from(d.pad.rt) / 255.0;
             let handbrake = d.pad.buttons & XI_RB != 0;
+            self.hb = d.handbrake;
             // The crude game.
             let push = if self.no_drive { 0.0 } else { 1.0 };
             if self.gear > 0 {
