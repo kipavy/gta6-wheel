@@ -49,36 +49,12 @@ fn steer(raw: &RawWheel, m: AxisMap) -> f32 {
     }
 }
 
-pub fn to_input(raw: &RawWheel, s: &Settings) -> WheelInput {
-    WheelInput {
-        steer: steer(raw, s.axis_steer),
-        gas: pedal(raw, s.axis_gas, s.pedal_deadzone),
-        brake: pedal(raw, s.axis_brake, s.pedal_deadzone),
-        clutch: pedal(raw, s.axis_clutch, s.pedal_deadzone),
-        buttons: raw.buttons,
-        pov: raw.pov,
-    }
+pub fn to_input(_raw: &RawWheel, _s: &Settings) -> WheelInput {
+    unimplemented!()
 }
 
-fn dpad(pov: Option<u16>) -> u16 {
-    let Some(a) = pov else { return 0 };
-    if a >= 36000 {
-        return 0;
-    }
-    let mut bits = 0;
-    if a >= 31500 || a <= 4500 {
-        bits |= DPAD_UP;
-    }
-    if (4500..=13500).contains(&a) {
-        bits |= DPAD_RIGHT;
-    }
-    if (13500..=22500).contains(&a) {
-        bits |= DPAD_DOWN;
-    }
-    if (22500..=31500).contains(&a) {
-        bits |= DPAD_LEFT;
-    }
-    bits
+fn dpad(_pov: Option<u16>) -> u16 {
+    unimplemented!()
 }
 
 fn to_byte(v: f32) -> u8 {
@@ -99,27 +75,8 @@ fn stick(input: &WheelInput, s: &Settings) -> i16 {
 }
 
 /// `consumed` = buttons the shifter owns; they are never forwarded.
-pub fn to_pad(input: &WheelInput, s: &Settings, in_car: bool, consumed: u128) -> PadOut {
-    let mut pad = PadOut {
-        buttons: 0,
-        lt: to_byte(input.brake),
-        rt: to_byte(input.gas),
-        lx: 0,
-    };
-    if !in_car {
-        return pad;
-    }
-    pad.lx = stick(input, s);
-    for &(n, bit) in &s.buttons {
-        let Some(mask) = n.checked_sub(1).and_then(|i| 1u128.checked_shl(u32::from(i))) else {
-            continue;
-        };
-        if input.buttons & mask != 0 && consumed & mask == 0 {
-            pad.buttons |= bit;
-        }
-    }
-    pad.buttons |= dpad(input.pov);
-    pad
+pub fn to_pad(_input: &WheelInput, _s: &Settings, _in_car: bool, _consumed: u128) -> PadOut {
+    unimplemented!()
 }
 
 #[cfg(test)]
