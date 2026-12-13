@@ -78,6 +78,34 @@ impl<T: Copy + PartialEq> Throttled<T> {
     }
 }
 
+/// Time (ms) counted only while `counting` (driving this vehicle with the game focused and in play): the finder's
+/// "electric car" verdict needs 3 s of that, not of wall time (run 5: a petrol car while the window was unfocused).
+#[derive(Debug, Default)]
+pub(crate) struct PlayClock {
+    ms: u64,
+    last: Option<u64>,
+}
+
+impl PlayClock {
+    /// One tick at `now_ms`: the time counted so far.
+    pub(crate) fn tick(&mut self, counting: bool, now_ms: u64) -> u64 {
+        if counting {
+            if let Some(last) = self.last {
+                self.ms = self.ms.saturating_add(now_ms.saturating_sub(last));
+            }
+            self.last = Some(now_ms);
+        } else {
+            self.last = None;
+        }
+        self.ms
+    }
+
+    /// Another vehicle: from 0.
+    pub(crate) fn reset(&mut self) {
+        *self = PlayClock::default();
+    }
+}
+
 /// One tick.
 pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
     let (gas, brake) = (d.input.gas, d.input.brake);
@@ -262,6 +290,20 @@ mod tests {
                 assert_eq!(d.finder_rt, 0.3, "the finder sees the throttle pedal");
             }
         }
+    }
+
+    #[test]
+    fn the_play_clock_counts_only_focused_play() {
+        let mut c = PlayClock::default();
+        assert_eq!(c.tick(true, 1000), 0);
+        assert_eq!(c.tick(true, 2000), 1000);
+        // Unfocused or paused for 10 s: not counted.
+        assert_eq!(c.tick(false, 2500), 1000);
+        assert_eq!(c.tick(false, 12000), 1000);
+        assert_eq!(c.tick(true, 12004), 1000);
+        assert_eq!(c.tick(true, 14004), 3000);
+        c.reset();
+        assert_eq!(c.tick(true, 15000), 0);
     }
 
     #[test]

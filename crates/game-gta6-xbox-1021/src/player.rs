@@ -428,8 +428,6 @@ static PUBLISHED: AtomicU64 = AtomicU64::new(0);
 static PUBLISHED_EXTRA: AtomicU64 = AtomicU64::new(0);
 /// Bumped before and after each publish (odd while writing), so the pair is read consistently.
 static PUBLISH_SEQ: AtomicU64 = AtomicU64::new(0);
-/// When (ms) the published vehicle last changed.
-static SEATED_AT: AtomicU64 = AtomicU64::new(0);
 
 const PRESENT: u64 = 1 << 63;
 const DRIVER: u64 = 1 << 56;
@@ -465,7 +463,6 @@ fn publish(v: Option<PlayerVehicle>) {
     PUBLISHED_EXTRA.store(b, SeqCst);
     PUBLISHED.store(a, SeqCst);
     PUBLISH_SEQ.fetch_add(1, SeqCst);
-    SEATED_AT.store(ms(), Release);
 }
 
 /// The vehicle the player is seated in, as last published by the poller (`None` on foot, before the image is
@@ -495,9 +492,9 @@ pub(crate) fn wheel_vehicle_and_handle() -> (u64, u32) {
     pair
 }
 
-/// How long (ms) the published vehicle has been the same (for the finder's "electric car" verdict).
-pub(crate) fn seated_for_ms() -> u64 {
-    ms().saturating_sub(SEATED_AT.load(Acquire))
+/// Whether the game is in play (not paused, not in its frontend), as the seat walk last saw it. Cheap.
+pub fn in_play() -> bool {
+    IN_PLAY.load(Acquire)
 }
 
 /// [`wheel_vehicle`] from the packed word.
@@ -803,6 +800,12 @@ pub(crate) struct SpeedTrack {
     rejects: u32,
     /// A reading turned the forward speed around: the next must agree.
     flip_pending: bool,
+    /// The last frame held back (an outlier, or a turn waiting for another frame): polled again, it says nothing
+    /// new (run 5 review: a re-poll of the same frame confirmed its own turn, or counted twice as an outlier).
+    held: Option<[f32; 3]>,
+    /// The last call took a new frame (the published speed is fresh only then: a dead stop or a hitch goes stale
+    /// after 250 ms and the pedals use the gearbox estimate).
+    pub(crate) fresh: bool,
     /// Outliers dropped in this vehicle (for the log; kept across starts over).
     pub(crate) dropped: u32,
     /// The smoothed forward acceleration (km/h per s).
@@ -837,6 +840,7 @@ impl SpeedTrack {
     /// smoothed) along the matrix's rows 0 (right), 1 (forward), 2 (up), or None (no vehicle, an implausible
     /// matrix, the first samples, a gap or a jump: it starts over). No new frame or an outlier: the previous speed.
     pub(crate) fn sample(&mut self, veh: u64, m: Option<Matrix>, now_ms: u64) -> Option<[f32; 3]> {
+        self.fresh = false;
         let m = match m {
             Some(m) if veh != 0 && m.plausible() => m,
             _ => {
@@ -860,7 +864,9 @@ impl SpeedTrack {
             return restart(self);
         }
         // No new physics frame yet (or one too close): nothing new to say.
-        if (same_place(&pos, &last_pos) && dt_last < STILL_MS) || dt_last < SPEED_MIN_DT_MS {
+        // A frame held back, polled again (not a still frame, which is timed): nothing new either.
+        let held_again = self.held.is_some_and(|h| same_place(&h, &pos)) && !same_place(&pos, &last_pos);
+        if (same_place(&pos, &last_pos) && dt_last < STILL_MS) || dt_last < SPEED_MIN_DT_MS || held_again {
             return self.smoothed;
         }
         let Some((old, at)) = self.pos.at_least(now_ms, SPEED_WINDOW_MS) else {
@@ -883,6 +889,7 @@ impl SpeedTrack {
                 if far(&raw, &expect, speed_change_limit(dt_last + dt, norm(&expect))) {
                     // Not physical: dropped, its position not kept (it would spoil the next readings too).
                     self.rejects += 1;
+                    self.held = Some(pos);
                     self.dropped = self.dropped.saturating_add(1);
                     if self.rejects >= OUTLIER_MAX {
                         // That many in a row: the car really changed speed (a crash). Start over from here.
@@ -894,6 +901,7 @@ impl SpeedTrack {
                 if turned && !self.flip_pending {
                     // One reading never turns the car around (R11 would put the brake on RT): wait for the next.
                     self.flip_pending = true;
+                    self.held = Some(pos);
                     return self.smoothed;
                 }
                 let mix = |i: usize| (1.0 - SPEED_NEW) * o[i] + SPEED_NEW * raw[i];
@@ -915,6 +923,8 @@ impl SpeedTrack {
         };
         self.rejects = 0;
         self.flip_pending = false;
+        self.held = None;
+        self.fresh = true;
         self.pos.push(pos, now_ms);
         if let Some((v0, t0)) = self.fwd.at_least(now_ms, ACCEL_WINDOW_MS) {
             let a = (s[1] - v0) * 1000.0 / now_ms.saturating_sub(t0).max(1) as f32;
@@ -991,7 +1001,8 @@ fn sample_speed(track: &mut SpeedTrack, news: &mut SpeedNews) {
         *news = SpeedNews { veh, ..SpeedNews::default() };
     }
     let speeds = track.sample(veh, m, now);
-    if let Some(v) = speeds {
+    // Published only from a new frame: held or waiting readings do not keep it fresh.
+    if let (Some(v), true) = (speeds, track.fresh) {
         SPEED_KMH.store(u64::from(v[1].to_bits()), Release);
         SPEED_ACCEL.store(u64::from(track.accel_kmh_s().to_bits()), Release);
         SPEED_AT.store(now, Release);
@@ -1567,6 +1578,47 @@ mod tests {
         assert_eq!(t.add(1_000), None, "told once");
         t.restart();
         assert_eq!(t.add(1_000), None, "not again after a restart");
+    }
+
+    #[test]
+    fn a_held_frame_polled_again_says_nothing_new() {
+        // Crawling at 8 km/h; one spiked frame (a reading of -4 km/h) polled twice before the next frame: no turn
+        // (the re-poll is the same frame, not a second agreeing one).
+        let v = 8.0 / 3.6 / 1000.0;
+        let back = -12.0 / 3.6 * 0.096;
+        let at = |ms: u64, dy: f32| Some(heading([0.0, 1.0], [0.0, ms as f32 * v + dy, 0.0]));
+        let mut t = SpeedTrack::default();
+        for k in 0..=30u64 {
+            t.sample(VEH, at(k * 16, 0.0), k * 16);
+        }
+        let spike = at(31 * 16, back);
+        assert!(t.sample(VEH, spike, 31 * 16).expect("speed")[1] > STOPPED_KMH);
+        assert!(!t.fresh, "held: the published speed is not refreshed");
+        assert!(t.sample(VEH, spike, 31 * 16 + 8).expect("speed")[1] > STOPPED_KMH, "re-polled: still no turn");
+        let next = t.sample(VEH, at(32 * 16, 0.0), 32 * 16).expect("speed")[1];
+        assert!((next - 8.0).abs() < 1.0 && t.fresh, "{next}");
+        assert_eq!(t.dropped, 0);
+    }
+
+    #[test]
+    fn one_bad_frame_at_20_fps_is_one_outlier() {
+        // Frames every 50 ms (20 fps) at 72 km/h, polled every 16 ms: the bad frame (4 m behind) is polled 3 times
+        // but counts once, so it never makes 3 in a row (no restart).
+        let frame = |ms: u64| ms / 50 * 50;
+        let at = |ms: u64| {
+            let f = frame(ms);
+            Some(heading([0.0, 1.0], [0.0, f as f32 * 0.02 - if f == 1000 { 4.0 } else { 0.0 }, 0.0]))
+        };
+        let mut t = SpeedTrack::default();
+        for k in 0..=120u64 {
+            let now = k * 16;
+            let v = t.sample(VEH, at(now), now);
+            if now >= 400 {
+                let v = v.expect("never restarted")[1];
+                assert!((v - 72.0).abs() < 20.0, "{now} ms: {v}");
+            }
+        }
+        assert_eq!(t.dropped, 1);
     }
 
     #[test]

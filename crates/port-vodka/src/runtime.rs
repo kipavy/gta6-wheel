@@ -14,7 +14,7 @@ use wheel_core::types::{GearCommand, PadOut};
 use wheel_core::{ffb, log};
 use windows_sys::Win32::Foundation::HWND;
 
-use crate::drive::{self, SpeedSource, Throttled};
+use crate::drive::{self, PlayClock, SpeedSource, Throttled};
 use crate::fakewheel::{self, FakeWheel};
 use crate::xinput_hook::{CallNews, CallWatch};
 use crate::{probe, window, xinput_hook};
@@ -145,6 +145,8 @@ pub fn run(dir: &Path) {
     // At most one line a second (run 5: the source flapped many times a second).
     let mut routing_news: Throttled<Option<SpeedSource>> = Throttled::new(None, 1000);
     let mut trust = MatrixTrust::default();
+    // Driving this vehicle, focused and in play, with no gearbox found: for the finder's "electric car" verdict.
+    let mut play = PlayClock::default();
     let started = Instant::now();
     let mut refused_until: Option<Instant> = None;
     let mut next_check = Instant::now() + HOOK_CHECK;
@@ -186,6 +188,7 @@ pub fn run(dir: &Path) {
             was_seat = seat_key;
             // Another vehicle (or none): its matrix speed is trusted until the gearbox disagrees.
             trust.reset();
+            play.reset();
             match seat {
                 Some(v) => log::line(format!(
                     "player in vehicle: {:?} ({})",
@@ -214,12 +217,16 @@ pub fn run(dir: &Path) {
 
         // The acquired gearbox's state (only while driving that car).
         let car = game::player_car();
+        let play_ms = play.tick(
+            in_car && car.is_none() && focused && game::in_play(),
+            started.elapsed().as_millis() as u64,
+        );
         // Driving with no gearbox acquired yet: why, every 3 s (stops once acquired).
         if in_car && car.is_none() {
             let now = Instant::now();
             if now >= next_finder_log {
                 next_finder_log = now + FINDER_LOG;
-                if let Some(line) = game::finder_diagnostic() {
+                if let Some(line) = game::finder_diagnostic(play_ms) {
                     log::line(line);
                 }
             }
