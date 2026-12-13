@@ -1256,6 +1256,14 @@ mod tests {
         assert_eq!(plan(&b, &mut d, stopped).held, None);
         d.command(GearCommand::Automatic, false);
         assert_eq!(plan(&b, &mut d, stopped).held, None);
+        // A mission forbids reverse (lowest 1): R asked, first held by the limits: first is published.
+        let mut capped = gearbox();
+        capped.engaged = 1;
+        capped.lowest = 1;
+        let mut d = Driver::new();
+        d.command(GearCommand::Sequential(-1), false);
+        let p = plan(&capped, &mut d, stopped);
+        assert_eq!((p.limits, p.held), (Some((1, 1)), Some(1)));
     }
 
     #[test]

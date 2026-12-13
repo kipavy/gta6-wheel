@@ -180,6 +180,26 @@ mod tests {
     }
 
     #[test]
+    fn rolling_back_in_a_forward_gear_needs_the_trusted_matrix() {
+        // R11 (brake on RT while rolling back) only from the matrix (passed only when trusted): the gearbox
+        // estimate in a forward gear, whatever it reads, never puts the brake on RT.
+        for gear in [0, 1, 3] {
+            for (fraction, idle) in [(0.05, 0.05), (0.3, 0.05), (f32::NAN, 0.05), (0.2, f32::NAN)] {
+                let mut c = car(gear);
+                if let Some(c) = c.as_mut() {
+                    c.speed_fraction = fraction;
+                    c.idle_fraction = idle;
+                }
+                let d = tick(0.0, 0.9, GearMode::HPattern, GearCommand::Hold(gear), c, None);
+                assert_eq!(d.pad.rt, 0, "gear {gear}, estimate {fraction} / {idle}: the brake is never RT");
+            }
+        }
+        // The matrix (trusted) rolling back: R11.
+        let d = tick(0.0, 0.9, GearMode::HPattern, GearCommand::Hold(1), car(1), Some((-6.0, 0.0)));
+        assert_eq!(d.pad.rt, trigger(0.9));
+    }
+
+    #[test]
     fn sequential_routes_by_the_held_gear() {
         // Shifted down to R: the game still shows 1, the throttle already backs up.
         let mut c = car(1);

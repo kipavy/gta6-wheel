@@ -193,9 +193,12 @@ mod tests {
                 assert_eq!(map_pedals(Some(gear), mode, 30.0, 0.0, 0.9), (0.9, 0.0), "{gear}: moving, brakes");
                 assert_eq!(map_pedals(Some(gear), mode, 1.5, 0.0, 0.9), (0.0, 0.0), "{gear}: stopped, no reverse");
                 assert_eq!(map_pedals(Some(gear), mode, 0.0, 0.0, 0.9), (0.0, 0.0));
-                assert_eq!(map_pedals(Some(gear), mode, -10.0, 0.0, 0.9), (0.0, 0.9), "{gear}: rolling back, RT brakes (R11)");
-                assert_eq!(map_pedals(Some(gear), mode, -1.5, 0.0, 0.9), (0.0, 0.0), "{gear}: barely rolling back: nothing");
-                assert_eq!(map_pedals(Some(gear), mode, -10.0, 0.4, 0.9), (0.0, 0.9), "{gear}: both pedals: the stronger on RT");
+                let back = map_pedals(Some(gear), mode, -10.0, 0.0, 0.9);
+                assert_eq!(back, (0.0, 0.9), "{gear}: rolling back, RT brakes (R11)");
+                let barely = map_pedals(Some(gear), mode, -1.5, 0.0, 0.9);
+                assert_eq!(barely, (0.0, 0.0), "{gear}: barely rolling back: nothing");
+                let both = map_pedals(Some(gear), mode, -10.0, 0.4, 0.9);
+                assert_eq!(both, (0.0, 0.9), "{gear}: both pedals: the stronger on RT");
                 assert_eq!(map_pedals(Some(gear), mode, -10.0, 0.95, 0.3), (0.0, 0.95));
             }
         }
@@ -262,6 +265,27 @@ mod tests {
         assert_eq!(predicted_kmh(10.0, 0.0), 10.0);
         // Garbage acceleration: as is.
         assert_eq!(predicted_kmh(10.0, f32::NAN), 10.0);
+    }
+
+    #[test]
+    fn a_matrix_reading_backward_while_the_gearbox_moves_forward_is_dropped() {
+        // A sign-inverted forward row: driving forward in 3rd reads -40 km/h. With R11 the brake would be the
+        // game's RT (an accelerator): dropped after 1 s, like a matrix reading 0.
+        let mut t = MatrixTrust::default();
+        let mut told = None;
+        for i in 0..30u64 {
+            if let Some(v) = t.update(Some(-40.0), 3, 0.3, 0.05, i * 50) {
+                told = Some((i, v));
+            }
+        }
+        assert_eq!(told, Some((21, false)));
+        assert!(!t.trusted());
+        // Rolling back in 2nd (a slope) while the gearbox reads idle: not a disagreement.
+        let mut t = MatrixTrust::default();
+        for i in 0..60u64 {
+            assert_eq!(t.update(Some(-8.0), 2, 0.05, 0.05, i * 50), None);
+        }
+        assert!(t.trusted());
     }
 
     #[test]

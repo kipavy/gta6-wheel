@@ -1127,7 +1127,8 @@ mod tests {
 
     #[test]
     fn sampled_every_16_ms_the_speed_settles_and_drops_fast_at_a_stop() {
-        // Physics at 30 Hz: the car moves 1/3 m every 33 ms (36 km/h) until 1008 ms, then stops; sampled every 16 ms.
+        // Physics at 30 Hz: the car moves 1/3 m every 33 ms (36 km/h) until 1008 ms, then stops;
+        // sampled every 16 ms.
         let stop = 1008u64;
         let y = |ms: u64| (ms.min(stop) / 33) as f32 / 3.0;
         let at = |ms: u64| Some(heading([0.0, 1.0], [0.0, y(ms), 0.0]));
