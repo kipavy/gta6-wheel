@@ -61,3 +61,25 @@ pub struct ShifterOut {
     pub consumed: u128,
     pub mode_changed: bool,
 }
+
+/// Player's car state, as reported by the game hook.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CarState {
+    pub rpm: f32,
+    pub top_rpm: f32,
+    pub gear: i32,
+    /// 0..1 estimate.
+    pub speed_fraction: f32,
+    /// The game refused a gear change this tick.
+    pub refused: bool,
+}
+
+/// Force-feedback effect parameters, DirectInput units (0..=10000).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Effects {
+    pub spring_coeff: i32,
+    pub spring_sat: u32,
+    pub damper_coeff: i32,
+    pub shake_magnitude: u32,
+    pub shake_period_us: u32,
+}
