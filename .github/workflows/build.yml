@@ -10,7 +10,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
+      - run: cargo test --workspace --exclude game-gta6-xbox-1021
+      # One thread: Manual-6's hook tests (kept verbatim) share a static record that two of them clear.
+      - run: cargo test -p game-gta6-xbox-1021 -- --test-threads=1
       - run: cargo build --release -p port-vodka
       - uses: actions/upload-artifact@v4
         with:
