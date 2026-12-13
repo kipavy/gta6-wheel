@@ -422,7 +422,7 @@ mod tests {
             if let Some((key, _)) = line.split_once('=') {
                 keys += 1;
                 let cell = format!("| `{}` |", key.trim());
-                assert!(README.contains(&cell), "dist/README.md lacks a settings row for `{}`", key.trim());
+                assert!(README.matches(&cell).count() >= 2, "dist/README.md needs a settings row in both the French and English tables for `{}`", key.trim());
             }
         }
         assert!(keys >= 20, "parsed only {keys} keys from DEFAULT_INI");

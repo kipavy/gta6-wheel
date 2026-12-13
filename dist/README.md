@@ -42,6 +42,8 @@ d'environnement réservé au développement.)
 
 ## Réglages (`gta6_wheel.ini`)
 
+Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
+
 | Clé | Défaut | Rôle |
 |---|---|---|
 | `device` | vide | Nom (ou morceau du nom) du volant ; vide = premier périphérique à retour de force qui n'est pas une manette Xbox |
@@ -75,7 +77,7 @@ d'environnement réservé au développement.)
 
 Faux volant : la manette est transmise au jeu (stick gauche X = direction, gâchettes = pédales, LB = embrayage) ; les
 vitesses se passent au clavier, touches du haut ou pavé numérique (verrouillage numérique actif) : 1 à 6, 0 point mort,
-9 marche arrière. Le mode levier en H se conduit comme un automatique tant qu'aucune touche n'est pressée.
+9 marche arrière ; Page Haut / Page Bas font office de palettes. Le mode levier en H se conduit comme un automatique tant qu'aucune touche n'est pressée.
 
 ## Limites connues (phase 1)
 
@@ -140,6 +142,8 @@ button. Send `gta6_wheel.log` back. (`probe_env = 1` is a developer environment 
 
 ## Settings (`gta6_wheel.ini`)
 
+To start, only touch `probe`; everything else has defaults.
+
 | Key | Default | Meaning |
 |---|---|---|
 | `device` | empty | Wheel name (or part of it); empty = first force-feedback device that is not an Xbox pad |
@@ -173,7 +177,7 @@ button. Send `gta6_wheel.log` back. (`probe_env = 1` is a developer environment 
 
 Fake wheel: the pad is passed through to the game (left stick X steers, triggers are the pedals, LB is the clutch);
 gears are keyboard keys, top row or numpad (NumLock on): 1 to 6, 0 neutral, 9 reverse. The H-pattern mode drives as an
-automatic until you press a gear key.
+automatic until you press a gear key. Page Up / Page Down act as the paddles.
 
 ## Known limits (phase 1)
 

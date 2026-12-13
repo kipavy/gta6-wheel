@@ -39,6 +39,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cp dist/README.md release/README.md
+          gh release delete "$GITHUB_REF_NAME" --yes --repo "$GITHUB_REPOSITORY" || true
           gh release create "$GITHUB_REF_NAME" release/gta6_wheel.dll release/README.md \
             --repo "$GITHUB_REPOSITORY" --prerelease --title "$GITHUB_REF_NAME" \
-            --notes "Pre-release build. See README.md (French and English) for install and settings."
+            --notes "Version de test — voir README.md (français puis anglais). / Test build — see README.md."
