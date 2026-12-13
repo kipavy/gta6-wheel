@@ -16,15 +16,692 @@ pub struct Dev {
     pub vidpid: (u16, u16),
 }
 
+/// `VID_xxxx&PID_xxxx` (case-insensitive, 4 hex digits each).
+fn parse_vidpid(s: &str) -> Option<(u16, u16)> {
+    let u = s.to_ascii_uppercase();
+    let (v, p) = u.strip_prefix("VID_")?.split_once("&PID_")?;
+    let hex4 = |h: &str| {
+        (h.len() == 4 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u16::from_str_radix(h, 16).ok())
+            .flatten()
+    };
+    Some((hex4(v)?, hex4(p)?))
+}
+
 /// The device to open: `wanted` as `VID_xxxx&PID_xxxx` or a product-name substring
 /// (case-insensitive); empty → the first force-feedback device that is not an Xbox pad.
-pub fn pick(_devs: &[Dev], _wanted: &str) -> Option<usize> {
-    None
+pub fn pick(devs: &[Dev], wanted: &str) -> Option<usize> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return devs.iter().position(|d| {
+            let n = d.name.to_lowercase();
+            d.ffb && !n.contains("xbox") && !n.contains("xinput")
+        });
+    }
+    if let Some(id) = parse_vidpid(wanted) {
+        return devs.iter().position(|d| d.vidpid == id);
+    }
+    let w = wanted.to_lowercase();
+    devs.iter().position(|d| d.name.to_lowercase().contains(&w))
+}
+
+const AXIS_NAMES: [&str; 8] = ["X", "Y", "Z", "Rx", "Ry", "Rz", "Slider0", "Slider1"];
+
+fn pov_text(p: Option<u16>) -> String {
+    p.map_or_else(|| "centre".to_owned(), |v| v.to_string())
 }
 
 /// One `probe:` line per axis, button or hat that differs between `a` and `b`.
-pub fn probe_diff(_a: &RawWheel, _b: &RawWheel) -> Vec<String> {
-    Vec::new()
+pub fn probe_diff(a: &RawWheel, b: &RawWheel) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, (x, y)) in a.axes.iter().zip(b.axes.iter()).enumerate() {
+        if x != y {
+            out.push(format!("axis {i} {}: {x} -> {y}", AXIS_NAMES[i]));
+        }
+    }
+    let changed = a.buttons ^ b.buttons;
+    for bit in 0..128u32 {
+        if (changed >> bit) & 1 != 0 {
+            let on = (b.buttons >> bit) & 1 != 0;
+            out.push(format!("button {}: {}", bit + 1, if on { "on" } else { "off" }));
+        }
+    }
+    if a.pov != b.pov {
+        out.push(format!("pov: {} -> {}", pov_text(a.pov), pov_text(b.pov)));
+    }
+    out
+}
+
+/// Full state, for the first probe line after opening.
+#[cfg(windows)]
+fn probe_state(r: &RawWheel) -> String {
+    format!("axes {:?} buttons {:#x} pov {}", r.axes, r.buttons, pov_text(r.pov))
+}
+
+#[cfg(windows)]
+pub use win::{Wheel, HWND};
+
+#[cfg(windows)]
+mod win {
+    use super::{pick, probe_diff, probe_state, Dev};
+    use crate::log;
+    use crate::settings::{Axis, Settings};
+    use crate::types::{Effects, RawWheel};
+    use std::ffi::c_void;
+    use std::mem::{offset_of, size_of};
+    use std::time::{Duration, Instant};
+    use windows::core::{Error, Interface, BOOL, GUID, HRESULT, PCWSTR};
+    use windows::Win32::Devices::HumanInterfaceDevice::{
+        DirectInput8Create, IDirectInput8W, IDirectInputDevice8W, IDirectInputEffect, DI8DEVCLASS_GAMECTRL,
+        DICONDITION, DIDATAFORMAT, DIDC_FORCEFEEDBACK, DIDEVCAPS, DIDEVICEINSTANCEW, DIDFT_ANYINSTANCE, DIDFT_AXIS,
+        DIDFT_BUTTON, DIDFT_POV, DIDF_ABSAXIS, DIDOI_ASPECTPOSITION, DIEB_NOTRIGGER, DIEDFL_ATTACHEDONLY,
+        DIEDFL_FORCEFEEDBACK, DIEFFECT, DIEFF_CARTESIAN, DIEFF_OBJECTOFFSETS, DIENUM_CONTINUE, DIEP_TYPESPECIFICPARAMS,
+        DIERR_INPUTLOST, DIERR_NOTACQUIRED, DIERR_UNPLUGGED, DIJOYSTATE2, DIOBJECTDATAFORMAT, DIPERIODIC,
+        DIPH_BYOFFSET, DIPH_DEVICE, DIPROPAUTOCENTER_OFF, DIPROPDWORD, DIPROPHEADER, DIPROPRANGE, DISCL_BACKGROUND,
+        DISCL_EXCLUSIVE, DISCL_FOREGROUND, GUID_Damper, GUID_POV, GUID_RxAxis, GUID_RyAxis, GUID_RzAxis, GUID_Sine,
+        GUID_Slider, GUID_Spring, GUID_XAxis, GUID_YAxis, GUID_ZAxis,
+    };
+    pub use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{E_FAIL, HINSTANCE};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    /// Discovery retry period.
+    const RETRY: Duration = Duration::from_secs(3);
+    /// A device that keeps failing (reacquire not helping) this long is dropped.
+    const LOST_AFTER: Duration = Duration::from_secs(3);
+    /// `DIDFT_OPTIONAL` (not exported by the `windows` crate).
+    const DIDFT_OPTIONAL: u32 = 0x8000_0000;
+    /// `MAKEDIPROP(4)` and `MAKEDIPROP(9)`: DirectInput's predefined properties are small
+    /// integers cast to `const GUID*`. The crate's `DIPROP_RANGE`/`DIPROP_AUTOCENTER` are GUID
+    /// *values*, and a pointer to them is not what DirectInput expects.
+    const PROP_RANGE: usize = 4;
+    const PROP_AUTOCENTER: usize = 9;
+    const INFINITE: u32 = u32::MAX;
+    const NOMINAL_MAX: u32 = 10_000;
+    const NO_WHEEL: &str = "no wheel (retrying every 3 s)";
+
+    fn prop(id: usize) -> *const GUID {
+        std::ptr::without_provenance(id)
+    }
+
+    /// Offsets in `DIJOYSTATE2` of X Y Z Rx Ry Rz Slider0 Slider1 (same order as `RawWheel::axes`).
+    fn axis_offsets() -> [u32; 8] {
+        let s = offset_of!(DIJOYSTATE2, rglSlider);
+        [
+            offset_of!(DIJOYSTATE2, lX),
+            offset_of!(DIJOYSTATE2, lY),
+            offset_of!(DIJOYSTATE2, lZ),
+            offset_of!(DIJOYSTATE2, lRx),
+            offset_of!(DIJOYSTATE2, lRy),
+            offset_of!(DIJOYSTATE2, lRz),
+            s,
+            s + 4,
+        ]
+        .map(|o| o as u32)
+    }
+
+    fn is_lost(code: HRESULT) -> bool {
+        code == DIERR_INPUTLOST || code == DIERR_NOTACQUIRED
+    }
+
+    fn wide(s: &[u16]) -> String {
+        let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+        String::from_utf16_lossy(&s[..end])
+    }
+
+    struct Found {
+        guid: GUID,
+        dev: Dev,
+    }
+
+    unsafe extern "system" fn collect(inst: *mut DIDEVICEINSTANCEW, out: *mut c_void) -> BOOL {
+        // SAFETY: DirectInput passes a valid instance for the duration of the callback, and
+        // `out` is the `Vec<Found>` given to `EnumDevices` by `enumerate`, alive and not otherwise
+        // borrowed while `EnumDevices` runs. Null pointers are skipped.
+        let (inst, out) = unsafe { (inst.as_ref(), out.cast::<Vec<Found>>().as_mut()) };
+        if let (Some(inst), Some(out)) = (inst, out) {
+            let p = inst.guidProduct.data1;
+            out.push(Found {
+                guid: inst.guidInstance,
+                dev: Dev {
+                    name: wide(&inst.tszProductName),
+                    ffb: false,
+                    vidpid: ((p & 0xFFFF) as u16, (p >> 16) as u16),
+                },
+            });
+        }
+        BOOL(DIENUM_CONTINUE as i32)
+    }
+
+    fn enum_into(di: &IDirectInput8W, flags: u32) -> windows::core::Result<Vec<Found>> {
+        let mut list: Vec<Found> = Vec::new();
+        // SAFETY: `collect` only writes into `list`, which outlives this synchronous call.
+        unsafe {
+            di.EnumDevices(DI8DEVCLASS_GAMECTRL, Some(collect), (&mut list as *mut Vec<Found>).cast(), flags)?;
+        }
+        Ok(list)
+    }
+
+    /// Attached game controllers, with their force-feedback flag.
+    fn enumerate(di: &IDirectInput8W) -> windows::core::Result<Vec<Found>> {
+        let mut all = enum_into(di, DIEDFL_ATTACHEDONLY)?;
+        let ff = enum_into(di, DIEDFL_ATTACHEDONLY | DIEDFL_FORCEFEEDBACK).unwrap_or_default();
+        for f in &mut all {
+            f.dev.ffb = ff.iter().any(|g| g.guid == f.guid);
+        }
+        Ok(all)
+    }
+
+    fn create_di() -> windows::core::Result<IDirectInput8W> {
+        // SAFETY: a null name asks for the process executable's handle; no pointer is retained.
+        let module = unsafe { GetModuleHandleW(PCWSTR::null())? };
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid instance handle, DirectInput 8 version, the interface's IID and a live out pointer.
+        unsafe { DirectInput8Create(HINSTANCE(module.0), 0x0800, &IDirectInput8W::IID, &mut raw, None)? };
+        if raw.is_null() {
+            return Err(Error::from(E_FAIL));
+        }
+        // SAFETY: on success `raw` is an owned IDirectInput8W reference, handed over to the wrapper.
+        Ok(unsafe { IDirectInput8W::from_raw(raw) })
+    }
+
+    /// The `c_dfDIJoystick2` equivalent: axes, sliders, 4 POVs and 128 buttons into a `DIJOYSTATE2`.
+    fn set_format(device: &IDirectInputDevice8W) -> windows::core::Result<()> {
+        let axis_guids = [
+            GUID_XAxis, GUID_YAxis, GUID_ZAxis, GUID_RxAxis, GUID_RyAxis, GUID_RzAxis, GUID_Slider, GUID_Slider,
+        ];
+        let pov_guid = GUID_POV;
+        let pov_ofs = offset_of!(DIJOYSTATE2, rgdwPOV) as u32;
+        let btn_ofs = offset_of!(DIJOYSTATE2, rgbButtons) as u32;
+        let mut objs: Vec<DIOBJECTDATAFORMAT> = Vec::with_capacity(8 + 4 + 128);
+        for (g, ofs) in axis_guids.iter().zip(axis_offsets()) {
+            objs.push(DIOBJECTDATAFORMAT {
+                pguid: g,
+                dwOfs: ofs,
+                dwType: DIDFT_OPTIONAL | DIDFT_AXIS | DIDFT_ANYINSTANCE,
+                dwFlags: DIDOI_ASPECTPOSITION,
+            });
+        }
+        for i in 0..4 {
+            objs.push(DIOBJECTDATAFORMAT {
+                pguid: &pov_guid,
+                dwOfs: pov_ofs + 4 * i,
+                dwType: DIDFT_OPTIONAL | DIDFT_POV | DIDFT_ANYINSTANCE,
+                dwFlags: 0,
+            });
+        }
+        for i in 0..128 {
+            objs.push(DIOBJECTDATAFORMAT {
+                pguid: std::ptr::null(),
+                dwOfs: btn_ofs + i,
+                dwType: DIDFT_OPTIONAL | DIDFT_BUTTON | DIDFT_ANYINSTANCE,
+                dwFlags: 0,
+            });
+        }
+        let mut fmt = DIDATAFORMAT {
+            dwSize: size_of::<DIDATAFORMAT>() as u32,
+            dwObjSize: size_of::<DIOBJECTDATAFORMAT>() as u32,
+            dwFlags: DIDF_ABSAXIS,
+            dwDataSize: size_of::<DIJOYSTATE2>() as u32,
+            dwNumObjs: objs.len() as u32,
+            rgodf: objs.as_mut_ptr(),
+        };
+        // SAFETY: `fmt`, `objs` and the GUIDs they point to live through the call; DirectInput
+        // copies the format.
+        unsafe { device.SetDataFormat(&mut fmt) }
+    }
+
+    fn condition(coeff: i32, sat: u32) -> DICONDITION {
+        let k = coeff.clamp(-(NOMINAL_MAX as i32), NOMINAL_MAX as i32);
+        let sat = sat.min(NOMINAL_MAX);
+        DICONDITION {
+            lOffset: 0,
+            lPositiveCoefficient: k,
+            lNegativeCoefficient: k,
+            dwPositiveSaturation: sat,
+            dwNegativeSaturation: sat,
+            lDeadBand: 0,
+        }
+    }
+
+    fn periodic(magnitude: u32, period_us: u32) -> DIPERIODIC {
+        DIPERIODIC { dwMagnitude: magnitude.min(NOMINAL_MAX), lOffset: 0, dwPhase: 0, dwPeriod: period_us.max(1) }
+    }
+
+    /// One infinite effect on the steering axis (`axis_ofs`, an offset in our data format).
+    fn create_effect(
+        device: &IDirectInputDevice8W,
+        kind: &GUID,
+        axis_ofs: u32,
+        params: *mut c_void,
+        size: u32,
+    ) -> windows::core::Result<IDirectInputEffect> {
+        let mut axes = [axis_ofs];
+        let mut direction = [0i32];
+        let mut eff = DIEFFECT {
+            dwSize: size_of::<DIEFFECT>() as u32,
+            dwFlags: DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS,
+            dwDuration: INFINITE,
+            dwGain: NOMINAL_MAX,
+            dwTriggerButton: DIEB_NOTRIGGER,
+            cAxes: 1,
+            rgdwAxes: axes.as_mut_ptr(),
+            rglDirection: direction.as_mut_ptr(),
+            cbTypeSpecificParams: size,
+            lpvTypeSpecificParams: params,
+            ..Default::default()
+        };
+        let mut out = None;
+        // SAFETY: a complete DIEFFECT whose pointers (axes, direction, params) live through the call.
+        unsafe { device.CreateEffect(kind, &mut eff, &mut out, None)? };
+        out.ok_or_else(|| Error::from(E_FAIL))
+    }
+
+    fn set_params<T>(fx: &IDirectInputEffect, params: &mut T) -> windows::core::Result<()> {
+        let mut eff = DIEFFECT {
+            dwSize: size_of::<DIEFFECT>() as u32,
+            cbTypeSpecificParams: size_of::<T>() as u32,
+            lpvTypeSpecificParams: (params as *mut T).cast(),
+            ..Default::default()
+        };
+        // SAFETY: `eff` and `params` live through the call; only the type-specific block is read.
+        unsafe { fx.SetParameters(&mut eff, DIEP_TYPESPECIFICPARAMS) }
+    }
+
+    /// The force-feedback effects (each one optional: a device may refuse one).
+    struct Fx {
+        spring: Option<IDirectInputEffect>,
+        damper: Option<IDirectInputEffect>,
+        shake: Option<IDirectInputEffect>,
+        /// Last values sent; `None` forces a full resend.
+        applied: Option<Effects>,
+    }
+
+    impl Fx {
+        fn all(&self) -> impl Iterator<Item = &IDirectInputEffect> {
+            self.spring.iter().chain(self.damper.iter()).chain(self.shake.iter())
+        }
+
+        fn start(&mut self) {
+            for e in self.all() {
+                // SAFETY: an effect of our device, which has just been acquired.
+                let _ = unsafe { e.Start(1, 0) };
+            }
+            self.applied = None;
+        }
+
+        fn stop(&self) {
+            for e in self.all() {
+                // SAFETY: an effect of our device; stopping an idle effect is harmless.
+                let _ = unsafe { e.Stop() };
+            }
+        }
+    }
+
+    /// Spring (centre 0), damper and sine, all at zero force.
+    fn create_fx(device: &IDirectInputDevice8W, axis_ofs: u32) -> Fx {
+        let make = |kind: &GUID, what: &str, params: *mut c_void, size: usize| {
+            match create_effect(device, kind, axis_ofs, params, size as u32) {
+                Ok(e) => Some(e),
+                Err(e) => {
+                    log::line(format!("ffb: {what} effect not created ({e})"));
+                    None
+                }
+            }
+        };
+        let mut c = condition(0, 0);
+        let spring = make(&GUID_Spring, "spring", (&mut c as *mut DICONDITION).cast(), size_of::<DICONDITION>());
+        let mut c = condition(0, NOMINAL_MAX);
+        let damper = make(&GUID_Damper, "damper", (&mut c as *mut DICONDITION).cast(), size_of::<DICONDITION>());
+        let mut p = periodic(0, 60_000);
+        let shake = make(&GUID_Sine, "sine", (&mut p as *mut DIPERIODIC).cast(), size_of::<DIPERIODIC>());
+        Fx { spring, damper, shake, applied: None }
+    }
+
+    /// An opened device. Field order matters: effects are released before the device.
+    struct Open {
+        fx: Option<Fx>,
+        device: IDirectInputDevice8W,
+        name: String,
+        /// `Settings::device` and window it was opened for.
+        wanted: String,
+        hwnd: usize,
+        acquired: bool,
+        failing_since: Option<Instant>,
+        last: Option<RawWheel>,
+    }
+
+    fn open(di: &IDirectInput8W, found: &Found, hwnd: HWND, s: &Settings) -> windows::core::Result<Open> {
+        let mut device = None;
+        // SAFETY: the instance GUID of an attached device and a live out pointer.
+        unsafe { di.CreateDevice(&found.guid, &mut device, None)? };
+        let device: IDirectInputDevice8W = device.ok_or_else(|| Error::from(E_FAIL))?;
+        set_format(&device)?;
+        // SAFETY: `hwnd` is the game's top-level window, supplied by the port.
+        unsafe {
+            device
+                .SetCooperativeLevel(hwnd, DISCL_EXCLUSIVE | DISCL_BACKGROUND)
+                .or_else(|_| device.SetCooperativeLevel(hwnd, DISCL_EXCLUSIVE | DISCL_FOREGROUND))?;
+        }
+        for ofs in axis_offsets() {
+            let mut r = DIPROPRANGE {
+                diph: DIPROPHEADER {
+                    dwSize: size_of::<DIPROPRANGE>() as u32,
+                    dwHeaderSize: size_of::<DIPROPHEADER>() as u32,
+                    dwObj: ofs,
+                    dwHow: DIPH_BYOFFSET,
+                },
+                lMin: 0,
+                lMax: 65535,
+            };
+            // SAFETY: a full DIPROPRANGE living through the call. Axes the device lacks fail
+            // (DIERR_OBJECTNOTFOUND), which is fine.
+            let _ = unsafe { device.SetProperty(prop(PROP_RANGE), &mut r.diph) };
+        }
+        let mut auto = DIPROPDWORD {
+            diph: DIPROPHEADER {
+                dwSize: size_of::<DIPROPDWORD>() as u32,
+                dwHeaderSize: size_of::<DIPROPHEADER>() as u32,
+                dwObj: 0,
+                dwHow: DIPH_DEVICE,
+            },
+            dwData: DIPROPAUTOCENTER_OFF,
+        };
+        // SAFETY: a full DIPROPDWORD living through the call; not every device supports it.
+        if let Err(e) = unsafe { device.SetProperty(prop(PROP_AUTOCENTER), &mut auto.diph) } {
+            log::line(format!("wheel: autocenter not turned off ({e})"));
+        }
+        let mut caps = DIDEVCAPS { dwSize: size_of::<DIDEVCAPS>() as u32, ..Default::default() };
+        // SAFETY: a sized DIDEVCAPS of our own.
+        unsafe { device.GetCapabilities(&mut caps)? };
+        let fx = if caps.dwFlags & DIDC_FORCEFEEDBACK != 0 {
+            let idx = match s.axis_steer.axis {
+                Axis::X | Axis::None => 0,
+                Axis::Y => 1,
+                Axis::Z => 2,
+                Axis::Rx => 3,
+                Axis::Ry => 4,
+                Axis::Rz => 5,
+                Axis::Slider0 => 6,
+                Axis::Slider1 => 7,
+            };
+            let fx = create_fx(&device, axis_offsets()[idx]);
+            fx.all().next().is_some().then_some(fx)
+        } else {
+            None
+        };
+        if s.probe {
+            let (v, p) = found.dev.vidpid;
+            log::line(format!(
+                "probe: device {:?} VID_{v:04X}&PID_{p:04X} axes {} buttons {} povs {} ffb {}",
+                found.dev.name,
+                caps.dwAxes,
+                caps.dwButtons,
+                caps.dwPOVs,
+                caps.dwFlags & DIDC_FORCEFEEDBACK != 0
+            ));
+        }
+        Ok(Open {
+            fx,
+            device,
+            name: found.dev.name.clone(),
+            wanted: s.device.clone(),
+            hwnd: hwnd.0 as usize,
+            acquired: false,
+            failing_since: None,
+            last: None,
+        })
+    }
+
+    fn to_raw(st: &DIJOYSTATE2) -> RawWheel {
+        let mut buttons = 0u128;
+        for (i, b) in st.rgbButtons.iter().enumerate() {
+            if b & 0x80 != 0 {
+                buttons |= 1u128 << i;
+            }
+        }
+        let p = st.rgdwPOV[0];
+        let pov = if p & 0xFFFF == 0xFFFF { None } else { u16::try_from(p).ok() };
+        RawWheel {
+            axes: [st.lX, st.lY, st.lZ, st.lRx, st.lRy, st.lRz, st.rglSlider[0], st.rglSlider[1]],
+            buttons,
+            pov,
+        }
+    }
+
+    /// The DirectInput wheel. Create and use it on one thread (COM interfaces are not `Send`).
+    pub struct Wheel {
+        open: Option<Open>,
+        di: Option<IDirectInput8W>,
+        next_scan: Option<Instant>,
+        last_note: String,
+        seen: Vec<Dev>,
+    }
+
+    impl Default for Wheel {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Drop for Wheel {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    impl Wheel {
+        pub fn new() -> Wheel {
+            Wheel { open: None, di: None, next_scan: None, last_note: String::new(), seen: Vec::new() }
+        }
+
+        /// Log `msg` only when it differs from the previous state line.
+        fn note(&mut self, msg: impl Into<String>) {
+            let msg = msg.into();
+            if msg != self.last_note {
+                log::line(&msg);
+                self.last_note = msg;
+            }
+        }
+
+        /// One tick: discovery while no device, else read it. `None` while there is no
+        /// wheel, no window, or the game window is not focused (forces then released).
+        pub fn poll(&mut self, s: &Settings, hwnd: Option<HWND>, focused: bool) -> Option<RawWheel> {
+            if let Some(o) = &self.open {
+                if o.wanted != s.device || hwnd.is_some_and(|h| h.0 as usize != o.hwnd) {
+                    self.drop_device("wheel: device setting or game window changed, looking again");
+                    self.next_scan = None;
+                }
+            }
+            let (Some(hwnd), true) = (hwnd, focused) else {
+                if self.open.as_ref().is_some_and(|o| o.acquired) {
+                    self.release();
+                    self.note("wheel: released (game window not focused)");
+                }
+                return None;
+            };
+            if self.open.is_none() {
+                self.discover(s, hwnd);
+                if self.open.is_none() {
+                    return None;
+                }
+            }
+            self.read(s)
+        }
+
+        fn discover(&mut self, s: &Settings, hwnd: HWND) {
+            let now = Instant::now();
+            if self.next_scan.is_some_and(|t| now < t) {
+                return;
+            }
+            self.next_scan = Some(now + RETRY);
+            let di = match &self.di {
+                Some(d) => d.clone(),
+                None => match create_di() {
+                    Ok(d) => {
+                        self.di = Some(d.clone());
+                        d
+                    }
+                    Err(e) => {
+                        self.note(format!("wheel: DirectInput unavailable ({e}), retrying every 3 s"));
+                        return;
+                    }
+                },
+            };
+            let found = match enumerate(&di) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.note(format!("wheel: device enumeration failed ({e}), retrying every 3 s"));
+                    return;
+                }
+            };
+            let devs: Vec<Dev> = found.iter().map(|f| f.dev.clone()).collect();
+            if s.probe && devs != self.seen {
+                let list: Vec<String> = devs
+                    .iter()
+                    .map(|d| format!("{:?} VID_{:04X}&PID_{:04X} ffb={}", d.name, d.vidpid.0, d.vidpid.1, d.ffb))
+                    .collect();
+                log::line(format!("probe: controllers: [{}]", list.join(", ")));
+            }
+            self.seen = devs;
+            let Some(i) = pick(&self.seen, &s.device) else {
+                self.note(NO_WHEEL);
+                return;
+            };
+            match open(&di, &found[i], hwnd, s) {
+                Ok(o) => {
+                    self.note(format!("wheel found: {}", o.name));
+                    log::line(if o.fx.is_some() { "ffb: on" } else { "ffb: unsupported" });
+                    self.open = Some(o);
+                }
+                Err(e) => {
+                    self.note(format!("wheel: cannot open {} ({e}), retrying every 3 s", found[i].dev.name));
+                }
+            }
+        }
+
+        fn read(&mut self, s: &Settings) -> Option<RawWheel> {
+            let o = self.open.as_mut()?;
+            let mut acquired_now = false;
+            if !o.acquired {
+                // SAFETY: our device, with its data format and cooperative level set.
+                if let Err(e) = unsafe { o.device.Acquire() } {
+                    return self.failed(&e, "acquire");
+                }
+                o.acquired = true;
+                acquired_now = true;
+                if let Some(fx) = o.fx.as_mut() {
+                    fx.start();
+                }
+            }
+            let mut st = DIJOYSTATE2::default();
+            // SAFETY: an acquired device; `st` is a DIJOYSTATE2, the size given in the data format.
+            let r = unsafe {
+                o.device.Poll().and_then(|()| {
+                    o.device.GetDeviceState(size_of::<DIJOYSTATE2>() as u32, (&mut st as *mut DIJOYSTATE2).cast())
+                })
+            };
+            if let Err(e) = r {
+                return self.failed(&e, "read");
+            }
+            let raw = to_raw(&st);
+            let recovered = o.failing_since.take().is_some();
+            let prev = o.last.replace(raw);
+            if acquired_now {
+                self.note("wheel: acquired");
+            } else if recovered {
+                self.note("wheel: input back");
+            }
+            if s.probe {
+                match prev {
+                    Some(p) => {
+                        for l in probe_diff(&p, &raw) {
+                            log::line(format!("probe: {l}"));
+                        }
+                    }
+                    None => log::line(format!("probe: {}", probe_state(&raw))),
+                }
+            }
+            Some(raw)
+        }
+
+        /// A failed acquire or read: reacquire next tick, drop the device when unplugged or
+        /// failing for `LOST_AFTER`.
+        fn failed(&mut self, e: &Error, what: &str) -> Option<RawWheel> {
+            let code = e.code();
+            let o = self.open.as_mut()?;
+            if is_lost(code) {
+                o.acquired = false;
+            }
+            let since = *o.failing_since.get_or_insert_with(Instant::now);
+            if code.0 == DIERR_UNPLUGGED || since.elapsed() >= LOST_AFTER {
+                self.drop_device("wheel lost");
+            } else {
+                self.note(format!("wheel: {what} failed ({e}), retrying"));
+            }
+            None
+        }
+
+        fn drop_device(&mut self, msg: &str) {
+            self.release();
+            self.open = None;
+            self.note(msg);
+        }
+
+        /// Send the effect values that changed since the last call. No-op without an
+        /// acquired force-feedback device.
+        pub fn apply(&mut self, e: &Effects) {
+            let Some(o) = self.open.as_mut() else { return };
+            if !o.acquired {
+                return;
+            }
+            let Some(fx) = o.fx.as_mut() else { return };
+            let prev = fx.applied;
+            let mut errors: Vec<Error> = Vec::new();
+            let mut send = |r: windows::core::Result<()>| {
+                if let Err(err) = r {
+                    errors.push(err);
+                }
+            };
+            if prev.is_none_or(|p| (p.spring_coeff, p.spring_sat) != (e.spring_coeff, e.spring_sat)) {
+                if let Some(x) = &fx.spring {
+                    send(set_params(x, &mut condition(e.spring_coeff, e.spring_sat)));
+                }
+            }
+            if prev.is_none_or(|p| p.damper_coeff != e.damper_coeff) {
+                if let Some(x) = &fx.damper {
+                    send(set_params(x, &mut condition(e.damper_coeff, NOMINAL_MAX)));
+                }
+            }
+            if prev.is_none_or(|p| (p.shake_magnitude, p.shake_period_us) != (e.shake_magnitude, e.shake_period_us)) {
+                if let Some(x) = &fx.shake {
+                    send(set_params(x, &mut periodic(e.shake_magnitude, e.shake_period_us)));
+                }
+            }
+            fx.applied = Some(*e);
+            if errors.iter().any(|x| is_lost(x.code())) {
+                // Reacquired (and every value resent) by the next poll.
+                o.acquired = false;
+            } else if let Some(x) = errors.first() {
+                let msg = format!("ffb: SetParameters failed ({x})");
+                self.note(msg);
+            }
+        }
+
+        /// Stop the effects and unacquire. Safe to call repeatedly.
+        pub fn release(&mut self) {
+            let Some(o) = self.open.as_mut() else { return };
+            if !o.acquired {
+                return;
+            }
+            if let Some(fx) = &o.fx {
+                fx.stop();
+            }
+            // SAFETY: our device; unacquiring is always allowed.
+            let _ = unsafe { o.device.Unacquire() };
+            o.acquired = false;
+        }
+    }
 }
 
 #[cfg(test)]
