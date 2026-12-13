@@ -499,6 +499,8 @@ pub(crate) fn start(base: usize) {
         let mut track = SpeedTrack::default();
         let mut news = SpeedNews::default();
         let mut in_play = false;
+        let mut period_count: Option<(std::time::Instant, u32)> = None;
+        let mut period_told: Option<f32> = None;
         let mut next_walk = std::time::Instant::now();
         loop {
             let now = std::time::Instant::now();
@@ -518,6 +520,22 @@ pub(crate) fn start(base: usize) {
             // The speed every 16 ms while the player drives (the brake cut needs it fresh), with the seat otherwise.
             if in_play {
                 sample_speed(&mut track, &mut news);
+                // The real sampling period while driving (Windows sleeps may round 16 ms up to the timer's 15.6 ms
+                // ticks), measured once over 120 samples.
+                if wheel_vehicle() != 0 && period_told.is_none() {
+                    let (first, n) = period_count.get_or_insert((std::time::Instant::now(), 0));
+                    *n += 1;
+                    if *n > 120 {
+                        let avg = first.elapsed().as_secs_f32() * 1000.0 / (*n - 1) as f32;
+                        period_told = Some(avg);
+                        wheel_core::log::line(format!("speed: sampling every {avg:.1} ms while driving (measured)"));
+                    }
+                } else if period_told.is_none() {
+                    // Out of the car (or paused): the count starts over.
+                    period_count = None;
+                }
+            } else {
+                period_count = None;
             }
             let period = if wheel_vehicle() != 0 { SPEED_POLL_MS } else { POLL_MS };
             std::thread::sleep(std::time::Duration::from_millis(period));

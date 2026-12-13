@@ -61,6 +61,7 @@ pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
     // The speed a tenth of a second ahead from the matrix; else the gearbox estimate, the gear giving the sign.
     let (speed, source) = match (d.matrix, d.car) {
         (Some((v, a)), _) => (pedals::predicted_kmh(v, a), SpeedSource::Matrix),
+        // Never negative in a forward gear: rolling back (R11, the brake on RT) only from the trusted matrix.
         (None, Some(c)) => (
             pedals::fallback_speed_kmh(gear.unwrap_or(c.gear), c.speed_fraction, c.idle_fraction),
             SpeedSource::Gearbox,

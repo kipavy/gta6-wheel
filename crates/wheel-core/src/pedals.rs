@@ -93,7 +93,8 @@ pub fn predicted_kmh(speed_kmh: f32, accel_kmh_s: f32) -> f32 {
 
 /// Whether the vehicle's own (matrix) speed is trusted, per vehicle: dropped for good (until [`MatrixTrust::reset`])
 /// when the gearbox clearly says the car moves (in 2nd or higher, well above its idle reading: not a launch or a
-/// burnout in first) while the matrix speed stays under [`STOPPED_KMH`] for more than [`DISTRUST_MS`].
+/// burnout in first) while the matrix speed (signed) stays under [`STOPPED_KMH`] for more than [`DISTRUST_MS`]:
+/// stopped, or backward (a sign-inverted matrix).
 #[derive(Debug, Default)]
 pub struct MatrixTrust {
     /// Since when (ms) the two disagree.
@@ -122,7 +123,9 @@ impl MatrixTrust {
         now_ms: u64,
     ) -> Option<bool> {
         let gearbox_moves = gear >= 2 && speed_fraction > idle_fraction.max(0.0) * 2.0 + 0.03;
-        let disagree = gearbox_moves && matrix_kmh.is_some_and(|v| v.abs() < STOPPED_KMH);
+        // Signed: a matrix reading backward while the gearbox moves forward (an inverted forward row) disagrees too;
+        // with R11 it would put the brake on the game's RT, an accelerator.
+        let disagree = gearbox_moves && matrix_kmh.is_some_and(|v| v < STOPPED_KMH);
         if self.untrusted || !disagree {
             self.since = None;
             return None;

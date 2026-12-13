@@ -623,9 +623,11 @@ fn plan(b: &Box_, d: &mut Driver, revs: impl Fn(i32) -> Option<f32>) -> Plan {
             let stopped = d.speed.map(|v| v.abs() < REVERSE_MAX_KMH);
             let (gear, refused) = decide_with(b, d.held, pending, revs, stopped);
             d.held = gear;
-            p.held = Some(b.gear_of(gear));
             p.refused = refused > 0;
-            p.limits = Some(limits(b, gear));
+            let lim = limits(b, gear);
+            p.limits = Some(lim);
+            // The gear the limits hold (a mission forbidding reverse holds first), as a driver counts it.
+            p.held = Some(b.gear_of(lim.0));
         }
         GearCommand::Hold(n) => {
             let target = if d.refused_hold == Some(n) { None } else { hold_index(b, n) };
