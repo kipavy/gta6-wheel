@@ -273,7 +273,7 @@ static FINDER: Mutex<Finder> = Mutex::new(Finder::new());
 fn evidence(throttle: f32, rt: f32, cut: bool) -> Evidence {
     let e = if rt > 0.05 && rt < 0.95 {
         // A shut throttle never counts as tracking (a parked car under a lightly pressed trigger).
-        if (throttle - rt).abs() < 0.1 { Evidence::Strong } else { Evidence::Against }
+        if (throttle - rt).abs() < 0.1 && throttle >= 0.05 { Evidence::Strong } else { Evidence::Against }
     } else if rt <= 0.05 {
         if throttle < 0.05 {
             Evidence::Weak
@@ -368,9 +368,6 @@ fn rival_blocks(candidates: &[Candidate], gearbox: u64, now: u64) -> bool {
 /// Why no gearbox is acquired while the player drives `vehicle` (0: not driving, None): a one-line summary of a
 /// snapshot of the finder. None once a gearbox is acquired in that vehicle.
 fn diagnostic(f: &Finder, vehicle: u64, now: u64, rt: f32) -> Option<String> {
-    if now != u64::MAX {
-        return None;
-    }
     if vehicle == 0 || (f.vehicle == vehicle && f.player != 0) {
         return None;
     }
