@@ -10,5 +10,7 @@ pub mod player;
 
 #[cfg(windows)]
 pub use gearbox::install;
-pub use gearbox::{drain_log, finder_diagnostic, gearbox_identity, gearbox_waiting, player_car, set_driver};
+pub use gearbox::{
+    drain_log, finder_diagnostic, forward_gears, gearbox_identity, gearbox_waiting, player_car, set_driver,
+};
 pub use player::{game_in_play, player_vehicle, vehicle_motion, PlayerVehicle, VehicleKind};

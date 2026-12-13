@@ -271,6 +271,7 @@ pub fn run(dir: &Path) {
                 rpm: car.map_or(0.0, |c| c.rpm),
                 identity: game::gearbox_identity(),
                 waiting: game::gearbox_waiting(),
+                forward_gears: game::forward_gears(),
                 vehicle: seat.filter(|v| v.driver).map(|v| v.ptr),
                 focused,
             };
@@ -280,7 +281,8 @@ pub fn run(dir: &Path) {
                 log::line(l);
             }
             if out.ended && user.fake_wheel {
-                // A gear the keyboard latched before the test does not come back under the driver.
+                // The keys as they are now (no gear key held: the H-gate in neutral, as the pilot left the car), not a
+                // gear latched before the test, nor the game's automatic (run 7b: R shown 12 ms after the pilot let go).
                 fake.release_latch();
             }
             out.controls

@@ -24,7 +24,8 @@
 //!
 //! Key `0` (or numpad 0, NumLock on) releases the latched position (neutral). Digits and the mode key count only
 //! while the player drives a car ([`FakeWheel::set_in_car`]); until the first digit after getting in, the
-//! H-pattern drives as an automatic ([`FakeWheel::gear_command`]). The pad's d-pad becomes the hat. Keys are only
+//! H-pattern drives as an automatic ([`FakeWheel::gear_command`]); after the test pilot lets go it is in neutral
+//! ([`FakeWheel::release_latch`]). The pad's d-pad becomes the hat. Keys are only
 //! read while the game window is focused.
 
 use wheel_core::settings::{Axis, AxisMap, Settings};
@@ -184,11 +185,12 @@ impl FakeWheel {
         }
     }
 
-    /// Back to "no position" (the H-pattern drives as an automatic until the next digit): when the test pilot lets
-    /// go, so a gear latched before it does not come back under the driver.
+    /// When the test pilot lets go: the driver's keys as they are now, not as they were before the test (run 7b: the
+    /// game's own automatic took over and showed R, 12 ms after the pilot left the car in N). No gear key is held
+    /// (any key stops the test), so the H-gate is in neutral (`Hold(0)`), as the pilot left it, until a digit.
     pub fn release_latch(&mut self) {
         self.latched = None;
-        self.touched = false;
+        self.touched = false; // RED stub
     }
 
     /// The gear command to send: an H-pattern `Hold` becomes `Automatic` until a digit is pressed in the car (a
@@ -287,10 +289,22 @@ mod tests {
         assert_eq!(cmd(&mut f, None), GearCommand::Automatic);
         assert_eq!(f.latched, None);
         assert_eq!(cmd(&mut f, Some(b'9')), GearCommand::Hold(-1));
-        // Released (the test pilot let go): automatic again until a digit, still in the car.
+        // Released (the test pilot let go): the keys as they are now, no gear key held: the H-gate in neutral (not
+        // the old reverse, not the game's automatic), until a digit.
         f.release_latch();
-        assert_eq!(cmd(&mut f, None), GearCommand::Automatic);
+        assert_eq!(cmd(&mut f, None), GearCommand::Hold(0));
+        assert_eq!(cmd(&mut f, None), GearCommand::Hold(0));
         assert_eq!(cmd(&mut f, Some(b'4')), GearCommand::Hold(4));
+        // Released before any digit in this car: neutral too.
+        let mut g = FakeWheel::new();
+        g.set_in_car(true);
+        assert_eq!(cmd(&mut g, None), GearCommand::Automatic);
+        g.release_latch();
+        assert_eq!(cmd(&mut g, None), GearCommand::Hold(0));
+        // Out of the car and back in: automatic until a digit, as for any new seating.
+        g.set_in_car(false);
+        g.set_in_car(true);
+        assert_eq!(cmd(&mut g, None), GearCommand::Automatic);
         // Sequential and automatic commands pass untouched.
         let fresh = FakeWheel::new();
         assert_eq!(fresh.gear_command(GearCommand::Sequential(1)), GearCommand::Sequential(1));

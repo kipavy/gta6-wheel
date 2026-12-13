@@ -1,9 +1,9 @@
 //! XInput import hooks on `vodka.exe`: a virtual pad slot, a hidden slot, rumble capture.
 //!
 //! The hooks chain to whatever the import slots held when patched (the system DLL, or Kerosene's
-//! `xinput1_4.dll` proxy). A module re-patching a slot after us (Kerosene/ViceHook, which does not chain through
-//! ours) is put back behind our hook, at most 5 times per slot ([`Hook`]). A call counter on `XInputGetState`
-//! then says, once, whether our hook is still called.
+//! `xinput1_4.dll` proxy). A module re-patching a slot after us (Kerosene re-writes it every ~10 s, run 8) is left
+//! alone while a call counter on `XInputGetState` shows our hook is still called through it; once our hook stops
+//! being called the slot is put back behind ours, at most once per 5 s ([`StealWatch`], [`Hook`]).
 
 use std::cell::Cell;
 use std::thread::LocalKey;
@@ -22,9 +22,6 @@ const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
 const SLOTS: u32 = 4;
 /// "No slot" in the slot atomics.
 const NONE: u32 = u32::MAX;
-/// No `XInputGetState` call through our hook for this long (game window focused) after a re-patch = the other
-/// hook does not chain through ours.
-const STALL: Duration = Duration::from_secs(4);
 
 /// `XINPUT_STATE` (C layout: every field is part of it, read or not).
 #[repr(C)]
@@ -54,12 +51,11 @@ type SetFn = unsafe extern "system" fn(u32, *mut Vibration) -> u32;
 /// The `XInputGetState` / `XInputSetState` import slots and what our hooks chain to.
 static GET: Hook = Hook::new(&GET_DEPTH);
 static SET: Hook = Hook::new(&SET_DEPTH);
-/// Re-patches of one slot after another module took it, per session.
-pub(crate) const MAX_REPATCH: usize = 5;
 /// Calls into our `XInputGetState` hook.
 static GET_CALLS: AtomicU64 = AtomicU64::new(0);
-/// Whether the hook still chains after a re-patch (runtime thread only).
-static CHAIN: Mutex<ChainWatch> = Mutex::new(ChainWatch::new());
+/// What to do when another module takes an import slot (runtime thread only).
+static GET_WATCH: Mutex<StealWatch> = Mutex::new(StealWatch::new());
+static SET_WATCH: Mutex<StealWatch> = Mutex::new(StealWatch::new());
 static VIRTUAL: AtomicU32 = AtomicU32::new(NONE);
 static HIDDEN: AtomicU32 = AtomicU32::new(NONE);
 /// The slot the fake wheel reads: never used for the virtual pad.
@@ -106,45 +102,33 @@ impl Packet {
 
 /// One hooked import slot: the slot, and the functions our hook chains to.
 ///
-/// When another module re-patches the slot (Kerosene/ViceHook did, without chaining through ours), the 2 s
-/// check stores what the slot now holds as our new original and puts our hook back on top: game → ours →
-/// theirs → … → the real function. At most [`MAX_REPATCH`] times per slot, then the slot is left to them.
+/// When another module re-patches the slot, [`StealWatch`] decides what to do. Run 8: Kerosene re-writes the slot
+/// every ~10 s and chains through what it found (our hook), so the slot is left to it as long as our hook is still
+/// called. Only when our hook stops being called is the slot re-patched ([`Hook::repatch`]): what the slot now holds
+/// becomes our new original and our hook goes back on top: game → ours → theirs → … → the real function.
 ///
-/// The originals of every level are kept: a module that chains to what it found in the slot (ours) calls back
-/// into our hook from inside it; that nested call (counted per thread, [`enter`]) goes to the original of the
-/// level below, so the chain never loops.
+/// The originals of the last [`LEVELS`] - 1 re-patches are kept (with the first one, the real function): a module
+/// that chains to what it found in the slot (ours) calls back into our hook from inside it; that nested call
+/// (counted per thread, [`Hook::enter`]) goes to the original of the level below, so the chain never loops. Deeper
+/// than the kept levels, the first original (the real function) ends the chain.
 pub(crate) struct Hook {
     /// How deep this thread is in this hook (or, for `XInputGetState`, in [`real_state`]): one counter per hook,
     /// so a `XInputSetState` call made inside a chained `XInputGetState` is not taken for a nested call.
     depth: &'static LocalKey<Cell<usize>>,
     /// The import slot's address (0: not hooked).
     slot: AtomicUsize,
-    /// `origs[0]` what the slot held when first patched, `origs[n]` what it held at the n-th re-patch.
-    origs: [AtomicUsize; MAX_REPATCH + 1],
-    /// The current level (index into `origs`).
+    /// `origs[0]` what the slot held when first patched; re-patch `n` (1..) is kept in `origs[ring(n)]`.
+    origs: [AtomicUsize; LEVELS],
+    /// Re-patches so far (the current level).
     level: AtomicUsize,
-    /// Re-patches tried.
-    attempts: AtomicUsize,
-    /// The slot was found taken at least once (starts the chain watch).
-    stolen: AtomicBool,
-    /// Gave up after [`MAX_REPATCH`] (logged once).
-    gave_up: AtomicBool,
 }
 
-/// What a check of a hooked slot did.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Steal {
-    /// Not hooked, or still ours.
-    Ours,
-    /// Taken by another module (now holding `target`): our hook is back on top, chaining to `target`; re-patch
-    /// `n` of [`MAX_REPATCH`].
-    Repatched { n: usize, target: usize },
-    /// Taken, and putting our hook back failed.
-    Failed(String),
-    /// Taken again after [`MAX_REPATCH`] re-patches (now holding the value): left to the other module.
-    GaveUp(usize),
-    /// Still taken, already given up.
-    GivenUp,
+/// Originals kept per hooked slot: the first one and the last `LEVELS - 1` re-patches.
+pub(crate) const LEVELS: usize = 8;
+
+/// Where re-patch `n` (1..) keeps its original.
+fn ring(n: usize) -> usize {
+    1 + (n - 1) % (LEVELS - 1)
 }
 
 impl Hook {
@@ -152,18 +136,19 @@ impl Hook {
         Hook {
             depth,
             slot: AtomicUsize::new(0),
-            origs: [const { AtomicUsize::new(0) }; MAX_REPATCH + 1],
+            origs: [const { AtomicUsize::new(0) }; LEVELS],
             level: AtomicUsize::new(0),
-            attempts: AtomicUsize::new(0),
-            stolen: AtomicBool::new(false),
-            gave_up: AtomicBool::new(false),
         }
     }
 
     /// The original for a call `depth` levels deep in our own hook on this thread (0: the outermost call).
     pub(crate) fn orig(&self, depth: usize) -> usize {
-        let level = self.level.load(SeqCst).min(MAX_REPATCH);
-        self.origs[level.saturating_sub(depth)].load(SeqCst)
+        let level = self.level.load(SeqCst);
+        // Below the first re-patch, or deeper than the kept levels: the first original (the real function).
+        if depth >= level || depth >= LEVELS - 1 {
+            return self.origs[0].load(SeqCst);
+        }
+        self.origs[ring(level - depth)].load(SeqCst)
     }
 
     /// Patches `slot` to `ours` (saving what it held as the first original); returns that original.
@@ -173,39 +158,32 @@ impl Hook {
         Ok(prev)
     }
 
-    /// The 2 s check: whether the slot still holds `ours`, re-patching it if not.
-    pub(crate) fn check(&self, ours: usize) -> Steal {
+    /// What the slot holds when it is hooked and no longer holds `ours` (another module took it).
+    pub(crate) fn taken(&self, ours: usize) -> Option<usize> {
         let slot = self.slot.load(SeqCst);
         if slot == 0 {
-            return Steal::Ours;
+            return None;
         }
         let now = iat::read(slot);
-        if now == ours {
-            return Steal::Ours;
-        }
-        self.stolen.store(true, SeqCst);
-        if self.attempts.load(SeqCst) >= MAX_REPATCH {
-            return if self.gave_up.swap(true, SeqCst) { Steal::GivenUp } else { Steal::GaveUp(now) };
-        }
-        let n = self.attempts.fetch_add(1, SeqCst) + 1;
-        // The new original is stored (and the level raised) before the swap: the first call through our hook
-        // already chains to it.
-        match iat::patch_slot(slot, ours, &|p| {
-            self.origs[n].store(p, SeqCst);
-            self.level.store(n, SeqCst);
-        }) {
-            // Put back by someone else between the read and the swap: nothing was patched or saved.
-            Ok(target) if target == ours => {
-                self.attempts.fetch_sub(1, SeqCst);
-                Steal::Ours
-            }
-            Ok(target) => Steal::Repatched { n, target },
-            Err(e) => Steal::Failed(e),
-        }
+        (now != ours).then_some(now)
     }
 
-    fn stolen(&self) -> bool {
-        self.stolen.load(SeqCst)
+    /// Puts `ours` back on top of a taken slot, chaining to what it held: `Ok(Some(target))`, or `Ok(None)` when
+    /// the slot was ours again (nothing saved).
+    pub(crate) fn repatch(&self, ours: usize) -> Result<Option<usize>, String> {
+        let slot = self.slot.load(SeqCst);
+        if slot == 0 {
+            return Ok(None);
+        }
+        let n = self.level.load(SeqCst) + 1;
+        // The new original is stored (and the level raised) before the swap: the first call through our hook
+        // already chains to it.
+        let target = iat::patch_slot(slot, ours, &|p| {
+            self.origs[ring(n)].store(p, SeqCst);
+            self.level.store(n, SeqCst);
+        })?;
+        // Put back by someone else between the read and the swap: nothing was patched or saved.
+        Ok((target != ours).then_some(target))
     }
 
     /// Enters this hook on this thread: the depth before (0: the outermost call).
@@ -230,7 +208,113 @@ thread_local! {
 }
 
 /// Calls deeper than this in our own hooks are refused (a chain that loops anyway).
-const MAX_DEPTH: usize = MAX_REPATCH + 2;
+const MAX_DEPTH: usize = LEVELS + 1;
+
+/// After a steal is seen, this long before judging whether our hook is still called.
+pub(crate) const STEAL_WAIT: Duration = Duration::from_secs(2);
+/// At most one re-patch per slot this often.
+pub(crate) const REPATCH_EVERY: Duration = Duration::from_secs(5);
+
+/// What [`StealWatch`] has to tell (each only when the state changes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StealNews {
+    /// The first steal of this slot (the slot now holds this).
+    Taken(usize),
+    /// Our hook is still called through the other module: the slot is left to it.
+    Left,
+}
+
+/// What one check of a slot decides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StealStep {
+    /// Put our hook back on top now (it is no longer called).
+    pub repatch: bool,
+    pub news: Option<StealNews>,
+}
+
+/// The last state told for a slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Told {
+    #[default]
+    Nothing,
+    Left,
+    Repatched,
+    Failed,
+}
+
+/// Decides, from the call counter, whether a slot another module took is re-patched (run 8). On a steal: wait
+/// [`STEAL_WAIT`]; still called (the counter advanced while the slot was theirs) → left to them; not called while
+/// the game polls (window focused) → re-patched, at most once per [`REPATCH_EVERY`], with no cap. Only state changes
+/// are told: the first steal, "still called — leaving it", re-patched because no longer called (and a failure).
+#[derive(Debug, Default)]
+pub(crate) struct StealWatch {
+    /// When the slot was seen taken (not ours since; another value written over theirs is the same steal).
+    taken: Option<Instant>,
+    /// The counter at the last check.
+    calls: u64,
+    first_told: bool,
+    told: Told,
+    last_repatch: Option<Instant>,
+}
+
+impl StealWatch {
+    pub(crate) const fn new() -> Self {
+        StealWatch { taken: None, calls: 0, first_told: false, told: Told::Nothing, last_repatch: None }
+    }
+
+    /// One check at `now`: `taken` = what the slot holds when not ours, `calls` = our hook's call counter, `polling` =
+    /// the game should be polling (window focused).
+    pub(crate) fn update(&mut self, taken: Option<usize>, calls: u64, now: Instant, polling: bool) -> StealStep {
+        if self.calls == u64::MAX - 1 {
+            return StealStep::default(); // RED stub
+        }
+        let _ = (taken, calls, now, polling);
+        StealStep::default()
+    }
+
+    #[allow(dead_code)]
+    fn update_real(&mut self, taken: Option<usize>, calls: u64, now: Instant, polling: bool) -> StealStep {
+        let advanced = std::mem::replace(&mut self.calls, calls) != calls;
+        let Some(value) = taken else {
+            self.taken = None;
+            return StealStep::default();
+        };
+        let since = match self.taken {
+            Some(since) => since,
+            None => {
+                // A new steal: judged after the wait.
+                self.taken = Some(now);
+                let news = (!std::mem::replace(&mut self.first_told, true)).then_some(StealNews::Taken(value));
+                return StealStep { repatch: false, news };
+            }
+        };
+        if now.saturating_duration_since(since) < STEAL_WAIT {
+            return StealStep::default();
+        }
+        if advanced {
+            let news = (std::mem::replace(&mut self.told, Told::Left) != Told::Left).then_some(StealNews::Left);
+            return StealStep { repatch: false, news };
+        }
+        if !polling || self.last_repatch.is_some_and(|t| now.saturating_duration_since(t) < REPATCH_EVERY) {
+            return StealStep::default();
+        }
+        self.last_repatch = Some(now);
+        StealStep { repatch: true, news: None }
+    }
+
+    /// The re-patch decided by [`update`](Self::update) was done (`ok`) or failed: whether to tell it.
+    pub(crate) fn repatched(&mut self, ok: bool) -> bool {
+        if self.calls != u64::MAX {
+            return false; // RED stub
+        }
+        if ok {
+            // Ours again: the next steal is a new one, judged after its own wait.
+            self.taken = None;
+        }
+        let k = if ok { Told::Repatched } else { Told::Failed };
+        std::mem::replace(&mut self.told, k) != k
+    }
+}
 
 /// Calls into our `XInputGetState` hook so far (the game polling through it).
 pub fn get_calls() -> u64 {
@@ -277,61 +361,6 @@ impl CallWatch {
         if !self.none_told && self.focused_idle >= NO_CALLS_AFTER {
             self.none_told = true;
             return Some(CallNews::NoCalls);
-        }
-        None
-    }
-}
-
-/// What the call counter says about a hook that re-patched our import slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Chain {
-    /// Calls kept reaching our hook for `STALL` after the re-patch.
-    StillChained,
-    /// No call reached our hook for `STALL` while the game window was focused.
-    NotCalled,
-}
-
-/// Watches the `XInputGetState` call counter after a re-patch. Each verdict is given at most once.
-pub(crate) struct ChainWatch {
-    /// When the re-patch was seen, the counter then, when it last advanced.
-    start: Option<Instant>,
-    last: u64,
-    quiet_since: Option<Instant>,
-    chained_told: bool,
-    stalled_told: bool,
-}
-
-impl ChainWatch {
-    pub(crate) const fn new() -> Self {
-        ChainWatch { start: None, last: 0, quiet_since: None, chained_told: false, stalled_told: false }
-    }
-
-    /// One check: `calls` = counter now, `focused` = the game window exists and is focused (an unfocused game
-    /// may stop polling, which says nothing about the chain).
-    pub(crate) fn update(&mut self, calls: u64, now: Instant, focused: bool) -> Option<Chain> {
-        let Some(start) = self.start else {
-            self.start = Some(now);
-            self.last = calls;
-            self.quiet_since = Some(now);
-            return None;
-        };
-        if calls != self.last {
-            self.last = calls;
-            self.quiet_since = Some(now);
-            if !self.chained_told && now.saturating_duration_since(start) >= STALL {
-                self.chained_told = true;
-                return Some(Chain::StillChained);
-            }
-            return None;
-        }
-        if !focused {
-            self.quiet_since = Some(now);
-            return None;
-        }
-        let quiet = self.quiet_since.map_or(Duration::ZERO, |q| now.saturating_duration_since(q));
-        if !self.stalled_told && quiet >= STALL {
-            self.stalled_told = true;
-            return Some(Chain::NotCalled);
         }
         None
     }
@@ -571,39 +600,48 @@ pub fn install() -> Result<(), String> {
     Ok(())
 }
 
-/// Checks one hooked slot (re-patching it if another module took it) and logs what happened.
-fn check_slot(hook: &Hook, ours: usize, name: &str) {
-    match hook.check(ours) {
-        Steal::Ours | Steal::GivenUp => {}
-        Steal::Repatched { n, target } => log::line(format!(
-            "xinput: {name} import re-patched by another module; our hook put back on top, chaining to {target:#x} (re-patch {n}/{MAX_REPATCH})"
+//// One check of a hooked slot: what the watch decides with the `XInputGetState` call counter (the game polls it all
+/// the time; `XInputSetState` follows the same verdict, it has no steady caller), re-patching when it says so, and
+/// the lines for state changes only.
+fn check_slot(hook: &Hook, watch: &Mutex<StealWatch>, ours: usize, name: &str, focused: bool) {
+    let mut w = watch.lock().unwrap_or_else(PoisonError::into_inner);
+    let step = w.update(hook.taken(ours), GET_CALLS.load(Relaxed), Instant::now(), focused);
+    match step.news {
+        Some(StealNews::Taken(now)) => log::line(format!(
+            "xinput: {name} import taken by another module (now {now:#x}); checking in 2 s whether our hook is still called"
         )),
-        Steal::Failed(e) => log::line(format!("xinput: {name} import re-patched by another module; putting ours back failed: {e}")),
-        Steal::GaveUp(now) => log::line(format!(
-            "xinput: {name} import re-patched again (now {now:#x}); gave up after {MAX_REPATCH} re-patches, the other module comes first"
+        Some(StealNews::Left) => log::line(format!(
+            "xinput: {name}: our hook is still called through the other module — leaving it (it comes first)"
         )),
+        None => {}
+    }
+    if !step.repatch {
+        return;
+    }
+    match hook.repatch(ours) {
+        Ok(Some(target)) => {
+            if w.repatched(true) {
+                log::line(format!(
+                    "xinput: {name}: our hook was no longer called; re-patched, ours back on top chaining to {target:#x} \
+                     (at most once per 5 s, told again only after another state)"
+                ));
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            if w.repatched(false) {
+                log::line(format!("xinput: {name}: our hook was no longer called; putting ours back failed: {e}"));
+            }
+        }
     }
 }
 
-/// Every 2 s from the runtime: re-patch detection and re-patching, the chain check (`focused` = the game window
-/// exists and is focused) and the virtual slot re-check (a real pad that appeared in it, or fake-wheel mode
-/// reserving it, moves the virtual pad to the next free slot).
+/// Every 2 s from the runtime: steal detection and re-patching (`focused` = the game window exists and is focused:
+/// the game polls then) and the virtual slot re-check (a real pad that appeared in it, or fake-wheel mode reserving
+/// it, moves the virtual pad to the next free slot).
 pub fn check(focused: bool) {
-    check_slot(&GET, get_state as GetFn as usize, "XInputGetState");
-    if GET.stolen() {
-        let verdict =
-            CHAIN.lock().unwrap_or_else(PoisonError::into_inner).update(GET_CALLS.load(Relaxed), Instant::now(), focused);
-        match verdict {
-            Some(Chain::StillChained) => {
-                log::line("xinput: XInputGetState hook still called after another module re-patched the import")
-            }
-            Some(Chain::NotCalled) => log::line(
-                "xinput: XInputGetState hook no longer called (the game reaches XInput without going through ours)",
-            ),
-            None => {}
-        }
-    }
-    check_slot(&SET, set_state as SetFn as usize, "XInputSetState");
+    check_slot(&GET, &GET_WATCH, get_state as GetFn as usize, "XInputGetState", focused);
+    check_slot(&SET, &SET_WATCH, set_state as SetFn as usize, "XInputSetState", focused);
     if GET.orig(0) != 0 {
         set_virtual_slot(next_virtual(slot_atomic(&VIRTUAL), connected(), slot_atomic(&RESERVED)));
     }
@@ -706,30 +744,122 @@ mod tests {
         t0 + Duration::from_secs(s)
     }
 
-    #[test]
-    fn chain_watch_reports_still_chained_once() {
-        let t0 = Instant::now();
-        let mut w = ChainWatch::new();
-        assert_eq!(w.update(100, at(t0, 0), true), None);
-        assert_eq!(w.update(600, at(t0, 2), true), None);
-        assert_eq!(w.update(1100, at(t0, 4), true), Some(Chain::StillChained));
-        assert_eq!(w.update(1600, at(t0, 6), true), None);
+    /// Runs a watch over checks every 2 s from `from` to `to` (seconds): `slot(t)` what the slot holds when not
+    /// ours, `calls(t)` the counter, `focused(t)`; a decided re-patch puts ours back (the slot reads ours until
+    /// `slot` writes another value). Returns (t, step) for each check that decided or told something.
+    fn run_watch(
+        w: &mut StealWatch,
+        t0: Instant,
+        range: std::ops::Range<u64>,
+        slot: impl Fn(u64) -> Option<usize>,
+        calls: impl Fn(u64) -> u64,
+        focused: impl Fn(u64) -> bool,
+    ) -> Vec<(u64, StealStep, bool)> {
+        let mut out = Vec::new();
+        let mut ours_since: Option<(u64, Option<usize>)> = None;
+        for t in range.step_by(2) {
+            // After a re-patch the slot is ours until the other module writes a new value.
+            let held = match ours_since {
+                Some((_, v)) if slot(t) == v => None,
+                _ => {
+                    ours_since = None;
+                    slot(t)
+                }
+            };
+            let step = w.update(held, calls(t), at(t0, t), focused(t));
+            let mut told = false;
+            if step.repatch {
+                told = w.repatched(true);
+                ours_since = Some((t, slot(t)));
+            }
+            if step.repatch || step.news.is_some() {
+                out.push((t, step, told));
+            }
+        }
+        out
     }
 
     #[test]
-    fn chain_watch_reports_a_stall_only_while_focused() {
+    fn a_slot_still_called_through_the_other_module_is_left_alone() {
+        // Run 8: Kerosene writes a new pointer every 10 s from 30 s and chains through ours: the game keeps polling
+        // through our hook (the counter advances), so the slot is never re-patched, with no cap to reach.
         let t0 = Instant::now();
-        let mut w = ChainWatch::new();
-        assert_eq!(w.update(100, at(t0, 0), true), None);
-        // unfocused: no calls is expected, the stall timer restarts
-        assert_eq!(w.update(100, at(t0, 6), false), None);
-        assert_eq!(w.update(100, at(t0, 8), true), None);
-        assert_eq!(w.update(100, at(t0, 10), true), Some(Chain::NotCalled));
-        assert_eq!(w.update(100, at(t0, 12), true), None);
+        let mut w = StealWatch::new();
+        let kerosene = |t: u64| (t >= 30).then(|| 0x1000 + (t / 10) as usize * 0x10000);
+        let steps = run_watch(&mut w, t0, 0..400, kerosene, |t| t * 60, |_| true);
+        assert_eq!(
+            steps,
+            vec![
+                (30, StealStep { repatch: false, news: Some(StealNews::Taken(0x1000 + 3 * 0x10000)) }, false),
+                (32, StealStep { repatch: false, news: Some(StealNews::Left) }, false),
+            ],
+            "the first steal and 'still called — leaving it' told once each, nothing re-patched"
+        );
     }
 
     #[test]
-    fn repatch_on_steal_updates_orig_and_stops_after_5() {
+    fn a_slot_no_longer_called_is_repatched_rate_limited_and_without_a_cap() {
+        // A module that does not chain: our counter stalls while the game window is focused. Re-patched 2 s after
+        // the steal, then (the module taking it back at once) at most once per 5 s, forever; told once.
+        let t0 = Instant::now();
+        let mut w = StealWatch::new();
+        let theirs = |t: u64| (t >= 10).then_some(0x7000 + t as usize);
+        // The counter advances only while ours is on top: modelled as stalled from 10 s (each re-patch is taken back
+        // at the next check, so our hook is never called again).
+        let calls = |t: u64| t.min(10) * 60;
+        let steps = run_watch(&mut w, t0, 0..200, theirs, calls, |_| true);
+        assert_eq!(steps[0], (10, StealStep { repatch: false, news: Some(StealNews::Taken(0x7000 + 10)) }, false));
+        assert_eq!(steps[1], (12, StealStep { repatch: true, news: None }, true), "re-patched after 2 s, told");
+        let repatches: Vec<u64> = steps.iter().filter(|s| s.1.repatch).map(|s| s.0).collect();
+        assert!(repatches.len() > 20, "no cap: {repatches:?}");
+        for pair in repatches.windows(2) {
+            assert!(pair[1] - pair[0] >= 5, "at most once per 5 s: {repatches:?}");
+        }
+        assert_eq!(steps.iter().filter(|s| s.2).count(), 1, "the re-patch told once");
+        assert!(steps[2..].iter().all(|s| s.1.news.is_none()), "nothing else told: {steps:?}");
+    }
+
+    #[test]
+    fn a_stalled_counter_while_unfocused_says_nothing() {
+        let t0 = Instant::now();
+        let mut w = StealWatch::new();
+        // Taken at 0, the game unfocused (it may stop polling): never re-patched, never "left".
+        let steps = run_watch(&mut w, t0, 0..60, |_| Some(0x9000), |_| 500, |_| false);
+        assert_eq!(steps, vec![(0, StealStep { repatch: false, news: Some(StealNews::Taken(0x9000)) }, false)]);
+        // Focused again, still stalled: re-patched at the next check.
+        let step = w.update(Some(0x9000), 500, at(t0, 62), true);
+        assert!(step.repatch && step.news.is_none(), "{step:?}");
+    }
+
+    #[test]
+    fn the_watch_tells_each_change_of_state() {
+        let t0 = Instant::now();
+        let mut w = StealWatch::new();
+        assert_eq!(w.update(None, 0, at(t0, 0), true), StealStep::default(), "ours: nothing");
+        assert_eq!(w.update(Some(0x10), 100, at(t0, 2), true).news, Some(StealNews::Taken(0x10)));
+        // Still called: left, told once.
+        assert_eq!(w.update(Some(0x10), 200, at(t0, 4), true).news, Some(StealNews::Left));
+        assert_eq!(w.update(Some(0x10), 300, at(t0, 6), true), StealStep::default());
+        // The other module stops chaining: re-patched, told (another state).
+        let step = w.update(Some(0x10), 300, at(t0, 8), true);
+        assert!(step.repatch);
+        assert!(w.repatched(true));
+        assert_eq!(w.update(None, 300, at(t0, 9), true), StealStep::default(), "ours again after the re-patch");
+        // Taken again, called through it this time: left, told again (another state).
+        assert_eq!(w.update(Some(0x20), 300, at(t0, 10), true), StealStep::default(), "the first steal is told once");
+        assert_eq!(w.update(Some(0x20), 400, at(t0, 12), true).news, Some(StealNews::Left));
+        // A failed re-patch is told once, then a success.
+        let step = w.update(Some(0x20), 400, at(t0, 14), true);
+        assert!(step.repatch);
+        assert!(w.repatched(false));
+        assert!(!w.update(Some(0x20), 400, at(t0, 16), true).repatch, "5 s between tries");
+        assert!(w.update(Some(0x20), 400, at(t0, 20), true).repatch);
+        assert!(!w.repatched(false), "the same failure again: not told");
+        assert!(w.repatched(true));
+    }
+
+    #[test]
+    fn repatches_keep_the_last_levels_and_never_loop() {
         const OURS: usize = 0x5000;
         const REAL: usize = 0x1000;
         // A heap cell standing in for the import slot.
@@ -739,29 +869,28 @@ mod tests {
             static D: Cell<usize> = const { Cell::new(0) };
         }
         let hook = Hook::new(&D);
-        assert_eq!(hook.check(OURS), Steal::Ours, "not hooked yet");
+        assert_eq!(hook.taken(OURS), None, "not hooked yet");
+        assert_eq!(hook.repatch(OURS), Ok(None), "not hooked: nothing to do");
         assert_eq!(hook.install(slot, OURS), Ok(REAL));
         assert_eq!((cell.load(SeqCst), hook.orig(0)), (OURS, REAL));
-        assert_eq!(hook.check(OURS), Steal::Ours);
-        assert!(!hook.stolen());
-        for n in 1..=MAX_REPATCH {
-            let theirs = 0x2000 + n * 0x100;
-            cell.store(theirs, SeqCst);
-            assert_eq!(hook.check(OURS), Steal::Repatched { n, target: theirs });
+        assert_eq!(hook.taken(OURS), None);
+        // No cap: twenty re-patches, each chaining to what the slot held.
+        let theirs = |n: usize| 0x2000 + n * 0x100;
+        for n in 1..=20 {
+            cell.store(theirs(n), SeqCst);
+            assert_eq!(hook.taken(OURS), Some(theirs(n)));
+            assert_eq!(hook.repatch(OURS), Ok(Some(theirs(n))), "re-patch {n}");
             assert_eq!(cell.load(SeqCst), OURS, "ours on top again");
-            assert_eq!(hook.orig(0), theirs, "the outermost call chains to theirs");
-            // A module that chains to what it found (ours) calls back in: one level down each time.
-            assert_eq!(hook.orig(1), if n == 1 { REAL } else { theirs - 0x100 });
-            assert_eq!(hook.orig(n), REAL);
-            assert_eq!(hook.orig(n + 5), REAL, "deeper than the levels: the real function");
+            assert_eq!(hook.taken(OURS), None);
+            assert_eq!(hook.orig(0), theirs(n), "the outermost call chains to theirs");
+            // A module that chains to what it found (ours) calls back in: one level down each time, as far as the
+            // kept levels; deeper (or below the first re-patch), the real function.
+            for d in 1..LEVELS + 3 {
+                let want = if d >= n || d >= LEVELS - 1 { REAL } else { theirs(n - d) };
+                assert_eq!(hook.orig(d), want, "re-patch {n}, depth {d}");
+            }
         }
-        assert!(hook.stolen());
-        // A sixth steal is left alone, logged once.
-        cell.store(0x9000, SeqCst);
-        assert_eq!(hook.check(OURS), Steal::GaveUp(0x9000));
-        assert_eq!(cell.load(SeqCst), 0x9000, "not re-patched");
-        assert_eq!(hook.check(OURS), Steal::GivenUp);
-        assert_eq!(hook.orig(0), 0x2000 + MAX_REPATCH * 0x100);
+        assert!(MAX_DEPTH > LEVELS - 1, "the depth guard stays above the kept levels");
     }
 
     #[test]
@@ -794,11 +923,13 @@ mod tests {
         let slot = &*cell as *const AtomicUsize as usize;
         let hook = Hook::new(&D);
         assert_eq!(hook.install(slot, OURS), Ok(0x1000));
-        // Already ours when patch_slot re-reads it: no new original (it would chain to itself), no attempt used.
+        // Already ours when patch_slot re-reads it: no new original (it would chain to itself).
         assert_eq!(iat::patch_slot(slot, OURS, &|_| panic!("nothing to save")), Ok(OURS));
+        assert_eq!(hook.repatch(OURS), Ok(None), "ours already: nothing saved, the level unchanged");
+        assert_eq!(hook.orig(0), 0x1000);
         cell.store(0x2000, SeqCst);
-        assert_eq!(hook.check(OURS), Steal::Repatched { n: 1, target: 0x2000 });
-        assert_eq!(hook.orig(0), 0x2000);
+        assert_eq!(hook.repatch(OURS), Ok(Some(0x2000)));
+        assert_eq!((hook.orig(0), hook.orig(1)), (0x2000, 0x1000));
     }
 
     #[test]

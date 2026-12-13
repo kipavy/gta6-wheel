@@ -133,6 +133,13 @@ static SEQ_HELD: AtomicI32 = AtomicI32::new(i32::MIN);
 static REFUSED: AtomicBool = AtomicBool::new(false);
 /// The gear last logged (`i32::MIN`: none yet).
 static LOGGED_GEAR: AtomicI32 = AtomicI32::new(i32::MIN);
+/// The player's gearbox at its last update ([`shape_of`]; 0: not since the car was found).
+static SHAPE: AtomicU64 = AtomicU64::new(0);
+/// The shape last told or seen at the found line (0: none yet for this car), and when it was told (ms).
+static SHAPE_TOLD: AtomicU64 = AtomicU64::new(0);
+static SHAPE_TOLD_AT: AtomicU64 = AtomicU64::new(0);
+/// At most one `gear count now` line this often (ms); the latest shape is told once the time has passed.
+const SHAPE_TELL_MS: u64 = 2000;
 /// The drive states the clutch replaced, put back at the next update's entry.
 static DRIVE: Mutex<DriveCut> = Mutex::new(DriveCut::new());
 /// The player's held gear, watched for the game moving off it (game thread).
@@ -415,6 +422,9 @@ struct Driver {
     speed_known: bool,
     /// The vehicle's own speed (km/h, signed) when trusted, for a shift down to reverse.
     speed: Option<f32>,
+    /// The gear last told as above the box's highest allowed forward gear (as a driver counts it): told once per
+    /// request ([`cap`]).
+    cap_told: Option<i32>,
 }
 
 impl Driver {
@@ -428,6 +438,7 @@ impl Driver {
             refused_hold: None,
             speed_known: true,
             speed: None,
+            cap_told: None,
         }
     }
 
@@ -437,9 +448,14 @@ impl Driver {
             self.held = -1;
             self.pending = 0;
             self.checked = None;
+            self.cap_told = None;
         }
         if cmd != self.cmd {
             self.refused_hold = None;
+            // Another lever position: another request (a sequential press is one through its pending shift).
+            if matches!(cmd, GearCommand::Hold(_)) {
+                self.cap_told = None;
+            }
         }
         if let GearCommand::Sequential(step) = cmd {
             self.pending = clamp(self.pending + step.signum(), -MAX_PENDING, MAX_PENDING);
@@ -453,6 +469,7 @@ impl Driver {
         self.held = -1;
         self.pending = 0;
         self.checked = None;
+        self.cap_told = None;
     }
 }
 
@@ -1004,6 +1021,60 @@ impl Box_ {
     }
 }
 
+/// A sane gearbox's gear count, allowed range and first forward index in one word (16 bits each; never 0).
+fn shape_of(b: &Box_) -> u64 {
+    let f = |v: i32| u64::from(v as u16);
+    f(b.gears) | f(b.lowest) << 16 | f(b.highest) << 32 | f(b.first) << 48
+}
+
+/// The forward gears a shape allows (first up to the highest allowed, inside the box); None for no shape.
+fn forward_count(shape: u64) -> Option<i32> {
+    if shape != 1 {
+        return None; // RED stub
+    }
+    let f = |at: u32| i32::from((shape >> at) as u16);
+    let (gears, highest, first) = (f(0), f(32), f(48));
+    if shape == 0 || gears < 1 {
+        return None;
+    }
+    let top = gears - 1;
+    Some((highest.max(first).min(top) - first + 1).max(0))
+}
+
+/// What a shape seen at an update says, against the one `told` at `told_at`: None, nothing to do; Some(None), the
+/// first one for this car (remembered, the found line told it); Some(Some(line)), a change to tell (at most every
+/// [`SHAPE_TELL_MS`]).
+fn shape_news(told: u64, shape: u64, told_at: u64, now: u64) -> Option<Option<String>> {
+    if told != 7 {
+        let _ = (shape, told_at, now);
+        return None; // RED stub
+    }
+    if shape == told || shape == 0 {
+        return None;
+    }
+    if told == 0 {
+        return Some(None);
+    }
+    if now.saturating_sub(told_at) < SHAPE_TELL_MS {
+        return None;
+    }
+    let f = |at: u32| i32::from((shape >> at) as u16);
+    Some(Some(format!(
+        "gearbox: gear count now {} ({} forward gear(s) allowed: indices {}..={}, first {})",
+        f(0),
+        forward_count(shape).unwrap_or(0),
+        f(16),
+        f(32),
+        f(48)
+    )))
+}
+
+/// The forward gears the player's gearbox allows at its last update (first up to the game's highest allowed);
+/// None until it updated since the car was found. For the test pilot (run 7: a box allowing 1st only).
+pub fn forward_gears() -> Option<i32> {
+    forward_count(SHAPE.load(Relaxed))
+}
+
 /// The gear to hold after the pending shifts: `revs(g)` is the share of
 /// gear `g`'s top revs at the present speed (None when unknown).
 ///
@@ -1018,13 +1089,26 @@ fn decide(b: &Box_, held: i32, pending: i32, revs: impl Fn(i32) -> Option<f32>) 
 /// [`decide`], with the vehicle's own speed when trusted: `stopped` = under [`REVERSE_MAX_KMH`] either way, which
 /// then decides a shift down from first to reverse instead of the revs. Nothing held yet (a switch to sequential)
 /// starts from the engaged gear, reverse included.
+#[cfg(test)]
 fn decide_with(
+    b: &Box_,
+    held: i32,
+    pending: i32,
+    revs: impl Fn(i32) -> Option<f32>,
+    stopped: Option<bool>,
+) -> (i32, i32) {
+    let (gear, refused, _) = decide_full(b, held, pending, revs, stopped);
+    (gear, refused)
+}
+
+/// [`decide_with`], with the shifts up that found no gear left (already in the top gear).
+fn decide_full(
     b: &Box_,
     held: i32,
     mut pending: i32,
     revs: impl Fn(i32) -> Option<f32>,
     stopped: Option<bool>,
-) -> (i32, i32) {
+) -> (i32, i32, i32) {
     let has_reverse = b.reverse >= 0 && b.reverse < b.first;
     let mut gear = if (held >= b.first && held <= b.top()) || (has_reverse && held == b.reverse) {
         held
@@ -1033,12 +1117,14 @@ fn decide_with(
     } else {
         b.engaged.max(b.first)
     };
-    let mut refused = 0;
+    let (mut refused, mut blocked) = (0, 0);
     while pending > 0 {
         if has_reverse && gear == b.reverse {
             gear = b.first;
         } else if gear < b.top() {
             gear += 1;
+        } else {
+            blocked += 1;
         }
         pending -= 1;
     }
@@ -1062,7 +1148,7 @@ fn decide_with(
         }
         pending += 1;
     }
-    (gear, refused)
+    (gear, refused, blocked)
 }
 
 /// Sequential down to reverse only under this speed (km/h, either way) when the vehicle's own speed is trusted.
@@ -1139,6 +1225,32 @@ struct Plan {
     refused: bool,
     /// Sequential: the gear held after this update, as a driver counts it (-1 R, 1..), for the pedals.
     held: Option<i32>,
+    /// A forward gear asked above the highest allowed, to tell (once per request): (asked, held), as a driver
+    /// counts them.
+    capped: Option<(i32, i32)>,
+}
+
+/// A forward gear `asked` (as a driver counts it) while the limits hold `held`: `Some((asked, held))` to tell when
+/// it is above and not told yet for this request (`new_request`: a sequential shift up that found no gear left).
+fn cap(d: &mut Driver, asked: i32, held: i32, new_request: bool) -> Option<(i32, i32)> {
+    if d.cap_told != Some(i32::MIN) {
+        let _ = (asked, held, new_request);
+        return None; // RED stub
+    }
+    if held < 1 || asked <= held {
+        d.cap_told = None;
+        return None;
+    }
+    if !new_request && d.cap_told == Some(asked) {
+        return None;
+    }
+    d.cap_told = Some(asked);
+    Some((asked, held))
+}
+
+/// The line for [`Plan::capped`].
+fn cap_line(asked: i32, held: i32) -> String {
+    format!("gear {asked} asked: above the highest gear this car allows, held in {held} (never neutral)")
 }
 
 /// The plan for one update of the player's (sane) gearbox.
@@ -1150,13 +1262,16 @@ fn plan(b: &Box_, d: &mut Driver, revs: impl Fn(i32) -> Option<f32>) -> Plan {
             // Shifts down wait while the road speed is unknown (the over-rev check would pass blind).
             let pending = if !d.speed_known && d.pending < 0 { 0 } else { std::mem::take(&mut d.pending) };
             let stopped = d.speed.map(|v| v.abs() < REVERSE_MAX_KMH);
-            let (gear, refused) = decide_with(b, d.held, pending, revs, stopped);
+            let (gear, refused, blocked) = decide_full(b, d.held, pending, revs, stopped);
             d.held = gear;
             p.refused = refused > 0;
             let lim = limits(b, gear);
             p.limits = Some(lim);
             // The gear the limits hold (a mission forbidding reverse holds first), as a driver counts it.
-            p.held = Some(b.gear_of(lim.0));
+            let held = b.gear_of(lim.0);
+            p.held = Some(held);
+            // Up past the top, or held above the game's highest allowed: the highest allowed forward gear.
+            p.capped = cap(d, b.gear_of(gear).saturating_add(blocked), held, blocked > 0);
         }
         GearCommand::Hold(n) => {
             let target = if d.refused_hold == Some(n) { None } else { hold_index(b, n) };
@@ -1174,7 +1289,11 @@ fn plan(b: &Box_, d: &mut Driver, revs: impl Fn(i32) -> Option<f32>) -> Plan {
                 Some(g) => {
                     d.checked = Some(g);
                     d.held = g;
-                    p.limits = Some(hold_limits(b, g));
+                    let lim = hold_limits(b, g);
+                    p.limits = Some(lim);
+                    // Above the box's top or the game's highest allowed: its highest allowed forward gear (run 7:
+                    // 2nd in a box allowing 1st only), never neutral.
+                    p.capped = if n > 0 { cap(d, n, b.gear_of(lim.0), false) } else { None };
                 }
                 None => {
                     d.checked = None;
@@ -1708,14 +1827,21 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
         }
     }
     if found || fresh {
-        DRIVER.lock().unwrap_or_else(PoisonError::into_inner).found();
+        {
+            // Under the driver's lock, as the per-update work loads and stores the estimate: an overlapping update
+            // of this gearbox never mixes this reset with its own memo.
+            let mut d = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
+            d.found();
+            // No road-speed estimate for this car yet (seeded below from this update when it can be): a downshift
+            // waits for one rather than passing the over-rev check on a stale or zero estimate.
+            SPEED.store(f32::NAN.to_bits(), Relaxed);
+            IDLE_SPEED.store(0f32.to_bits(), Relaxed);
+            SPEED_AT.store(now, Relaxed);
+            SEQ_HELD.store(i32::MIN, Relaxed);
+            SHAPE.store(0, Relaxed);
+            SHAPE_TOLD.store(0, Relaxed);
+        }
         LOGGED_GEAR.store(i32::MIN, Relaxed);
-        // No road-speed estimate for this car yet (seeded below from this update when it can be): a downshift
-        // waits for one rather than passing the over-rev check on a stale or zero estimate.
-        SPEED.store(f32::NAN.to_bits(), Relaxed);
-        IDLE_SPEED.store(0f32.to_bits(), Relaxed);
-        SEQ_HELD.store(i32::MIN, Relaxed);
-        SPEED_AT.store(now, Relaxed);
         let why: String = match verdict.how {
             _ if verdict.confirmed => {
                 "confirmed after RT pressed fully and let go: a strong streak or 3 more steady edges; remembered \
@@ -1747,6 +1873,22 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     let b = Box_ { highest, lowest, ..b };
     if !b.sane() {
         return;
+    }
+    // The gear count and the game's allowed range, re-read at every update (run 7: a box found with 1st only):
+    // changes told, rate-limited; one load and compare when nothing changed.
+    let shape = shape_of(&b);
+    SHAPE.store(shape, Relaxed);
+    let told = SHAPE_TOLD.load(Relaxed);
+    if told != shape {
+        if let Some(line) = shape_news(told, shape, SHAPE_TOLD_AT.load(Relaxed), now) {
+            // One overlapping update tells it.
+            if SHAPE_TOLD.compare_exchange(told, shape, Relaxed, Relaxed).is_ok() {
+                SHAPE_TOLD_AT.store(now, Relaxed);
+                if let Some(line) = line {
+                    queue_log(line);
+                }
+            }
+        }
     }
     // SAFETY: the gearbox the title is updating.
     let table: u64 = unsafe { rd(gb, RATIOS) };
@@ -1803,6 +1945,9 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     if p.refused {
         REFUSED.store(true, Relaxed);
         queue_log("refused: that gear would over-rev".to_owned());
+    }
+    if let Some((asked, held)) = p.capped {
+        queue_log(cap_line(asked, held));
     }
     if p.limits.is_none() && !p.cut {
         return;
@@ -2695,6 +2840,84 @@ mod tests {
         // Automatic: no clamping.
         d.command(GearCommand::Automatic, false);
         assert_eq!(plan(&b, &mut d, |_| None), Plan::default());
+    }
+
+    #[test]
+    fn a_gear_above_the_highest_allowed_holds_the_highest_forward_gear_told_once() {
+        // Run 7: a box with reverse and 1st only. 2nd asked: 1st held (drive in, never neutral), told once.
+        let one = Box_ { engaged: 1, wanted: 1, gears: 2, highest: 1, lowest: 0, reverse: 0, first: 1 };
+        let mut d = Driver::new();
+        d.command(GearCommand::Hold(2), false);
+        let p = plan(&one, &mut d, |_| Some(0.2));
+        assert_eq!((p.limits, p.neutral, p.cut, p.capped), (Some((1, 1)), false, false, Some((2, 1))));
+        assert_eq!(cap_line(2, 1), "gear 2 asked: above the highest gear this car allows, held in 1 (never neutral)");
+        // The same request, update after update: told once.
+        for _ in 0..4 {
+            d.command(GearCommand::Hold(2), false);
+            let p = plan(&one, &mut d, |_| Some(0.2));
+            assert_eq!((p.limits, p.neutral, p.cut, p.capped), (Some((1, 1)), false, false, None));
+        }
+        // Another request: told again; a gear that fits says nothing; back to 2nd: told again.
+        d.command(GearCommand::Hold(3), false);
+        assert_eq!(plan(&one, &mut d, |_| Some(0.2)).capped, Some((3, 1)));
+        d.command(GearCommand::Hold(1), false);
+        assert_eq!(plan(&one, &mut d, |_| Some(0.2)).capped, None);
+        d.command(GearCommand::Hold(2), false);
+        assert_eq!(plan(&one, &mut d, |_| Some(0.2)).capped, Some((2, 1)));
+        // Neutral and reverse are never "above".
+        for n in [0, -1] {
+            d.command(GearCommand::Hold(n), false);
+            assert_eq!(plan(&one, &mut d, |_| Some(0.2)).capped, None, "Hold({n})");
+        }
+        // The game's own cap (a mission): 4th asked under highest 2, 2nd held.
+        let mut capped = gearbox();
+        capped.highest = 2;
+        let mut d = Driver::new();
+        d.command(GearCommand::Hold(4), false);
+        let p = plan(&capped, &mut d, |_| Some(0.2));
+        assert_eq!((p.limits, p.neutral, p.cut, p.capped), (Some((2, 2)), false, false, Some((4, 2))));
+
+        // Sequential: a shift up from the top is held there, told per press (each press is a request).
+        let mut d = Driver::new();
+        d.command(GearCommand::Sequential(1), false);
+        let p = plan(&one, &mut d, |_| Some(0.2));
+        assert_eq!((p.limits, p.neutral, p.held, p.capped), (Some((1, 1)), false, Some(1), Some((2, 1))));
+        d.command(GearCommand::Sequential(0), false);
+        assert_eq!(plan(&one, &mut d, |_| Some(0.2)).capped, None, "no press, nothing told");
+        d.command(GearCommand::Sequential(1), false);
+        assert_eq!(plan(&one, &mut d, |_| Some(0.2)).capped, Some((2, 1)), "pressed again");
+        // Held above the game's highest (lowered under it): the highest, told once.
+        let mut d = Driver::new();
+        let mut b = gearbox();
+        b.engaged = 4;
+        b.wanted = 4;
+        d.command(GearCommand::Sequential(0), false);
+        assert_eq!(plan(&b, &mut d, |_| Some(0.2)).capped, None);
+        b.highest = 3;
+        let p = plan(&b, &mut d, |_| Some(0.2));
+        assert_eq!((p.limits, p.held, p.capped), (Some((3, 3)), Some(3), Some((4, 3))));
+        assert_eq!(plan(&b, &mut d, |_| Some(0.2)).capped, None, "told once");
+    }
+
+    #[test]
+    fn the_gear_count_is_reread_and_its_changes_told_rate_limited() {
+        let one = Box_ { engaged: 1, wanted: 1, gears: 2, highest: 1, lowest: 0, reverse: 0, first: 1 };
+        let seven = gearbox();
+        let (s1, s7) = (shape_of(&one), shape_of(&seven));
+        assert_ne!(s1, 0);
+        assert_eq!((forward_count(s1), forward_count(s7), forward_count(0)), (Some(1), Some(6), None));
+        let mut capped = seven;
+        capped.highest = 2;
+        assert_eq!(forward_count(shape_of(&capped)), Some(2), "the game's highest allowed counts");
+        // The first shape for this car: remembered silently (the found line told it).
+        assert_eq!(shape_news(0, s1, 0, 100), Some(None));
+        assert_eq!(shape_news(s1, s1, 100, 200), None, "unchanged");
+        // A change: told, at most every 2 s.
+        assert_eq!(shape_news(s1, s7, 100, 1000), None, "within 2 s of the last");
+        assert_eq!(
+            shape_news(s1, s7, 100, 2100),
+            Some(Some("gearbox: gear count now 7 (6 forward gear(s) allowed: indices 0..=6, first 1)".to_owned()))
+        );
     }
 
     #[test]

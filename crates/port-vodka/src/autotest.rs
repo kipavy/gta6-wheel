@@ -6,10 +6,11 @@
 //! Steps (each at most [`STEP_TIMEOUT_MS`]); the throttle stays at 0 until the step's gear is shown (a, b, d, f),
 //! so it never drives in the gear being left (or brakes to reverse on LT while 1st is still engaged):
 //! - a: 1st, throttle 0.5 until 20 km/h (gear 1 shown);
-//! - b: 2nd, throttle 0.5 for 2 s or until 35 km/h (gear 2 shown);
+//! - b: 2nd, throttle 0.5 for 2 s or until 35 km/h (gear 2 shown); skipped (neither pass nor fail) when the box
+//!   allows fewer than 2 forward gears (run 7: a car allowing 1st only coasted with the throttle withheld);
 //! - c: brake 1.0 to a stop; from under [`pedals::STOPPED_KMH`] (the brake pedal is let go there, the handbrake
-//!   holds, R13) a 1.5 s window: never below -0.5 km/h, under 2 km/h throughout, truly stopped
-//!   ([`TRUE_STOP_KMH`]) and not speeding up at its end;
+//!   holds, R13) a 1.5 s window: never below -1 km/h (run 8: it rocks back to -0.51 on the handbrake), under 2 km/h
+//!   throughout, truly stopped ([`TRUE_STOP_KMH`]) and not speeding up at its end;
 //! - d: neutral; from when N is shown, throttle 1.0 for 1 s (the revs rise, the car stays under 2 km/h);
 //! - e: 1st at a standstill (gear 1 shown, the car stays put; the downshift test is skipped);
 //! - f: reverse, throttle 0.4 until -5 km/h (gear R shown, no gear change once R is shown: no R/1 flapping);
@@ -78,6 +79,8 @@ pub(crate) struct Sample {
     pub identity: (u64, u64),
     /// The car's exact link is known but its gearbox has not run since the player got in (a parked car).
     pub waiting: bool,
+    /// The forward gears the acquired gearbox allows (None: not known yet).
+    pub forward_gears: Option<i32>,
     /// The vehicle the player drives (seated driver), if any.
     pub vehicle: Option<usize>,
     pub focused: bool,
@@ -170,6 +173,8 @@ struct Run {
     track: Track,
     passed: u32,
     failed: Vec<char>,
+    /// Steps not run for this car (neither passed nor failed).
+    skipped: Vec<char>,
     kmh: f32,
     /// When a speed was last read.
     speed_ms: u64,
@@ -209,7 +214,7 @@ fn describe(step: usize) -> &'static str {
     match step {
         0 => "1st, throttle 0.5 until 20 km/h",
         1 => "2nd, throttle 0.5 for 2 s (or until 35 km/h)",
-        2 => "brake 1.0 to a stop, held 1.5 s (no reverse: never below -0.5 km/h)",
+        2 => "brake 1.0 to a stop, held 1.5 s (no reverse: never below -1 km/h)",
         3 => "neutral, throttle 1.0 for 1 s (the revs rise, the car stays put)",
         4 => "1st at a standstill (downshift test skipped)",
         5 => "reverse, throttle 0.4 until -5 km/h (gear R, no R/1 flapping)",
@@ -400,6 +405,7 @@ impl Pilot {
             track: Track::new(s.now_ms, kmh, s.rpm, s.gear),
             passed: 0,
             failed: Vec::new(),
+            skipped: Vec::new(),
             kmh,
             speed_ms: s.now_ms,
         });
@@ -468,6 +474,12 @@ impl Pilot {
                 run.failed.push(name(run.step));
             }
             run.step += 1;
+            if let Some(n) = s.forward_gears.filter(|&n| run.step == 99 && n < 2) /* RED stub */ {
+                // 2nd does not exist in this box (run 7): nothing to test, nothing to fail.
+                lines.push(format!("autotest: step b SKIP (only {n} forward gear(s))"));
+                run.skipped.push(name(run.step));
+                run.step += 1;
+            }
             if run.step >= STEPS {
                 lines.push("autotest: done; normal control restored".to_owned());
                 lines.push(summary(run, None));
@@ -510,13 +522,17 @@ fn summary(run: &Run, aborted_at: Option<usize>) -> String {
         parts.push(format!("failed: {}", join(&run.failed)));
     }
     if let Some(at) = aborted_at {
-        let not_run: Vec<char> = (at..STEPS).map(name).filter(|c| !run.failed.contains(c)).collect();
+        let not_run: Vec<char> =
+            (at..STEPS).map(name).filter(|c| !run.failed.contains(c) && !run.skipped.contains(c)).collect();
         if !not_run.is_empty() {
             parts.push(format!("not run: {}", join(&not_run)));
         }
     }
+    if !run.skipped.is_empty() {
+        parts.push(format!("skipped: {}", join(&run.skipped)));
+    }
     let tail = if parts.is_empty() { String::new() } else { format!(" ({})", parts.join("; ")) };
-    format!("autotest: summary {}/{STEPS} PASS{tail}", run.passed)
+    format!("autotest: summary {}/{} PASS{tail}", run.passed, STEPS - run.skipped.len())
 }
 
 fn join(steps: &[char]) -> String {
@@ -761,6 +777,7 @@ mod tests {
             rpm,
             identity: (GB, GB),
             waiting: false,
+            forward_gears: Some(6),
             vehicle: Some(VEH),
             focused: true,
         }
@@ -803,6 +820,8 @@ mod tests {
         no_first: bool,
         wrong_first: bool,
         no_drive: bool,
+        /// What the box allows (the sample's forward gears).
+        forward_gears: Option<i32>,
     }
 
     impl Sim {
@@ -826,11 +845,12 @@ mod tests {
                 no_first: false,
                 wrong_first: false,
                 no_drive: false,
+                forward_gears: Some(6),
             }
         }
 
         fn sample(&self) -> Sample {
-            sample(self.t, self.v, self.shown, self.rpm)
+            Sample { forward_gears: self.forward_gears, ..sample(self.t, self.v, self.shown, self.rpm) }
         }
 
         fn toward_zero(&mut self, rate: f32) {
@@ -1078,6 +1098,49 @@ mod tests {
         assert!(out.lines.first().is_some_and(|l| l.starts_with("autotest: step b PASS")), "{out:?}");
     }
 
+    #[test]
+    fn step_b_is_skipped_when_the_box_allows_fewer_than_2_forward_gears() {
+        // Run 7: a box allowing 1st only. Step b would wait for a 2nd that never shows (throttle withheld, the car
+        // coasting to a stop): skipped, neither pass nor fail; c follows at once.
+        let mut p = started();
+        let one = |now, kmh, gear, rpm| Sample { forward_gears: Some(1), ..sample(now, kmh, gear, rpm) };
+        let out = p.tick(&one(1000, 20.0, 1, 1300.0), None);
+        assert_eq!(
+            out.lines,
+            vec![
+                "autotest: step a PASS (gear 1, 0.0 -> 20.0 km/h in 1.00 s, rpm peak 1300)".to_owned(),
+                "autotest: step b SKIP (only 1 forward gear(s))".to_owned(),
+                "autotest: step c: brake 1.0 to a stop, held 1.5 s (no reverse: never below -1 km/h)".to_owned(),
+            ]
+        );
+        assert_eq!(out.controls, Some(controls(2, false)));
+        // Unknown (not read yet): step b runs.
+        let mut p = started();
+        let out = p.tick(&Sample { forward_gears: None, ..sample(1000, 20.0, 1, 1300.0) }, None);
+        assert_eq!(out.lines.get(1).map(String::as_str), Some("autotest: step b: 2nd, throttle 0.5 for 2 s (or until 35 km/h)"));
+        // A whole run in such a car: 7 steps run, all pass, b listed as skipped.
+        let (lines, _) = run(Sim { forward_gears: Some(1), ..Sim::new() });
+        assert!(lines.iter().any(|l| l == "autotest: step b SKIP (only 1 forward gear(s))"), "{lines:#?}");
+        assert!(!lines.iter().any(|l| l.starts_with("autotest: step b PASS") || l.starts_with("autotest: step b FAIL")));
+        assert_eq!(lines.last().map(String::as_str), Some("autotest: summary 7/7 PASS (skipped: b)"), "{lines:#?}");
+    }
+
+    #[test]
+    fn step_c_allows_rocking_back_to_minus_1_kmh() {
+        // Run 8: the car rocked back to -0.51 km/h on the handbrake stop: a pass now; below -1 km/h still fails.
+        let mut p = at_step_c();
+        p.tick(&sample(4000, 1.0, 2, 800.0), None);
+        p.tick(&sample(4500, -0.51, 2, 800.0), None);
+        let out = p.tick(&sample(5500, -0.1, 2, 800.0), None);
+        assert!(out.lines.first().is_some_and(|l| l.starts_with("autotest: step c PASS (")), "{out:?}");
+        let mut p = at_step_c();
+        p.tick(&sample(4000, 1.0, 2, 800.0), None);
+        p.tick(&sample(4500, -1.2, 2, 800.0), None);
+        let out = p.tick(&sample(5500, -0.1, 2, 800.0), None);
+        let line = out.lines.first().cloned().unwrap_or_default();
+        assert!(line.starts_with("autotest: step c FAIL (") && line.contains("lowest -1.20 km/h"), "{out:?}");
+    }
+
     /// A pilot at the start of step c (after a at 1.0 s, b at 3.0 s, 30 km/h in 2nd).
     fn at_step_c() -> Pilot {
         let mut p = started();
@@ -1293,7 +1356,13 @@ mod tests {
         refused(car(), Sample { identity: (0, 0), ..s }, wheel(0.0), None, "not taken over");
         // Back in a parked car whose gearbox has not run since: drive first (it is taken over as soon as it moves).
         let parked = Sample { gear: None, identity: (0, GB), waiting: true, ..s };
-        refused(car(), parked, wheel(0.0), None, "drive a few metres first (the car's gearbox has not run since you got in)");
+        refused(
+            car(),
+            parked,
+            wheel(0.0),
+            None,
+            "the car's gearbox has not run since you got in: drive a few metres, then stop",
+        );
         refused(car(), s, None, None, "no wheel input");
         refused(car(), Sample { speed_kmh: None, ..s }, wheel(0.0), None, "no speed reading");
         refused(car(), Sample { trusted: false, ..s }, wheel(0.0), None, "matrix speed is not trusted");
