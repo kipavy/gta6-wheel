@@ -43,3 +43,16 @@ jobs:
           gh release create "$GITHUB_REF_NAME" release/gta6_wheel.dll release/README.md \
             --repo "$GITHUB_REPOSITORY" --prerelease --title "$GITHUB_REF_NAME" \
             --notes "Version de test — voir README.md (français puis anglais). / Test build — see README.md."
+
+  lockfile:
+    # Temporary: the Cargo.lock to commit (no local toolchain).
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo generate-lockfile
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cargo_lock
+          path: Cargo.lock
+          if-no-files-found: error
