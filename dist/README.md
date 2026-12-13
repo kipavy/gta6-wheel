@@ -1,0 +1,194 @@
+# gta6-wheel (français)
+
+Mod volant pour **GTA VI, mode histoire**, sur **VODKA** : direction lue directement sur le volant (sans zone morte),
+trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul fichier à copier.
+
+> Version de test. Seule version du jeu prise en charge : Xbox Series 1.0.2.1. Mode histoire uniquement, jamais en
+> ligne. Il faut votre propre copie du jeu.
+
+## Ce que ça fait
+
+- Direction sans zone morte, rotation du volant réglable (900° par défaut), trois pédales analogiques.
+- Boîte du jeu pilotée par le mod : levier en H + embrayage, séquentiel (palettes) ou automatique.
+- En boîte manuelle, les pédales suivent la vitesse engagée : en marche arrière, l'accélérateur fait reculer ; freiner
+  jusqu'à l'arrêt n'enclenche jamais la marche arrière du jeu.
+- Retour de force : rappel au centre selon la vitesse, amortissement, vibrations sur les chocs et les bordures.
+- Le volant n'est actif que lorsque vous êtes assis **au volant** d'une voiture, camionnette, camion, bus ou quad. À
+  pied, en passager, en moto, en bateau ou en avion, il n'envoie rien et la manette / le clavier fonctionnent comme
+  d'habitude.
+- Les voitures électriques sont gérées (direction, pédales, retour de force) mais n'ont pas de boîte.
+
+## Installation
+
+1. Copiez `gta6_wheel.dll` dans le dossier `VODKA\mods`.
+2. Volant en **mode PC**, pilote PXN PC installé, volant branché **avant** de lancer VODKA.
+3. Lancez le jeu. Au premier démarrage le mod écrit `gta6_wheel.ini` (réglages par défaut) à côté de la DLL, ainsi que
+   `gta6_wheel.log` (journal, vidé à chaque démarrage).
+4. Les réglages sont relus pendant que vous jouez : enregistrez le `.ini`, c'est appliqué en une demi-seconde. Une
+   valeur invalide garde la valeur par défaut et laisse un avertissement dans le journal.
+
+Le mod identifie la boîte de votre voiture après un instant de gaz partiel (avec les pédales : immédiat) ; d'ici là la
+voiture reste d'origine.
+
+**Désinstallation** : supprimez `gta6_wheel.dll` et `gta6_wheel.ini` (et `gta6_wheel.log`, ainsi que le dossier vide
+`gta6_wheel_nosdl`).
+
+## Mode sonde (pour configurer un volant)
+
+Mettez `probe = 1` dans la section `[debug]` du `.ini`, lancez le jeu, puis bougez chaque commande l'une après l'autre,
+en attendant 2 secondes entre deux : volant de butée à butée, chaque pédale à fond, chaque position du levier
+(R, 1 à 6), les deux palettes, chaque bouton. Envoyez ensuite `gta6_wheel.log`. (`probe_env = 1` est un journal
+d'environnement réservé au développement.)
+
+## Réglages (`gta6_wheel.ini`)
+
+| Clé | Défaut | Rôle |
+|---|---|---|
+| `device` | vide | Nom (ou morceau du nom) du volant ; vide = premier périphérique à retour de force qui n'est pas une manette Xbox |
+| `wheel_range_deg` | 900 | Rotation totale du volant, en degrés (90 à 2520) |
+| `steer_lock_deg` | 225 | Braquage maximal demandé au jeu, en degrés (10 à 1260) |
+| `anti_deadzone` | 0.20 | 0 à 0.6 : saute la zone morte de direction du jeu |
+| `center_deadband_deg` | 0.5 | 0 à 5 : degrés autour du centre sans direction (masque le bruit du codeur) |
+| `steer` | X | Axe de direction : X Y Z Rx Ry Rz Slider0 Slider1 None ; un `-` final inverse (ex. `Rz-`) |
+| `gas` | Y | Axe de l'accélérateur |
+| `brake` | Rz | Axe du frein |
+| `clutch` | Slider0 | Axe de l'embrayage |
+| `pedal_deadzone` | 0.03 | 0 à 0.3 : zone morte au repos des pédales (bruit des capteurs à effet Hall) |
+| `clutch_threshold` | 0.6 | 0.1 à 0.95 : enfoncement de l'embrayage à partir duquel le moteur est libéré |
+| `shifter` | 0,0,0,0,0,0,0 | Boutons du volant pour R,1,2,3,4,5,6 (0 = aucun) |
+| `paddle_up` | 0 | Bouton de la palette « monter » (0 = aucun) |
+| `paddle_down` | 0 | Bouton de la palette « descendre » (0 = aucun) |
+| `mode_combo` | vide | Boutons pressés ensemble pour changer de mode de boîte (vide = désactivé) |
+| `default_mode` | hpattern | Mode au démarrage : `automatic`, `sequential` ou `hpattern` |
+| `require_clutch` | 0 | 1 : pas d'embrayage, pas de vitesse |
+| `buttons` | vide | Bouton du volant vers bouton de manette, ex. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
+| `keep_sdl` | 0 | 0 : le mod force VODKA à lire les manettes via XInput (nécessaire pour que le volant arrive au jeu ; les manettes PlayStation ne sont alors pas vues). 1 : garde SDL3 (manettes PlayStation OK, mais le volant n'arrive pas au jeu). Lu au démarrage seulement |
+| `ffb` | 1 | 1 : retour de force activé |
+| `spring` | 30 | 0 à 100 : force de rappel au centre |
+| `spring_speed` | 40 | 0 à 100 : renforcement du rappel avec la vitesse |
+| `damper` | 15 | 0 à 100 : amortissement (plus fort à l'arrêt) |
+| `rumble` | 50 | 0 à 100 : vibrations des chocs et bordures |
+| `probe` | 0 | 1 : journalise chaque axe et bouton (mode sonde) |
+| `probe_env` | 0 | 1 : sonde d'environnement (développement) |
+| `fake_wheel` | 0 | 1 : faux volant pour tester sans volant (manette + clavier) |
+| `fake_mode_key` | Insert | Faux volant : touche qui change le mode de boîte (Insert Home End Delete Pause F1 à F12) |
+
+Faux volant : la manette est transmise au jeu (stick gauche X = direction, gâchettes = pédales, LB = embrayage) ; les
+vitesses se passent au clavier, touches du haut ou pavé numérique (verrouillage numérique actif) : 1 à 6, 0 point mort,
+9 marche arrière. Le mode levier en H se conduit comme un automatique tant qu'aucune touche n'est pressée.
+
+## Limites connues (phase 1)
+
+- La direction passe encore par le stick virtuel du jeu (avec son lissage) : pas encore du 1:1.
+- Pédales sur 8 bits (256 pas).
+- Les manettes PlayStation ne sont pas vues pendant que le mod tourne (voir `keep_sdl`).
+- En marche arrière (boîte manuelle), l'accélérateur fait reculer ; la boîte d'une voiture électrique n'est pas gérée
+  (elle n'en a pas).
+- La boîte de votre voiture n'est identifiée qu'après un instant de gaz partiel ; le volant n'est actif qu'une fois la
+  voiture détectée.
+- Pas de menu en jeu.
+- Compatibilité Kerosene : attendue, **pas encore vérifiée en jeu**.
+
+## Crédits et licence
+
+- Manual-6 par jackonick (crochet de boîte de vitesses et recherches) ; wheel-support par ChuangHoward902 (retour de
+  force DirectInput) ; VODKA (détection du siège) ; le mod GTA V d'ikt (*Manual Transmission & Steering Wheel
+  Support*) comme modèle de conception.
+- Licence GPL-3.0-or-later.
+
+---
+
+# gta6-wheel (English)
+
+Steering wheel mod for **GTA VI story mode** on **VODKA**: direct wheel input (no dead zone), three pedals, H-shifter
+with clutch, paddles, force feedback. One file to copy.
+
+> Test release. Only supported game build: Xbox Series 1.0.2.1. Story mode only, never online. You need your own copy
+> of the game.
+
+## What it does
+
+- No-dead-zone steering, adjustable wheel rotation (900 degrees by default), three analog pedals.
+- Drives the game's own gearbox: H-shifter + clutch, sequential (paddles) or automatic.
+- In manual modes the pedals follow the gear: in reverse the throttle drives backward; braking to a stop never
+  engages the game's reverse.
+- Force feedback: centring spring that grows with speed, damping, shakes on impacts and kerbs.
+- The wheel is active only while you are the **seated driver** of a car, van, truck, bus or quad. On foot, as a
+  passenger, on a bike, boat or aircraft it sends nothing and your pad / keyboard work as usual.
+- Electric cars are supported (steering, pedals, force feedback) but have no gearbox.
+
+## Install
+
+1. Copy `gta6_wheel.dll` into `VODKA\mods`.
+2. Wheel in **PC mode**, PXN PC driver installed, wheel plugged in **before** launching VODKA.
+3. Start the game. The first run writes `gta6_wheel.ini` (defaults) next to the DLL, plus `gta6_wheel.log` (truncated
+   at each start).
+4. Settings are re-read while you play: save the `.ini`, applied within half a second. An invalid value keeps the
+   default and logs a warning.
+
+The mod identifies your car's gearbox after a moment of part throttle (with the pedals: instant); until then the car
+is stock.
+
+**Uninstall**: delete `gta6_wheel.dll` and `gta6_wheel.ini` (plus `gta6_wheel.log` and the empty `gta6_wheel_nosdl`
+folder).
+
+## Probe mode (to set up a wheel)
+
+Set `probe = 1` in the `[debug]` section of the ini and start the game. Then move each control one at a time, waiting 2
+seconds between each: wheel lock to lock, each pedal fully, each shifter position (R, 1 to 6), both paddles, each
+button. Send `gta6_wheel.log` back. (`probe_env = 1` is a developer environment log.)
+
+## Settings (`gta6_wheel.ini`)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `device` | empty | Wheel name (or part of it); empty = first force-feedback device that is not an Xbox pad |
+| `wheel_range_deg` | 900 | Total wheel rotation, in degrees (90 to 2520) |
+| `steer_lock_deg` | 225 | Maximum steering sent to the game, in degrees (10 to 1260) |
+| `anti_deadzone` | 0.20 | 0 to 0.6: skips the game's steering dead zone |
+| `center_deadband_deg` | 0.5 | 0 to 5: wheel degrees around the centre that send no steering (hides encoder noise) |
+| `steer` | X | Steering axis: X Y Z Rx Ry Rz Slider0 Slider1 None; a trailing `-` inverts (e.g. `Rz-`) |
+| `gas` | Y | Throttle axis |
+| `brake` | Rz | Brake axis |
+| `clutch` | Slider0 | Clutch axis |
+| `pedal_deadzone` | 0.03 | 0 to 0.3: resting dead zone of the pedals (Hall-sensor noise) |
+| `clutch_threshold` | 0.6 | 0.1 to 0.95: how far the clutch must be pressed to free the engine |
+| `shifter` | 0,0,0,0,0,0,0 | Wheel buttons for R,1,2,3,4,5,6 (0 = none) |
+| `paddle_up` | 0 | Upshift paddle button (0 = none) |
+| `paddle_down` | 0 | Downshift paddle button (0 = none) |
+| `mode_combo` | empty | Buttons pressed together to cycle the gear mode (empty = off) |
+| `default_mode` | hpattern | Mode at start: `automatic`, `sequential` or `hpattern` |
+| `require_clutch` | 0 | 1: no clutch, no gear |
+| `buttons` | empty | Wheel button to pad button, e.g. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
+| `keep_sdl` | 0 | 0: the mod makes VODKA read pads through XInput (required for the wheel to reach the game; PlayStation pads are then not seen). 1: keep SDL3 (PlayStation pads work, the wheel does not reach the game). Read at start only |
+| `ffb` | 1 | 1: force feedback on |
+| `spring` | 30 | 0 to 100: centring spring strength |
+| `spring_speed` | 40 | 0 to 100: how much the spring grows with speed |
+| `damper` | 15 | 0 to 100: damping (heavier when parked) |
+| `rumble` | 50 | 0 to 100: shakes from impacts and kerbs |
+| `probe` | 0 | 1: log every axis and button (probe mode) |
+| `probe_env` | 0 | 1: environment probe (development) |
+| `fake_wheel` | 0 | 1: fake wheel to test without a wheel (pad + keyboard) |
+| `fake_mode_key` | Insert | Fake wheel: key that cycles the gear mode (Insert Home End Delete Pause F1..F12) |
+
+Fake wheel: the pad is passed through to the game (left stick X steers, triggers are the pedals, LB is the clutch);
+gears are keyboard keys, top row or numpad (NumLock on): 1 to 6, 0 neutral, 9 reverse. The H-pattern mode drives as an
+automatic until you press a gear key.
+
+## Known limits (phase 1)
+
+- Steering still goes through the game's virtual stick (with its smoothing): not 1:1 yet.
+- Pedals have 8 bits (256 steps).
+- PlayStation pads are not seen while the mod runs (see `keep_sdl`).
+- In manual modes, in reverse the throttle drives backward; electric cars have no gearbox to take over.
+- The gearbox of your car is identified after a moment of part throttle; the wheel is active only once the car is
+  detected.
+- No in-game menu.
+- Kerosene compatibility: expected, **not yet verified in game**.
+
+## Credits and license
+
+- Manual-6 by jackonick (gearbox hook and game research); wheel-support by ChuangHoward902 (DirectInput force
+  feedback); VODKA (seat detection); ikt's GTA V *Manual Transmission & Steering Wheel Support* mod as the design
+  reference.
+- GPL-3.0-or-later.

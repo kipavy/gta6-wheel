@@ -411,6 +411,24 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn release_readme_documents_every_default_key() {
+        const README: &str = include_str!("../../../dist/README.md");
+        let mut keys = 0;
+        for line in Settings::DEFAULT_INI.lines() {
+            let line = line.trim();
+            if line.starts_with('#') || line.starts_with('[') {
+                continue;
+            }
+            if let Some((key, _)) = line.split_once('=') {
+                keys += 1;
+                let cell = format!("| `{}` |", key.trim());
+                assert!(README.contains(&cell), "dist/README.md lacks a settings row for `{}`", key.trim());
+            }
+        }
+        assert!(keys >= 20, "parsed only {keys} keys from DEFAULT_INI");
+    }
+
+    #[test]
     fn defaults_parse_cleanly() {
         let (s, w) = Settings::parse(Settings::DEFAULT_INI);
         assert!(w.is_empty());
