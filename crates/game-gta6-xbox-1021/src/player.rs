@@ -4,7 +4,8 @@
 //! `in_play()`, `vehicle_ped_is_in()`, `is_driver_of()`, `veh_seat_comp()`, `ped_from_pool_ref()`,
 //! `ecs_slot_with_size()`, `veh_has_tag()`, `vehicle_model_type()`), upstream commit
 //! ad61e45734ef790fe2de3f16e425eb566e48fc2d, by its authors. License: GPL-3.0 (this crate is GPL-3.0-or-later).
-//! The chain is VODKA's, offset for offset and check for check (every `ptr_ok`, bound and type-byte check);
+//! The chain is VODKA's, offset for offset and check for check (every `ptr_ok`, bound and type-byte check; one
+//! bound relaxed: an entity index may use the whole 0x1ffff handle mask, as the game's own getters do);
 //! what differs: every read goes through a reader that refuses memory that is not committed and readable
 //! (`ReadProcessMemory` on our own process), so a freed entity gives "unknown" instead of a fault, and any failed
 //! read means "not in a vehicle". VODKA's map-screen check (`mouselook::map_active`) is VODKA's own state and is
@@ -226,7 +227,9 @@ fn seated(m: &Mem, base: u64) -> Option<PlayerVehicle> {
 }
 
 fn ecs_slot_with_size(m: &Mem, ent_idx: u64, stride: u64, map: u64, pools: u64, comp_id: u64) -> Option<(u64, u64)> {
-    if ent_idx >= 0x1_0000 || stride == 0 || stride > 0x400 || comp_id >= stride || !ptr_ok_u16(map) || !ptr_ok(pools)
+    // The game's component getters (0x14515d910) only mask the index with 0x1ffff: so does this (VODKA stopped at
+    // 0xffff, which would miss vehicles in the upper half of the pool).
+    if ent_idx > u64::from(INVALID_HANDLE_IDX) || stride == 0 || stride > 0x400 || comp_id >= stride || !ptr_ok_u16(map) || !ptr_ok(pools)
     {
         return None;
     }
@@ -586,6 +589,8 @@ pub(crate) fn start(base: usize) {
             let mem = Mem(&read_guarded);
             let (gearbox, electric, line) = link.feed(veh, handle, || drivetrain_of(&mem, base as u64, veh, handle));
             LINK_ELECTRIC.store(electric, SeqCst);
+            // Its handling pointer before the gearbox: a hook that loads the new gearbox sees the new handling.
+            PLAYER_HANDLING.store(link.handling, SeqCst);
             PLAYER_GEARBOX.store(gearbox, SeqCst);
             if let Some(line) = line {
                 wheel_core::log::line(line);
@@ -689,6 +694,9 @@ pub(crate) struct Drivetrain {
     pub gearbox: u64,
     /// A gearless (electric) gearbox: the hook never sees it.
     pub electric: bool,
+    /// The gearbox's handling pointer (`*(G+8)`): the hook checks it too, so a gearbox freed and reallocated at the
+    /// same address within a poll is not taken for the player's.
+    pub handling: u64,
 }
 
 /// Why a vehicle has no link: the first hop that failed.
@@ -710,6 +718,8 @@ pub(crate) enum LinkMiss {
     Gearbox(u64),
     /// The gearbox's gear count and first gear do not look like a gearbox.
     Gears(u32, u32),
+    /// The vehicle's handle now (this value) is not the one published: another vehicle at the same address.
+    Stale(u32),
 }
 
 impl LinkMiss {
@@ -723,6 +733,7 @@ impl LinkMiss {
             LinkMiss::Vtable(v) => format!("drivetrain vtable {v:#x}"),
             LinkMiss::Gearbox(g) => format!("gearbox {g:#x}"),
             LinkMiss::Gears(n, first) => format!("gearbox with {n} gears, first {first}"),
+            LinkMiss::Stale(h) => format!("the vehicle's handle is now {h:#x}"),
         }
     }
 }
@@ -742,6 +753,11 @@ fn drivetrain_of(m: &Mem, base: u64, veh: u64, handle: u32) -> Result<Drivetrain
     if size < DT_SIM + 8 {
         return Err(LinkMiss::NoComponent);
     }
+    // The full handle (generation bits included): a later vehicle at the same address is not this one.
+    let now = m.u32(veh + 0x9c).ok_or(LinkMiss::Unreadable(veh + 0x9c))?;
+    if now != handle {
+        return Err(LinkMiss::Stale(now));
+    }
     let owner = u64_at(comp + DT_OWNER)?;
     if owner & !0xf != veh {
         return Err(LinkMiss::Owner(owner));
@@ -757,7 +773,11 @@ fn drivetrain_of(m: &Mem, base: u64, veh: u64, handle: u32) -> Result<Drivetrain
     let gearbox = u64_at(sim + SIM_GEARBOX)?;
     let engine = u64_at(sim + SIM_ENGINE)?;
     // The hook takes only 8-aligned gearboxes.
-    if !ptr_ok(gearbox) || gearbox & 7 != 0 || !ptr_ok(u64_at(gearbox + GB_HANDLING)?) {
+    if !ptr_ok(gearbox) || gearbox & 7 != 0 {
+        return Err(LinkMiss::Gearbox(gearbox));
+    }
+    let handling = u64_at(gearbox + GB_HANDLING)?;
+    if !ptr_ok(handling) {
         return Err(LinkMiss::Gearbox(gearbox));
     }
     let electric = m.u8(gearbox + GB_ELECTRIC).ok_or(LinkMiss::Unreadable(gearbox + GB_ELECTRIC))? == 1;
@@ -768,7 +788,7 @@ fn drivetrain_of(m: &Mem, base: u64, veh: u64, handle: u32) -> Result<Drivetrain
             return Err(LinkMiss::Gears(gears, first));
         }
     }
-    Ok(Drivetrain { comp, sim, engine, gearbox, electric })
+    Ok(Drivetrain { comp, sim, engine, gearbox, electric, handling })
 }
 
 /// The link's state on the poller: what to publish for the vehicle the wheel drives, and what to log (once per
@@ -781,6 +801,8 @@ pub(crate) struct LinkTrack {
     told: u64,
     told_none: bool,
     told_lost: bool,
+    /// The published gearbox's handling pointer (0 with none).
+    pub(crate) handling: u64,
 }
 
 impl LinkTrack {
@@ -816,6 +838,7 @@ impl LinkTrack {
                         }
                     )
                 });
+                self.handling = d.handling;
                 (d.gearbox, d.electric, line)
             }
             Err(miss) => {
@@ -832,6 +855,7 @@ impl LinkTrack {
                         )
                     })
                 };
+                self.handling = 0;
                 (0, false, line)
             }
         }
@@ -843,6 +867,13 @@ impl LinkTrack {
 /// the vehicle first and this after never pairs a vehicle with another one's gearbox.
 static PLAYER_GEARBOX: AtomicU64 = AtomicU64::new(0);
 static LINK_ELECTRIC: AtomicBool = AtomicBool::new(false);
+/// The linked gearbox's handling pointer (stored before the gearbox).
+static PLAYER_HANDLING: AtomicU64 = AtomicU64::new(0);
+
+/// The linked gearbox's handling pointer, as walked: load it after [`player_gearbox`].
+pub(crate) fn player_handling() -> u64 {
+    PLAYER_HANDLING.load(SeqCst)
+}
 
 /// The player's gearbox by the exact link, 0 when there is none (one atomic load: for the gearbox hook). Load the
 /// vehicle ([`wheel_vehicle_and_handle`]) first.
@@ -1926,6 +1957,7 @@ mod tests {
     /// The vehicle's drivetrain as the game lays it out: component 0x32 → S → gearbox (7 gear indices, first 1).
     fn linked() -> World {
         let mut w = World::default();
+        w.u32(VEH + 0x9c, VEH_HANDLE);
         w.u32(BASE + VEH_COMP_STRIDE, 0x40);
         w.u64(BASE + VEH_COMP_MAP, VC_MAP);
         w.u64(BASE + VEH_COMP_POOLS, VC_POOLS);
@@ -1950,12 +1982,30 @@ mod tests {
     }
 
     fn dt(gearbox: u64, electric: bool) -> Result<Drivetrain, LinkMiss> {
-        Ok(Drivetrain { comp: DT_COMP, sim: SIM, engine: ENGINE, gearbox, electric })
+        Ok(Drivetrain { comp: DT_COMP, sim: SIM, engine: ENGINE, gearbox, electric, handling: GB_HANDLING_PTR })
     }
 
     #[test]
     fn the_link_follows_the_vehicle_to_its_gearbox() {
         assert_eq!(link(&linked()), dt(GB, false));
+    }
+
+    #[test]
+    fn a_later_vehicle_at_the_same_address_is_no_link() {
+        let mut w = linked();
+        w.u32(VEH + 0x9c, VEH_HANDLE + 0x80_0000);
+        assert_eq!(link(&w), Err(LinkMiss::Stale(VEH_HANDLE + 0x80_0000)));
+    }
+
+    #[test]
+    fn an_index_in_the_upper_half_of_the_pool_is_linked_as_the_game_does() {
+        // Index 0x12345 (above VODKA's 0xffff bound, inside the game's 0x1ffff mask).
+        let h = 0x0004_0000 | 0x1_2345;
+        let mut w = linked();
+        w.u32(VEH + 0x9c, h);
+        w.u16(VC_MAP + (0x1_2345 * 0x40 + VEH_COMP_DRIVETRAIN) * 2, 1);
+        let got = drivetrain_of(&Mem(&|at, len| w.read(at, len)), BASE, VEH, h);
+        assert_eq!(got, dt(GB, false));
     }
 
     #[test]
@@ -2027,14 +2077,14 @@ mod tests {
     fn the_link_is_told_once_per_vehicle_and_its_loss_falls_back() {
         let mut t = LinkTrack::default();
         let (g, e, line) = t.feed(VEH, VEH_HANDLE, || dt(GB, false));
-        assert_eq!((g, e), (GB, false));
+        assert_eq!((g, e, t.handling), (GB, false, GB_HANDLING_PTR));
         let line = line.expect("told");
         let head = format!("link: vehicle {VEH:#x} handle {VEH_HANDLE:#x} → drivetrain {SIM:#x} gearbox {GB:#x} (exact)");
         assert!(line.starts_with(&head), "{line}");
         assert_eq!(t.feed(VEH, VEH_HANDLE, || dt(GB, false)), (GB, false, None), "told once");
         // A failed walk: nothing published at once (never a stale gearbox), told once.
         let (g, _, lost) = t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)));
-        assert_eq!(g, 0);
+        assert_eq!((g, t.handling), (0, 0));
         assert!(lost.as_ref().is_some_and(|l| l.contains("drivetrain 0x0") && l.contains("finder")), "{lost:?}");
         assert_eq!(t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0))), (0, false, None));
         // Back with the same gearbox: published, not told again.

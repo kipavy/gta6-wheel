@@ -22,10 +22,16 @@ pub(super) const RET_RVA: u64 = 0x0519_8b85;
 const SLOTS: usize = 64;
 /// Slots tried per gearbox (open addressing).
 const PROBES: usize = 8;
+/// Another gearbox updated over less than this (ms) in a take's window is left out of the median (a car that
+/// spawned, despawned or came into range meanwhile would pull it down).
+pub(super) const BRIEF_MS: u64 = 1000;
 
 struct Slot {
     gearbox: AtomicU64,
     n: AtomicU32,
+    /// Its first and last update since the last take (ms, at least 1; 0: none).
+    first: AtomicU64,
+    last: AtomicU64,
 }
 
 /// Update counts since the last [`Counts::take`]: the linked gearbox's, and every other gearbox's.
@@ -46,8 +52,10 @@ pub(super) struct Snapshot {
     pub matched: u32,
     pub close: u32,
     pub odd_ret: u32,
-    /// Updates of each other gearbox updated since the last take.
+    /// Updates of each other gearbox updated over at least [`BRIEF_MS`] since the last take.
     pub others: Vec<u32>,
+    /// Other gearboxes updated over less than that (left out).
+    pub brief: u32,
     /// Updates of other gearboxes not counted (the table was full).
     pub full: u32,
 }
@@ -55,7 +63,8 @@ pub(super) struct Snapshot {
 impl Counts {
     pub(super) const fn new() -> Self {
         #[allow(clippy::declare_interior_mutable_const)]
-        const EMPTY: Slot = Slot { gearbox: AtomicU64::new(0), n: AtomicU32::new(0) };
+        const EMPTY: Slot =
+            Slot { gearbox: AtomicU64::new(0), n: AtomicU32::new(0), first: AtomicU64::new(0), last: AtomicU64::new(0) };
         Counts {
             slots: [EMPTY; SLOTS],
             matched: AtomicU32::new(0),
@@ -78,8 +87,8 @@ impl Counts {
         }
     }
 
-    /// An update of another gearbox.
-    pub(super) fn other(&self, gearbox: u64) {
+    /// An update of another gearbox at `now` (ms).
+    pub(super) fn other(&self, gearbox: u64, now: u64) {
         if gearbox == 0 {
             return;
         }
@@ -95,6 +104,9 @@ impl Counts {
                     });
             if mine {
                 slot.n.fetch_add(1, Relaxed);
+                let t = now.max(1);
+                let _ = slot.first.compare_exchange(0, t, Relaxed, Relaxed);
+                slot.last.store(t, Relaxed);
                 return;
             }
         }
@@ -103,13 +115,26 @@ impl Counts {
 
     /// The counts since the last take (counting starts over).
     pub(super) fn take(&self) -> Snapshot {
-        Snapshot {
+        let mut snap = Snapshot {
             matched: self.matched.swap(0, Relaxed),
             close: self.close.swap(0, Relaxed),
             odd_ret: self.odd_ret.swap(0, Relaxed),
-            others: self.slots.iter().map(|s| s.n.swap(0, Relaxed)).filter(|&n| n > 0).collect(),
             full: self.full.swap(0, Relaxed),
+            ..Snapshot::default()
+        };
+        for s in &self.slots {
+            let n = s.n.swap(0, Relaxed);
+            let (first, last) = (s.first.swap(0, Relaxed), s.last.swap(0, Relaxed));
+            if n == 0 {
+                continue;
+            }
+            if last.saturating_sub(first) >= BRIEF_MS {
+                snap.others.push(n);
+            } else {
+                snap.brief += 1;
+            }
         }
+        snap
     }
 
     /// Forgets everything (a new link). An update counted meanwhile on a game thread may land either side.
@@ -153,6 +178,7 @@ pub(super) fn stats_line(gearbox: u64, s: &Snapshot, secs: f32) -> String {
             format!("{} other gearbox(es), median {m:.0}/s{twice}", others.len())
         }
     };
+    let vs = if s.brief > 0 { format!("{vs} ({} briefly updated left out)", s.brief) } else { vs };
     format!(
         "link stats: gearbox {gearbox:#x} {} updates in {secs:.1} s ({rate:.0}/s); {vs}; {} within {CLOSE_MS} ms of the \
          previous one, {} from another return address{}",
@@ -170,6 +196,8 @@ pub(super) struct Window {
     since: u64,
     next: u64,
     last: u64,
+    /// Since when the link has been 0 (its clock is paused meanwhile).
+    off: Option<u64>,
 }
 
 /// What [`Window::tick`] says.
@@ -186,18 +214,27 @@ pub(super) enum Tick {
 
 impl Window {
     pub(super) const fn new() -> Self {
-        Window { link: 0, since: 0, next: 0, last: 0 }
+        Window { link: 0, since: 0, next: 0, last: 0, off: None }
     }
 
-    /// One poll at `now` (ms) with the published link (0: none; a link that drops to 0 for a moment and comes
-    /// back to the same gearbox does not start over).
+    /// One poll at `now` (ms) with the published link (0: none; a link that drops to 0 and comes back to the same
+    /// gearbox does not start over, and the time it was 0 does not count).
     pub(super) fn tick(&mut self, link: u64, now: u64, in_play: bool) -> Tick {
         if link == 0 {
+            if self.link != 0 && self.off.is_none() {
+                self.off = Some(now);
+            }
             return Tick::Idle;
         }
         if link != self.link {
-            *self = Window { link, since: now, next: now + STATS_EVERY_MS, last: now };
+            *self = Window { link, since: now, next: now + STATS_EVERY_MS, last: now, off: None };
             return Tick::Start;
+        }
+        if let Some(off) = self.off.take() {
+            let gap = now.saturating_sub(off);
+            self.since += gap;
+            self.next += gap;
+            self.last += gap;
         }
         if now < self.next || self.next.saturating_sub(self.since) > STATS_MS {
             return Tick::Idle;
@@ -231,17 +268,22 @@ mod tests {
         for k in 0..60u64 {
             for gb in [0x1000u64, 0x2000, 0x3000] {
                 if k % (gb / 0x1000) == 0 {
-                    c.other(gb);
+                    c.other(gb, 1000 + k * 20);
                 }
             }
         }
+        // A car that came into range for 0.3 s: left out of the median.
+        for k in 0..20u64 {
+            c.other(0x4000, 2000 + k * 16);
+        }
         let mut s = c.take();
         s.others.sort_unstable();
-        assert_eq!(s, Snapshot { matched: 61, close: 1, odd_ret: 1, others: vec![20, 30, 60], full: 0 });
+        assert_eq!(s, Snapshot { matched: 61, close: 1, odd_ret: 1, others: vec![20, 30, 60], brief: 1, full: 0 });
         assert_eq!(c.take(), Snapshot::default(), "counting starts over");
-        // A gearbox not updated since the last take is not counted.
-        c.other(0x2000);
-        assert_eq!(c.take().others, vec![1]);
+        // A gearbox not updated since the last take is not counted; one updated over 1 s is.
+        c.other(0x2000, 5000);
+        c.other(0x2000, 6000);
+        assert_eq!(c.take().others, vec![2]);
         c.clear();
         assert_eq!(c.take(), Snapshot::default());
     }
@@ -250,11 +292,11 @@ mod tests {
     fn counts_never_lose_an_update_silently_when_full() {
         let c = Counts::new();
         for gb in 1..=200u64 {
-            c.other(gb * 0x10);
+            c.other(gb * 0x10, 1000);
         }
         let s = c.take();
-        assert_eq!(s.others.iter().sum::<u32>() + s.full, 200);
-        assert!(s.others.len() <= SLOTS);
+        assert_eq!(s.brief + s.full, 200, "one update each: all brief, or not counted");
+        assert!(s.brief as usize <= SLOTS);
     }
 
     #[test]
@@ -263,14 +305,15 @@ mod tests {
         assert_eq!(median(&mut [5]), Some(5.0));
         assert_eq!(median(&mut [9, 1, 5]), Some(5.0));
         assert_eq!(median(&mut [1, 3, 5, 9]), Some(4.0));
-        let s = Snapshot { matched: 300, close: 2, odd_ret: 0, others: vec![290, 310, 150], full: 0 };
+        let s = Snapshot { matched: 300, close: 2, odd_ret: 0, others: vec![290, 310, 150], brief: 0, full: 0 };
         let line = stats_line(0xabc0, &s, 5.0);
         assert!(line.starts_with("link stats: gearbox 0xabc0 300 updates in 5.0 s (60/s); 3 other gearbox(es), median 58/s"), "{line}");
         assert!(line.contains("2 within 4 ms of the previous one") && line.contains("0 from another return address"), "{line}");
         assert!(!line.contains("twice"), "{line}");
         // About twice the others: a prediction sim may update the real gearbox too.
-        let s = Snapshot { matched: 600, close: 280, odd_ret: 0, others: vec![300, 300], full: 0 };
-        assert!(stats_line(0xabc0, &s, 5.0).contains("about twice the others"));
+        let s = Snapshot { matched: 600, close: 280, odd_ret: 0, others: vec![300, 300], brief: 2, full: 0 };
+        let line = stats_line(0xabc0, &s, 5.0);
+        assert!(line.contains("about twice the others") && line.contains("2 briefly updated left out"), "{line}");
         // No other gearbox: no median.
         let s = Snapshot { matched: 300, ..Snapshot::default() };
         assert!(stats_line(0xabc0, &s, 5.0).contains("no other gearbox"));
@@ -295,6 +338,15 @@ mod tests {
         // The link drops for a moment and comes back: no new start.
         assert_eq!(w.tick(0, 70_050, true), Tick::Idle);
         assert_eq!(w.tick(0xa0, 70_100, true), Tick::Idle);
+        // Off for 20 s in the middle of a window (on foot): its clock pauses, the next report is 5 s of link later.
+        let mut p = Window::default();
+        assert_eq!(p.tick(0xc0, 0, true), Tick::Start);
+        assert_eq!(p.tick(0xc0, 3000, true), Tick::Idle);
+        assert_eq!(p.tick(0, 3050, true), Tick::Idle);
+        assert_eq!(p.tick(0, 23_000, true), Tick::Idle);
+        assert_eq!(p.tick(0xc0, 23_050, true), Tick::Idle, "2 s of link so far");
+        assert_eq!(p.tick(0xc0, 24_950, true), Tick::Idle);
+        assert_eq!(p.tick(0xc0, 25_000, true), Tick::Report { secs: 5.0, last: false });
         // Another vehicle's link: a new start.
         assert_eq!(w.tick(0xb0, 70_150, true), Tick::Start);
         assert_eq!(w.tick(0xb0, 75_150, true), Tick::Report { secs: 5.0, last: false });

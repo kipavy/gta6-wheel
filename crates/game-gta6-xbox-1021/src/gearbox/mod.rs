@@ -151,6 +151,8 @@ static LINK_WINDOW: Mutex<link::Window> = Mutex::new(link::Window::new());
 /// Until when (ms) the finder runs in shadow beside the link, and its own state (never the fallback finder's: what
 /// it remembers must not leak into the fallback).
 static SHADOW_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// The shadow window is open (set and cleared by the poller, so the hook needs no clock for other cars).
+static SHADOW_ON: AtomicBool = AtomicBool::new(false);
 static SHADOW: Mutex<Finder> = Mutex::new(Finder::new());
 /// The link gearbox the shadow finder's agreement / disagreement was told for.
 static SHADOW_AGREED: AtomicU64 = AtomicU64::new(0);
@@ -246,13 +248,15 @@ fn claim(verdict: &Verdict, gearbox: u64, vehicle: u64, now: u64) -> Option<Clai
     Some(Claim { found, resumed, previous, fresh })
 }
 
-/// With the exact link published (`link` != 0): the verdict on `gearbox`, the player's (commanded at once, no
-/// evidence) exactly when it is the linked one, nobody's otherwise. None without a link: the finder decides.
-fn link_verdict(gearbox: u64, link: u64) -> Option<Verdict> {
+/// With the exact link published (`link` != 0, its gearbox's handling pointer `link_handling`): the verdict on
+/// `gearbox` (whose handling pointer is `handling`), the player's (commanded at once, no evidence) exactly when it
+/// is the linked one with the same handling (a gearbox freed and reallocated at that address before the next poll
+/// is not), nobody's otherwise. None without a link: the finder decides.
+fn link_verdict(gearbox: u64, handling: u64, link: u64, link_handling: u64) -> Option<Verdict> {
     if link == 0 {
         return None;
     }
-    Some(if gearbox == link {
+    Some(if gearbox == link && handling == link_handling {
         Verdict { player: true, commanded: true, how: How::Link, ..Verdict::default() }
     } else {
         Verdict::default()
@@ -792,6 +796,9 @@ pub fn finder_diagnostic(play_ms: u64) -> Option<String> {
 pub(crate) fn link_tick(link: u64, in_play: bool) {
     let now = ms();
     let tick = LINK_WINDOW.lock().unwrap_or_else(PoisonError::into_inner).tick(link, now, in_play);
+    if SHADOW_ON.load(Relaxed) && now >= SHADOW_UNTIL.load(Relaxed) {
+        SHADOW_ON.store(false, Relaxed);
+    }
     match tick {
         link::Tick::Idle => {}
         link::Tick::Start => {
@@ -799,6 +806,7 @@ pub(crate) fn link_tick(link: u64, in_play: bool) {
             COUNTS.clear();
             STATS_ON.store(true, Relaxed);
             SHADOW_UNTIL.store(now + link::SHADOW_MS, Relaxed);
+            SHADOW_ON.store(true, Relaxed);
         }
         link::Tick::Report { secs, last } => {
             log::line(link::stats_line(link, &COUNTS.take(), secs));
@@ -1177,7 +1185,9 @@ impl DriveCut {
 
 /// The game's own gear limits of the player's gearboxes while one of our updates holds ours in them: a second update
 /// of the same gearbox starting before the first returns (a prediction sim on another thread) reads ours at its
-/// entry, and must neither take them for the game's nor leave them there.
+/// entry, and must neither take them for the game's nor leave them there. The hook reads the limits, holds and
+/// writes ours in one critical section of [`LIMITS`], and releases and writes back in another: only the last
+/// update of a gearbox to return puts the game's back (an earlier one would pull ours out under the other).
 #[derive(Debug, Default)]
 struct LimitGuard {
     /// (gearbox, the game's highest and lowest, updates under way).
@@ -1195,21 +1205,31 @@ impl LimitGuard {
         self.saved.iter().flatten().find(|s| s.0 == gb).map_or(at_entry, |s| (s.1, s.2))
     }
 
-    /// Ours are written for an update of `gb` whose game limits are `game`.
-    fn hold(&mut self, gb: u64, game: (i32, i32)) {
+    /// Ours are about to be written for an update of `gb`, whose limits read now (in the same critical section)
+    /// are `now`: the game's own, kept until the last such update returns.
+    fn hold(&mut self, gb: u64, now: (i32, i32)) -> (i32, i32) {
+        let game = self.game_limits(gb, now);
         if let Some(s) = self.saved.iter_mut().flatten().find(|s| s.0 == gb) {
             s.3 += 1;
         } else if let Some(slot) = self.saved.iter_mut().find(|s| s.is_none()) {
             *slot = Some((gb, game.0, game.1, 1));
         }
         // Full (more than 4 gearboxes under way at once): as before the guard, the update restores what it read.
+        game
     }
 
-    /// That update returned: the game's limits to put back.
-    fn release(&mut self, gb: u64) -> Option<(i32, i32)> {
-        let slot = self.saved.iter_mut().find(|s| matches!(s, Some(s) if s.0 == gb))?;
+    /// An update of `gb` returned (`fallback`: the game's limits as its hold gave them): the limits to write back
+    /// now, None while another update of `gb` still holds ours.
+    fn release(&mut self, gb: u64, fallback: (i32, i32)) -> Option<(i32, i32)> {
+        let Some(slot) = self.saved.iter_mut().find(|s| matches!(s, Some(s) if s.0 == gb)) else {
+            return Some(fallback);
+        };
         let (_, hi, lo, n) = (*slot)?;
-        *slot = if n > 1 { Some((gb, hi, lo, n - 1)) } else { None };
+        if n > 1 {
+            *slot = Some((gb, hi, lo, n - 1));
+            return None;
+        }
+        *slot = None;
         Some((hi, lo))
     }
 }
@@ -1430,24 +1450,30 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
             unsafe { wr(gb, DRIVE_STATE, state) };
         }
     }
-    let now = ms();
     // The player's vehicle and its handle as the poller published them (0 unless driving a car or a quad), then the
-    // exact link: in this order (the poller clears the link before it publishes another vehicle).
+    // exact link and its gearbox's handling pointer: in this order (the poller clears the link before it publishes
+    // another vehicle, and stores the handling before the link).
     let (vehicle, handle) = crate::player::wheel_vehicle_and_handle();
     let link = if vehicle != 0 { crate::player::player_gearbox() } else { 0 };
-    let shadow = link != 0 && now < SHADOW_UNTIL.load(Relaxed);
-    if link != 0 {
-        if STATS_ON.load(Relaxed) {
-            if gb == link {
-                COUNTS.matched(now, regs.ret == IMAGE_BASE.load(Relaxed).wrapping_add(link::RET_RVA));
-            } else {
-                COUNTS.other(gb);
-            }
-        }
-        // With the link every other gearbox is nobody's: never commanded (only the shadow finder watches it).
-        if gb != link && !shadow {
+    let link_handling = if link != 0 { crate::player::player_handling() } else { 0 };
+    let shadow = link != 0 && SHADOW_ON.load(Relaxed);
+    if link != 0 && gb != link {
+        // With the link every other gearbox is nobody's: never commanded. Counted during the link's first minute,
+        // watched by the shadow finder during its first 30 s; otherwise nothing more (not even the clock).
+        if !STATS_ON.load(Relaxed) && !shadow {
             return;
         }
+        let now = ms();
+        if STATS_ON.load(Relaxed) {
+            COUNTS.other(gb, now);
+        }
+        if !shadow {
+            return;
+        }
+    }
+    let now = ms();
+    if link != 0 && gb == link && STATS_ON.load(Relaxed) {
+        COUNTS.matched(now, regs.ret == IMAGE_BASE.load(Relaxed).wrapping_add(link::RET_RVA));
     }
     // SAFETY: the update's float arguments as the thunk saved them; the fifth
     // argument on the caller's stack, above the return address (`ret` is that slot).
@@ -1475,7 +1501,7 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     let shut = b.engaged != b.wanted || (redline > 0.0 && revs_now >= 0.95 * redline);
     // SAFETY: the gearbox the title is about to update (its handling pointer, compared in the finder's links).
     let handling: u64 = unsafe { rd(gb, HANDLING) };
-    let verdict = match link_verdict(gb, link) {
+    let verdict = match link_verdict(gb, handling, link, link_handling) {
         // The exact link: the linked gearbox is the player's, every other one nobody's (the finder only shadows).
         Some(v) => {
             if shadow {
@@ -1614,17 +1640,18 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     if p.limits.is_none() && !p.cut {
         return;
     }
-    UNDER_WAY.with(|u| {
-        u.borrow_mut().push(UnderWay { ret: regs.ret, gb, limits: p.limits.map(|_| (b.highest, b.lowest)), cut: p.cut })
-    });
-    if let Some((highest, lowest)) = p.limits {
-        LIMITS.lock().unwrap_or_else(PoisonError::into_inner).hold(gb, (b.highest, b.lowest));
+    let game = p.limits.map(|(highest, lowest)| {
+        // Read, hold and write in one critical section: another update of this gearbox cannot slip in between.
+        let mut guard = LIMITS.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the player's gearbox during its update; restored on return.
         unsafe {
+            let game = guard.hold(gb, (rd(gb, HIGHEST), rd(gb, LOWEST)));
             wr(gb, HIGHEST, highest);
             wr(gb, LOWEST, lowest);
+            game
         }
-    }
+    });
+    UNDER_WAY.with(|u| u.borrow_mut().push(UnderWay { ret: regs.ret, gb, limits: game, cut: p.cut }));
     regs.ret = AFTER.load(Relaxed) as u64;
 }
 
@@ -1637,12 +1664,13 @@ unsafe extern "C" fn update_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: the stub's slot; the gearbox the update just finished with.
     unsafe {
         *slot = u.ret;
-        if let Some(read) = u.limits {
-            // The game's own (as saved while ours were in them; as read at entry if the guard was full).
-            let (highest, lowest) =
-                LIMITS.lock().unwrap_or_else(PoisonError::into_inner).release(u.gb).unwrap_or(read);
-            wr(u.gb, HIGHEST, highest);
-            wr(u.gb, LOWEST, lowest);
+        if let Some(game) = u.limits {
+            // The game's own, written back in the same critical section, by the last update of it to return.
+            let mut guard = LIMITS.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((highest, lowest)) = guard.release(u.gb, game) {
+                wr(u.gb, HIGHEST, highest);
+                wr(u.gb, LOWEST, lowest);
+            }
         }
         // The clutch disengaged or neutral: no torque to the wheels for the rest of this step (the drivetrain
         // after the update reads the drive state); the game's own state goes back at the next update's entry.
@@ -1899,20 +1927,23 @@ mod tests {
     #[test]
     fn with_the_link_only_its_gearbox_is_the_players_and_commanded_at_once() {
         let (me, other) = (0x1000u64, 0x2000u64);
-        assert_eq!(link_verdict(me, 0), None, "no link: the finder decides");
-        let mine = link_verdict(me, me).expect("linked");
+        let lv = |gb: u64, link: u64| link_verdict(gb, HD, link, HD);
+        assert_eq!(lv(me, 0), None, "no link: the finder decides");
+        let mine = lv(me, me).expect("linked");
         assert_eq!(mine, Verdict { player: true, commanded: true, how: How::Link, ..Verdict::default() });
-        assert_eq!(link_verdict(other, me), Some(Verdict::default()), "any other gearbox: nobody's");
+        assert_eq!(lv(other, me), Some(Verdict::default()), "any other gearbox: nobody's");
+        // At the linked address, a gearbox with another handling (freed and reallocated since the poll): nobody's.
+        assert_eq!(link_verdict(me, HD + 0x40, me, HD), Some(Verdict::default()));
         PLAYER.store(0, Relaxed);
         PLAYER_VEHICLE.store(0, Relaxed);
         PRESENT.store(false, Relaxed);
         PLAYER_SEEN.store(0, Relaxed);
         // Another gearbox is never claimed (never commanded); the linked one at its first update, no evidence.
-        assert_eq!(claim(&link_verdict(other, me).unwrap_or_default(), other, CAR, 5000), None);
+        assert_eq!(claim(&lv(other, me).unwrap_or_default(), other, CAR, 5000), None);
         assert_eq!(PLAYER.load(Relaxed), 0);
         let c = claim(&mine, me, CAR, 5000).expect("the player's car");
         assert!(c.found && c.fresh, "{c:?}");
-        assert_eq!(claim(&link_verdict(other, me).unwrap_or_default(), other, CAR, 5016), None);
+        assert_eq!(claim(&lv(other, me).unwrap_or_default(), other, CAR, 5016), None);
         assert_eq!(PLAYER.load(Relaxed), me, "still the linked one");
         assert!(!claim(&mine, me, CAR, 5032).expect("kept").found, "found once");
         PLAYER.store(0, Relaxed);
@@ -2681,20 +2712,46 @@ mod tests {
     fn limits_of_overlapping_updates_go_back_to_the_games() {
         let gb = 0x7000_0000u64;
         let mut g = LimitGuard::new();
-        // One update: the game's (6, 0) read at entry, ours (3, 3) written, the game's put back.
-        assert_eq!(g.game_limits(gb, (6, 0)), (6, 0));
-        g.hold(gb, (6, 0));
-        // A second update of it enters before the first returns: it reads ours, the game's are still (6, 0).
-        assert_eq!(g.game_limits(gb, (3, 3)), (6, 0));
-        g.hold(gb, (6, 0));
+        // A model of the hook's two critical sections on the gearbox's limits in memory.
+        let mut mem = (6, 0);
+        let enter = |g: &mut LimitGuard, mem: &mut (i32, i32), ours: (i32, i32)| {
+            let game = g.hold(gb, *mem);
+            *mem = ours;
+            game
+        };
+        let leave = |g: &mut LimitGuard, mem: &mut (i32, i32), game: (i32, i32)| {
+            if let Some(l) = g.release(gb, game) {
+                *mem = l;
+            }
+        };
+        // A and B overlap: A enters (writes ours 3..3), B enters (reads ours, keeps the game's 6..0), A returns
+        // (ours stay: B is still under way), B returns (the game's back).
+        let a = enter(&mut g, &mut mem, (3, 3));
+        let b = enter(&mut g, &mut mem, (3, 3));
+        assert_eq!((a, b), ((6, 0), (6, 0)), "B never takes ours for the game's");
+        assert_eq!(g.game_limits(gb, mem), (6, 0), "a planning update sees the game's");
         assert_eq!(g.game_limits(0x7000_1000, (5, 1)), (5, 1), "another gearbox: as read");
-        assert_eq!(g.release(gb), Some((6, 0)));
-        assert_eq!(g.release(gb), Some((6, 0)), "the second puts the game's back too");
-        assert_eq!(g.release(gb), None, "nothing under way");
-        // One after the other: each reads the game's.
-        g.hold(gb, (6, 0));
-        assert_eq!(g.release(gb), Some((6, 0)));
-        assert_eq!(g.game_limits(gb, (6, 1)), (6, 1), "the game changed its own since: as read");
+        leave(&mut g, &mut mem, a);
+        assert_eq!(mem, (3, 3), "A returning does not pull ours out under B");
+        leave(&mut g, &mut mem, b);
+        assert_eq!(mem, (6, 0), "the last to return puts the game's back");
+        // B returns first: the same.
+        let a = enter(&mut g, &mut mem, (2, 2));
+        let b = enter(&mut g, &mut mem, (2, 2));
+        leave(&mut g, &mut mem, b);
+        assert_eq!(mem, (2, 2));
+        leave(&mut g, &mut mem, a);
+        assert_eq!(mem, (6, 0));
+        // One after the other: each reads the game's; the game changing its own in between is respected.
+        let a = enter(&mut g, &mut mem, (3, 3));
+        leave(&mut g, &mut mem, a);
+        mem = (6, 1);
+        assert_eq!(g.game_limits(gb, mem), (6, 1));
+        let b = enter(&mut g, &mut mem, (3, 3));
+        leave(&mut g, &mut mem, b);
+        assert_eq!(mem, (6, 1));
+        // Not held (the guard was full): the fallback is written.
+        assert_eq!(g.release(0x7000_2000, (4, 0)), Some((4, 0)));
     }
 
     #[test]
