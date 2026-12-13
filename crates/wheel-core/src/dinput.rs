@@ -363,12 +363,33 @@ mod win {
         fx: Option<Fx>,
         device: IDirectInputDevice8W,
         name: String,
+        /// Instance GUID, to recognise the same device after a loss.
+        guid: GUID,
         /// `Settings::device` and window it was opened for.
         wanted: String,
         hwnd: usize,
         acquired: bool,
         failing_since: Option<Instant>,
         last: Option<RawWheel>,
+        /// Opened with the `DISCL_FOREGROUND` fallback.
+        foreground: bool,
+        /// Turning autocenter off at open failed.
+        autocenter_err: Option<Error>,
+    }
+
+    /// `DIPROP_AUTOCENTER = DIPROPAUTOCENTER_OFF`.
+    fn autocenter_off(device: &IDirectInputDevice8W) -> windows::core::Result<()> {
+        let mut auto = DIPROPDWORD {
+            diph: DIPROPHEADER {
+                dwSize: size_of::<DIPROPDWORD>() as u32,
+                dwHeaderSize: size_of::<DIPROPHEADER>() as u32,
+                dwObj: 0,
+                dwHow: DIPH_DEVICE,
+            },
+            dwData: DIPROPAUTOCENTER_OFF,
+        };
+        // SAFETY: a full DIPROPDWORD living through the call; not every device supports it.
+        unsafe { device.SetProperty(prop(PROP_AUTOCENTER), &mut auto.diph) }
     }
 
     fn open(di: &IDirectInput8W, found: &Found, hwnd: HWND, s: &Settings) -> windows::core::Result<Open> {
@@ -378,11 +399,14 @@ mod win {
         let device: IDirectInputDevice8W = device.ok_or_else(|| Error::from(E_FAIL))?;
         set_format(&device)?;
         // SAFETY: `hwnd` is the game's top-level window, supplied by the port.
-        unsafe {
-            device
-                .SetCooperativeLevel(hwnd, DISCL_EXCLUSIVE | DISCL_BACKGROUND)
-                .or_else(|_| device.SetCooperativeLevel(hwnd, DISCL_EXCLUSIVE | DISCL_FOREGROUND))?;
-        }
+        let foreground = match unsafe { device.SetCooperativeLevel(hwnd, DISCL_EXCLUSIVE | DISCL_BACKGROUND) } {
+            Ok(()) => false,
+            Err(_) => {
+                // SAFETY: as above.
+                unsafe { device.SetCooperativeLevel(hwnd, DISCL_EXCLUSIVE | DISCL_FOREGROUND)? };
+                true
+            }
+        };
         for ofs in axis_offsets() {
             let mut r = DIPROPRANGE {
                 diph: DIPROPHEADER {
@@ -398,19 +422,7 @@ mod win {
             // (DIERR_OBJECTNOTFOUND), which is fine.
             let _ = unsafe { device.SetProperty(prop(PROP_RANGE), &mut r.diph) };
         }
-        let mut auto = DIPROPDWORD {
-            diph: DIPROPHEADER {
-                dwSize: size_of::<DIPROPDWORD>() as u32,
-                dwHeaderSize: size_of::<DIPROPHEADER>() as u32,
-                dwObj: 0,
-                dwHow: DIPH_DEVICE,
-            },
-            dwData: DIPROPAUTOCENTER_OFF,
-        };
-        // SAFETY: a full DIPROPDWORD living through the call; not every device supports it.
-        if let Err(e) = unsafe { device.SetProperty(prop(PROP_AUTOCENTER), &mut auto.diph) } {
-            log::line(format!("wheel: autocenter not turned off ({e})"));
-        }
+        let autocenter_err = autocenter_off(&device).err();
         let mut caps = DIDEVCAPS { dwSize: size_of::<DIDEVCAPS>() as u32, ..Default::default() };
         // SAFETY: a sized DIDEVCAPS of our own.
         unsafe { device.GetCapabilities(&mut caps)? };
@@ -446,11 +458,14 @@ mod win {
             fx,
             device,
             name: found.dev.name.clone(),
+            guid: found.guid,
             wanted: s.device.clone(),
             hwnd: hwnd.0 as usize,
             acquired: false,
             failing_since: None,
             last: None,
+            foreground,
+            autocenter_err,
         })
     }
 
@@ -477,6 +492,11 @@ mod win {
         next_scan: Option<Instant>,
         last_note: String,
         seen: Vec<Dev>,
+        /// Device lost without a successful read since: its found/ffb/lost lines are not
+        /// repeated (another app holding it exclusively would otherwise log a burst every 3 s).
+        quiet: Option<GUID>,
+        /// An autocenter failure has been logged.
+        autocenter_warned: bool,
     }
 
     impl Default for Wheel {
@@ -493,7 +513,23 @@ mod win {
 
     impl Wheel {
         pub fn new() -> Wheel {
-            Wheel { open: None, di: None, next_scan: None, last_note: String::new(), seen: Vec::new() }
+            Wheel {
+                open: None,
+                di: None,
+                next_scan: None,
+                last_note: String::new(),
+                seen: Vec::new(),
+                quiet: None,
+                autocenter_warned: false,
+            }
+        }
+
+        /// Log an autocenter failure, only the first one.
+        fn autocenter_failed(&mut self, e: &Error) {
+            if !self.autocenter_warned {
+                self.autocenter_warned = true;
+                log::line(format!("wheel: autocenter not turned off ({e})"));
+            }
         }
 
         /// Log `msg` only when it differs from the previous state line.
@@ -510,7 +546,7 @@ mod win {
         pub fn poll(&mut self, s: &Settings, hwnd: Option<HWND>, focused: bool) -> Option<RawWheel> {
             if let Some(o) = &self.open {
                 if o.wanted != s.device || hwnd.is_some_and(|h| h.0 as usize != o.hwnd) {
-                    self.drop_device("wheel: device setting or game window changed, looking again");
+                    self.drop_device("wheel: device setting or game window changed, looking again", false);
                     self.next_scan = None;
                 }
             }
@@ -570,9 +606,17 @@ mod win {
                 return;
             };
             match open(&di, &found[i], hwnd, s) {
-                Ok(o) => {
-                    self.note(format!("wheel found: {}", o.name));
-                    log::line(if o.fx.is_some() { "ffb: on" } else { "ffb: unsupported" });
+                Ok(mut o) => {
+                    if self.quiet != Some(o.guid) {
+                        self.note(format!("wheel found: {}", o.name));
+                        log::line(if o.fx.is_some() { "ffb: on" } else { "ffb: unsupported" });
+                        if o.foreground {
+                            log::line("wheel: DISCL_BACKGROUND refused, using DISCL_FOREGROUND");
+                        }
+                    }
+                    if let Some(e) = o.autocenter_err.take() {
+                        self.autocenter_failed(&e);
+                    }
                     self.open = Some(o);
                 }
                 Err(e) => {
@@ -591,10 +635,17 @@ mod win {
                 }
                 o.acquired = true;
                 acquired_now = true;
+                // Some FFB drivers restore autocenter on acquire.
+                if let Err(e) = autocenter_off(&o.device) {
+                    self.autocenter_failed(&e);
+                }
+                // Re-borrow: `autocenter_failed` needed `self`.
+                let o = self.open.as_mut()?;
                 if let Some(fx) = o.fx.as_mut() {
                     fx.start();
                 }
             }
+            let o = self.open.as_mut()?;
             let mut st = DIJOYSTATE2::default();
             // SAFETY: an acquired device; `st` is a DIJOYSTATE2, the size given in the data format.
             let r = unsafe {
@@ -608,6 +659,13 @@ mod win {
             let raw = to_raw(&st);
             let recovered = o.failing_since.take().is_some();
             let prev = o.last.replace(raw);
+            let announce = (self.quiet == Some(o.guid)).then(|| (format!("wheel found: {}", o.name), o.fx.is_some()));
+            if let Some((found, ffb)) = announce {
+                // The device lost earlier works again: the lines held back are due now.
+                self.quiet = None;
+                self.note(found);
+                log::line(if ffb { "ffb: on" } else { "ffb: unsupported" });
+            }
             if acquired_now {
                 self.note("wheel: acquired");
             } else if recovered {
@@ -636,17 +694,26 @@ mod win {
             }
             let since = *o.failing_since.get_or_insert_with(Instant::now);
             if code.0 == DIERR_UNPLUGGED || since.elapsed() >= LOST_AFTER {
-                self.drop_device("wheel lost");
+                self.drop_device("wheel lost", true);
             } else {
                 self.note(format!("wheel: {what} failed ({e}), retrying"));
             }
             None
         }
 
-        fn drop_device(&mut self, msg: &str) {
+        /// Close the device and wait `RETRY` before looking again. `lost`: a failure, so the
+        /// same device's found/ffb/lost lines are held back until a read on it succeeds.
+        fn drop_device(&mut self, msg: &str, lost: bool) {
+            let guid = self.open.as_ref().map(|o| o.guid);
             self.release();
             self.open = None;
-            self.note(msg);
+            self.next_scan = Some(Instant::now() + RETRY);
+            if !lost {
+                self.note(msg);
+            } else if guid.is_some() && self.quiet != guid {
+                self.note(msg);
+                self.quiet = guid;
+            }
         }
 
         /// Send the effect values that changed since the last call. No-op without an
@@ -679,7 +746,8 @@ mod win {
                     send(set_params(x, &mut periodic(e.shake_magnitude, e.shake_period_us)));
                 }
             }
-            fx.applied = Some(*e);
+            // Only a fully sent update is recorded; after any failure everything is resent.
+            fx.applied = errors.is_empty().then_some(*e);
             if errors.iter().any(|x| is_lost(x.code())) {
                 // Reacquired (and every value resent) by the next poll.
                 o.acquired = false;
