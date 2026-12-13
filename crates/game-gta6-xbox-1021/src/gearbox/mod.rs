@@ -332,8 +332,34 @@ fn limits(b: &Box_, gear: i32) -> (i32, i32) {
 
 /// The gearbox index `Hold(n)` asks for: `-1` the reverse index, `0` neutral (None), `n` the n-th forward gear
 /// (clamped to the box's own forward range).
-fn hold_index(_b: &Box_, _n: i32) -> Option<i32> {
-    None
+fn hold_index(b: &Box_, n: i32) -> Option<i32> {
+    match n {
+        0 => None,
+        n if n < 0 => (b.reverse >= 0 && b.reverse < b.gears).then_some(b.reverse),
+        n => Some(clamp(b.first.saturating_add(n - 1), b.first, b.top())),
+    }
+}
+
+/// The limits for a held gear: both on it, inside what the game itself allows (mission caps win). Unlike
+/// [`limits`], first does not leave reverse reachable: an H-shifter has its own reverse.
+fn hold_limits(b: &Box_, gear: i32) -> (i32, i32) {
+    let gear = if b.reverse >= 0 && gear == b.reverse {
+        clamp(gear, b.lowest, b.highest)
+    } else {
+        clamp(gear, b.lowest.max(b.first), b.highest.max(b.first))
+    };
+    (gear, gear)
+}
+
+/// The limits in neutral: the engaged gear kept (inside the game's own), so the box does not shift on its own.
+fn neutral_limits(b: &Box_) -> (i32, i32) {
+    let gear = clamp(b.engaged, b.lowest, b.highest);
+    (gear, gear)
+}
+
+/// Whether going down to forward gear `g` from the engaged forward gear would over-rev (Manual-6's 115% check).
+fn over_revs(b: &Box_, g: i32, revs: &impl Fn(i32) -> Option<f32>) -> bool {
+    g >= b.first && b.engaged >= b.first && g < b.engaged && revs(g).is_some_and(|r| r > OVER_REV)
 }
 
 /// The share of gear `g`'s top revs at this road speed (the revs scale with the ratio: the wheels turn as fast in
@@ -370,7 +396,26 @@ fn plan(b: &Box_, d: &mut Driver, revs: impl Fn(i32) -> Option<f32>) -> Plan {
             p.refused = refused > 0;
             p.limits = Some(limits(b, gear));
         }
-        GearCommand::Hold(_) => {}
+        GearCommand::Hold(n) => {
+            let target = if d.refused_hold == Some(n) { None } else { hold_index(b, n) };
+            match target {
+                Some(g) if over_revs(b, g, &revs) => {
+                    d.refused_hold = Some(n);
+                    p.refused = true;
+                    p.neutral = true;
+                }
+                Some(g) => {
+                    d.held = g;
+                    p.limits = Some(hold_limits(b, g));
+                }
+                None => p.neutral = true,
+            }
+        }
+    }
+    if p.neutral {
+        // Neutral is the clutch's mechanism: no torque after the update.
+        p.cut = true;
+        p.limits = Some(neutral_limits(b));
     }
     p
 }
@@ -384,20 +429,30 @@ struct DriveCut {
 
 impl DriveCut {
     /// At an update's entry: the state to put back in `gb`, if ours replaced it.
-    fn entered(&mut self, _gb: u64) -> Option<i32> {
-        None
+    fn entered(&mut self, gb: u64) -> Option<i32> {
+        self.saved.take_if(|s| s.0 == gb).map(|s| s.1)
     }
 
     /// At an update's return, with `gb`'s own drive state: the state to write instead, if `cut`.
-    fn returned(&mut self, _gb: u64, _own: i32, _cut: bool) -> Option<i32> {
-        None
+    fn returned(&mut self, gb: u64, own: i32, cut: bool) -> Option<i32> {
+        if !cut || !(0..=4).contains(&own) {
+            return None;
+        }
+        self.saved = Some((gb, own));
+        Some(DRIVE_NONE)
     }
 }
 
 /// `(engine_speed / ratio[engaged]) / (top_speed / ratio[top gear])`, clamped 0..1: the road speed as a share of
 /// the car's top speed. None when the numbers do not make sense.
-fn speed_fraction(_revs_now: f32, _redline: f32, _ratio_engaged: f32, _ratio_top: f32) -> Option<f32> {
-    None
+fn speed_fraction(revs_now: f32, redline: f32, ratio_engaged: f32, ratio_top: f32) -> Option<f32> {
+    // Reverse has a negative ratio: its speed counts the same.
+    let (engaged, top) = (ratio_engaged.abs(), ratio_top.abs());
+    if !(revs_now.is_finite() && redline > 0.0 && engaged > 0.0 && top > 0.0) {
+        return None;
+    }
+    let f = (revs_now / engaged) / (redline / top);
+    f.is_finite().then(|| f.clamp(0.0, 1.0))
 }
 
 /// The last speed estimate, `elapsed_ms` later: 10% less per second.
