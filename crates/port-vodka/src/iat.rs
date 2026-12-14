@@ -59,6 +59,7 @@ fn optional_header(rd: Rd) -> Result<usize, String> {
 }
 
 /// Offset (RVA) of the import slot for `func` imported from the first DLL whose name contains `dll_contains`.
+#[cfg(test)]
 pub(crate) fn find_slot_rva(rd: Rd, dll_contains: &str, func: &str) -> Result<usize, String> {
     find_slot_rvas(rd, dll_contains, func)?.first().copied().ok_or_else(|| format!("{func} not found"))
 }
