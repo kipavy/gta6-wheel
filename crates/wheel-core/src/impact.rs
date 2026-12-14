@@ -103,7 +103,8 @@ pub struct ImpactDetector {
 /// A candidate waiting for its confirmation window.
 #[derive(Clone, Copy, Debug)]
 struct Pending {
-    /// The frame it was read at, the velocity before it and that window's noise share, its velocity change.
+    /// The frame it was read at, the velocity before it and that window's noise share, its velocity change over the
+    /// noise.
     c: Frame,
     vb: V3,
     frac_b: f32,
@@ -237,13 +238,17 @@ impl ImpactDetector {
             (g, (g.abs() - noise).max(0.0))
         };
         let ((gl, nl), (gf, nf), (gu, nu)) = (axis(c.right), axis(c.fwd), axis(c.up));
+        // The part of the change over the noise (world, m/s): the confirmation follows it, not the noise (a fast
+        // car's forward timing noise would tilt the raw change away from a side hit).
+        let part = |ax: V3, g: f32, n: f32| scale(ax, n.copysign(g) * mid * G);
+        let dv = plus(plus(part(c.right, gl, nl), part(c.fwd, gf, nf)), part(c.up, gu, nu));
         let r = Reading { g: [gl, gf, gu], net: [nl, nf, nu], dv };
         r.g.iter().chain(r.net.iter()).all(|v| v.is_finite()).then_some((r, wb))
     }
 }
 
 /// One acceleration reading: measured (g, signed) and over the timing noise (g, unsigned), lateral, longitudinal,
-/// vertical; the velocity change (world, m/s).
+/// vertical; the velocity change over the noise (world, m/s).
 #[derive(Clone, Copy, Debug)]
 struct Reading {
     g: V3,
@@ -301,6 +306,10 @@ fn confirmed(p: &Pending, f: &Frame) -> bool {
 fn frame_ok(f: &Frame) -> bool {
     let finite = [f.pos, f.right, f.fwd, f.up].iter().flatten().all(|v| v.is_finite());
     finite && [f.right, f.fwd, f.up].iter().all(|a| (dot(*a, *a) - 1.0).abs() < 0.1)
+}
+
+fn plus(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 fn sub(a: V3, b: V3) -> V3 {
