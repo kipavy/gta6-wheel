@@ -252,11 +252,11 @@ pub(crate) fn source_read(fake_wheel: bool, wheel_read: bool, pad_read: bool) ->
     }
 }
 
-/// The input sent to the game while its auto-drive drives: no steering, no throttle, no brake (the wheel turned by
-/// the follow, or a pedal, must not fight the AI); the buttons (and the clutch, for the shifter) as they are, so the
-/// player can hold Square/X to take back control.
+/// The input sent to the game while its auto-drive drives: no steering (the wheel turned by the follow must not fight
+/// the AI); the throttle and brake as they are (run 16: during auto-drive the game sets the AI's speed from RT/LT),
+/// the buttons (and the clutch, for the shifter) too, so the player can hold Square/X to take back control.
 pub(crate) fn autodrive_input(i: &WheelInput) -> WheelInput {
-    WheelInput { steer: 0.0, gas: 0.0, brake: 0.0, ..*i }
+    WheelInput { steer: 0.0, ..*i }
 }
 
 /// The follow's target (wheel degrees from the centre, right positive) for the game's steering `wheel_steer` (-1..1 of
@@ -1016,16 +1016,17 @@ mod tests {
     }
 
     #[test]
-    fn auto_drive_sends_no_steering_no_pedals_and_keeps_the_buttons() {
+    fn auto_drive_sends_no_steering_and_passes_the_pedals_and_buttons() {
         let s = Settings { buttons: vec![(3, 0x4000)], ..Settings::default() };
         let mut i = input(0.8, 0.6);
         i.steer = 0.4;
         i.clutch = 0.9;
         i.buttons = 1 << 2;
         let a = autodrive_input(&i);
-        assert_eq!((a.steer, a.gas, a.brake), (0.0, 0.0, 0.0));
+        assert_eq!((a.steer, a.gas, a.brake), (0.0, 0.8, 0.6), "only the steering is neutral (run 16: RT/LT set the AI's speed)");
         assert_eq!((a.clutch, a.buttons, a.pov), (0.9, i.buttons, i.pov));
-        // Through the tick: LX 0, triggers 0, no handbrake hold; the button (X) passes.
+        // Through the tick: LX 0, the pedals stock (brake = LT, throttle = RT: the game's automatic), no handbrake
+        // hold; the button (X) passes.
         let out = shifter(GearMode::HPattern, GearCommand::Automatic);
         let d = drive_pad(&Driving {
             input: &a,
@@ -1039,9 +1040,9 @@ mod tests {
             steer: Some(VehicleSteer { lock_deg: 40.0, ratio: 15.0 }),
             fake_real: None,
         });
-        assert_eq!((d.pad.lx, d.pad.lt, d.pad.rt, d.handbrake), (0, 0, 0, false));
+        assert_eq!((d.pad.lx, d.pad.lt, d.pad.rt, d.handbrake), (0, trigger(0.6), trigger(0.8), false));
         assert_eq!(d.pad.buttons, 0x4000);
-        // Fake wheel: the real pad's other sticks and buttons pass, LX and the triggers stay neutral.
+        // Fake wheel: the real pad's other sticks and buttons pass, LX neutral, the triggers (its pedals) pass.
         let real = PadOut { buttons: XI_A, lt: 200, rt: 200, lx: 30000, ly: -500, rx: 7, ry: 9 };
         let d = drive_pad(&Driving {
             input: &a,
@@ -1055,7 +1056,7 @@ mod tests {
             steer: None,
             fake_real: Some(real),
         });
-        assert_eq!((d.pad.lx, d.pad.lt, d.pad.rt), (0, 0, 0));
+        assert_eq!((d.pad.lx, d.pad.lt, d.pad.rt), (0, trigger(0.6), trigger(0.8)));
         assert_eq!((d.pad.buttons & XI_A, d.pad.ly, d.pad.rx, d.pad.ry), (XI_A, -500, 7, 9));
     }
 

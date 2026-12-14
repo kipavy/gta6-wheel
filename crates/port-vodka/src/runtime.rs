@@ -473,17 +473,17 @@ pub fn run(dir: &Path) {
             log::line(match (autodrive, user.autodrive_follow, user.fake_wheel) {
                 (false, _, _) => "autodrive: control handed back to the wheel".to_owned(),
                 (true, false, _) => {
-                    "autodrive: no steering or pedals sent while it drives; the wheel is left alone \
+                    "autodrive: no steering sent while it drives (the pedals set its speed); the wheel is left alone \
                      (autodrive_follow = 0)"
                         .to_owned()
                 }
                 (true, true, true) => {
-                    "autodrive: no steering or pedals sent while it drives; fake wheel: the follow target is only \
+                    "autodrive: no steering sent while it drives (the pedals set its speed); fake wheel: the follow target is only \
                      logged"
                         .to_owned()
                 }
                 (true, true, false) => format!(
-                    "autodrive: no steering or pedals sent while it drives; the wheel follows the car (strength {})",
+                    "autodrive: no steering sent while it drives (the pedals set its speed); the wheel follows the car (strength {})",
                     s.autodrive_follow_strength
                 ),
             });
@@ -603,8 +603,8 @@ pub fn run(dir: &Path) {
                         (user_in, command)
                     }
                 };
-                // The game's auto-drive drives: no steering, no pedals, the game's own gear choice (a held H-pattern
-                // gear or neutral would fight the AI); the buttons pass, to take back control.
+                // The game's auto-drive drives: no steering (the pedals pass: they set its speed), the game's own gear
+                // choice (a held H-pattern gear or neutral would fight the AI); the buttons pass, to take back control.
                 let ad_neutral = autodrive && pilot_controls.is_none();
                 let (input, command) = if ad_neutral {
                     (drive::autodrive_input(&input), GearCommand::Automatic)
