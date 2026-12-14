@@ -600,6 +600,8 @@ impl Timing {
 #[cfg(windows)]
 pub(crate) fn start(base: usize) {
     use std::time::{Duration, Instant};
+    // The time scale is read by the speed thread from this base (set before it starts).
+    crate::slowmo::set_base(base);
     let seat = std::thread::Builder::new().name("gta6_wheel player".into()).spawn(move || {
         let mut debounce = Debounce::new(None);
         let mut walk_time = Timing::default();
@@ -696,12 +698,34 @@ pub(crate) fn start(base: usize) {
         let mut impact_period = Timing::default();
         let mut impact_last: Option<Instant> = None;
         let mut impacts_were_on = false;
+        // The game's time scale, read at each poll (with the matrix): slow motion mutes the impacts and scales the
+        // speed.
+        let mut gate = crate::slowmo::SlowGate::default();
+        let mut scale_told = false;
         loop {
+            let scale = crate::slowmo::time_scale();
+            let now_ms = ms();
+            crate::slowmo::publish(scale, now_ms);
+            if !scale_told {
+                scale_told = true;
+                wheel_core::log::line(crate::slowmo::startup_line(scale));
+            }
+            if let Some(edge) = gate.update(scale, now_ms) {
+                // Both edges: the impact and speed histories start over (no window across two clocks).
+                feed.reset();
+                track.edge_reset();
+                if let crate::slowmo::Edge::Entered { cancel: true, .. } = edge {
+                    crate::impacts::retract();
+                }
+                if let Some(line) = gate.line(&edge, now_ms) {
+                    wheel_core::log::line(line);
+                }
+            }
             let driving = IN_PLAY.load(Acquire) && wheel_vehicle() != 0;
             // Impacts (real wheel, impacts = 1): the matrix every 4 ms on top; off: exactly the old 16 ms loop.
             let impacts = driving && crate::impacts::enabled();
             if impacts {
-                crate::impacts::sample(&mut feed);
+                crate::impacts::sample(&mut feed, &mut gate);
                 let now = Instant::now();
                 if let Some(at) = impact_last {
                     if let Some((avg, max)) = impact_period.add(now.duration_since(at).as_micros() as u64) {
@@ -732,7 +756,7 @@ pub(crate) fn start(base: usize) {
                 || last.is_none_or(|at| at.elapsed() >= Duration::from_millis(SPEED_POLL_MS.saturating_sub(1)));
             if driving {
                 if speed_due {
-                    sample_speed(&mut track, &mut news);
+                    sample_speed(&mut track, &mut news, gate.factor());
                     // The real sampling period while driving, measured once over 120 samples.
                     let now = Instant::now();
                     if let Some(at) = last {
@@ -750,7 +774,7 @@ pub(crate) fn start(base: usize) {
                 // In play on foot: one sample with no vehicle resets the track. Paused: nothing (the track starts
                 // over on the gap).
                 if IN_PLAY.load(Acquire) {
-                    sample_speed(&mut track, &mut news);
+                    sample_speed(&mut track, &mut news, gate.factor());
                 }
             }
             let pause = if impacts {
@@ -1278,13 +1302,14 @@ impl SpeedTrack {
 
     /// A slow-motion edge: the history starts over (a window across the edge mixes two clocks), keeping the
     /// vehicle and its outlier count.
-    pub(crate) fn edge_reset(&mut self) {}
+    pub(crate) fn edge_reset(&mut self) {
+        *self = SpeedTrack { veh: self.veh, dropped: self.dropped, ..SpeedTrack::default() };
+    }
 
     /// [`SpeedTrack::sample`] in game time: each reading divided by `factor` (the slow motion's time scale, from
     /// [`crate::slowmo::speed_factor`]; 1.0 in normal play) and clamped to ±400 km/h, so the smoothing, the
     /// outliers and the acceleration all work on the game's speed.
     pub(crate) fn sample_scaled(&mut self, veh: u64, m: Option<Matrix>, now_ms: u64, factor: f32) -> Option<[f32; 3]> {
-        let _ = factor;
         self.fresh = false;
         let m = match m {
             Some(m) if veh != 0 && m.plausible() => m,
@@ -1321,7 +1346,8 @@ impl SpeedTrack {
         let dt = now_ms.saturating_sub(at).max(1);
         let d = [pos[0] - old[0], pos[1] - old[1], pos[2] - old[2]];
         let per_s = 1000.0 / dt as f32;
-        let kmh = |r: usize| dot(&d, &m.rows[r]) * per_s * 3.6;
+        // The jump check below stays on the matrix's own speed (a teleport, whatever the clock).
+        let kmh = |r: usize| crate::slowmo::scaled_kmh(dot(&d, &m.rows[r]) * per_s * 3.6, factor);
         let raw = [kmh(0), kmh(1), kmh(2)];
         if norm(&d) * per_s * 3.6 > SPEED_JUMP_KMH || raw.iter().any(|v| !v.is_finite()) {
             return restart(self);
@@ -1400,7 +1426,8 @@ pub(crate) fn ms() -> u64 {
 }
 
 /// The longitudinal speed (km/h, + forward, - backward) and acceleration (km/h per s) of the vehicle the wheel
-/// drives, from its entity matrix (sampled every 16 ms while driving, lightly smoothed): `None` when not driving,
+/// drives, from its entity matrix (sampled every 16 ms while driving, lightly smoothed; in the game's slow motion
+/// divided by its time scale, so in game time, clamped to ±400 km/h): `None` when not driving,
 /// the matrix is not plausible, or the sample is stale. Cheap: from any thread.
 pub fn vehicle_motion() -> Option<(f32, f32)> {
     let veh = wheel_vehicle();
@@ -1427,7 +1454,7 @@ struct SpeedNews {
 
 /// From the poller: samples the wheel vehicle's matrix, publishes its forward speed, logs what it finds.
 #[cfg(windows)]
-fn sample_speed(track: &mut SpeedTrack, news: &mut SpeedNews) {
+fn sample_speed(track: &mut SpeedTrack, news: &mut SpeedNews, factor: f32) {
     let veh = wheel_vehicle();
     let m = if veh == 0 {
         None
@@ -1445,7 +1472,7 @@ fn sample_speed(track: &mut SpeedTrack, news: &mut SpeedNews) {
     if veh != news.veh {
         *news = SpeedNews { veh, ..SpeedNews::default() };
     }
-    let speeds = track.sample(veh, m, now);
+    let speeds = track.sample_scaled(veh, m, now, factor);
     // Published only from a new frame: held or waiting readings do not keep it fresh.
     if let (Some(v), true) = (speeds, track.fresh) {
         SPEED_KMH.store(u64::from(v[1].to_bits()), Release);

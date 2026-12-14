@@ -34,7 +34,7 @@ pub(crate) const HOLD_MS: u64 = 400;
 pub(crate) const CANCEL_MS: u64 = 150;
 /// The scaled speed is clamped to this (km/h, either way).
 pub(crate) const MAX_KMH: f32 = 400.0;
-/// At most one entry line this often (ms); an exit line only follows an entry line that was told.
+/// An entry line at least this long (ms) after the last line told; an exit line only follows an entry line told.
 const LINE_GAP_MS: u64 = 1000;
 
 /// The scale from the values read (None: a read failed): the smallest valid one, an out-of-range value counting as
@@ -89,8 +89,8 @@ pub(crate) struct SlowGate {
     hold_until: Option<u64>,
     /// The last jolt let through.
     last_jolt: Option<u64>,
-    /// The last entry line told, and whether this slow motion's entry was told.
-    entry_line_at: Option<u64>,
+    /// When the last line was told, and whether this slow motion's entry was told.
+    line_at: Option<u64>,
     told: bool,
 }
 
@@ -145,15 +145,16 @@ impl SlowGate {
         self.slow
     }
 
-    /// The log line for `edge` at `now_ms`: an entry at most once a second, its exit only if the entry was told.
+    /// The log line for `edge` at `now_ms`: an entry not within a second of the last line (a flicker), its exit only
+    /// if the entry was told.
     pub(crate) fn line(&mut self, edge: &Edge, now_ms: u64) -> Option<String> {
         match *edge {
             Edge::Entered { scale, cancel } => {
-                self.told = self.entry_line_at.is_none_or(|t| now_ms.saturating_sub(t) >= LINE_GAP_MS);
+                self.told = self.line_at.is_none_or(|t| now_ms.saturating_sub(t) >= LINE_GAP_MS);
                 if !self.told {
                     return None;
                 }
-                self.entry_line_at = Some(now_ms);
+                self.line_at = Some(now_ms);
                 let mut line = format!("time scale: {scale:.2} (slow motion): impacts muted, speeds scaled");
                 if cancel {
                     line.push_str(" (the jolt just before it cancelled)");
@@ -161,7 +162,11 @@ impl SlowGate {
                 Some(line)
             }
             Edge::Exited { scale, after_ms } => {
-                std::mem::take(&mut self.told).then(|| format!("time scale: back to {scale:.2} after {after_ms} ms"))
+                if !std::mem::take(&mut self.told) {
+                    return None;
+                }
+                self.line_at = Some(now_ms);
+                Some(format!("time scale: back to {scale:.2} after {after_ms} ms"))
             }
         }
     }

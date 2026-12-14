@@ -631,7 +631,8 @@ pub fn run(dir: &Path) {
                     }
                 }
             }
-            if !impacts_on {
+            // A jolt the game crate retracted (a slow motion began right after it: the slowdown, not a hit): stopped.
+            if !impacts_on || (jolt.is_some() && game::retracted_jolt() == jolt_seq) {
                 jolt = None;
             }
             // Driving with no gearbox state (electric car, gearbox not acquired yet): the spring and damper as at

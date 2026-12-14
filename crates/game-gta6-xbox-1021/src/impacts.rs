@@ -77,8 +77,12 @@ impl ImpactFeed {
         thresholds: impl Into<Thresholds>,
         gate: &mut SlowGate,
     ) -> Option<Jolt> {
-        let _ = gate;
-        self.poll(veh, read, now_ms, thresholds)
+        let j = self.poll(veh, read, now_ms, thresholds)?;
+        if gate.muted(now_ms) {
+            return None;
+        }
+        gate.note_jolt(now_ms);
+        Some(j)
     }
 }
 
@@ -185,6 +189,9 @@ fn read_words() -> Option<(u64, u64, u64, u64, u64)> {
 /// vehicle. Cheap: from any thread. The caller plays a jolt once per new number.
 pub fn latest_jolt() -> Option<(u64, Jolt, u64)> {
     let (n, a, b, at, veh) = read_words()?;
+    if n == retracted_jolt() {
+        return None;
+    }
     let cur = crate::player::wheel_vehicle();
     if cur == 0 || veh != cur {
         return None;
@@ -195,12 +202,16 @@ pub fn latest_jolt() -> Option<(u64, Jolt, u64)> {
 /// The number of the last jolt retracted (0: none). A caller playing that jolt stops it; [`latest_jolt`] no longer
 /// gives it. Cheap: from any thread.
 pub fn retracted_jolt() -> u64 {
-    0
+    RETRACTED.load(Acquire)
 }
 
 /// From the speed thread (the only writer): the last jolt published is retracted (a slow motion began right after
 /// it).
-pub(crate) fn retract() {}
+pub(crate) fn retract() {
+    if let Some((n, ..)) = read_words() {
+        RETRACTED.store(n, Release);
+    }
+}
 
 /// The only writer (the speed thread): the sequence goes odd, the words are written, then it goes even.
 fn publish(veh: u64, j: &Jolt, now_ms: u64) {
@@ -218,9 +229,10 @@ fn publish(veh: u64, j: &Jolt, now_ms: u64) {
     JOLT_SEQ.store(odd.wrapping_add(1), Release);
 }
 
-/// From the speed thread, every [`IMPACT_POLL_MS`] while impacts are on and the wheel drives: one poll.
+/// From the speed thread, every [`IMPACT_POLL_MS`] while impacts are on and the wheel drives: one poll, behind the
+/// slow-motion gate.
 #[cfg(windows)]
-pub(crate) fn sample(feed: &mut ImpactFeed) {
+pub(crate) fn sample(feed: &mut ImpactFeed, gate: &mut SlowGate) {
     let veh = crate::player::wheel_vehicle();
     let read = if veh == 0 {
         Stable::Read(None)
@@ -229,7 +241,7 @@ pub(crate) fn sample(feed: &mut ImpactFeed) {
     };
     let now = crate::player::ms();
     let thr = thresholds();
-    if let Some(j) = feed.poll(veh, read, now, thr) {
+    if let Some(j) = feed.poll_gated(veh, read, now, thr, gate) {
         publish(veh, &j, now);
         if let Some(line) = feed.log.line(&j, now, thr) {
             wheel_core::log::line(line);
