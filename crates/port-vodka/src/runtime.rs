@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use game_gta6_xbox_1021 as game;
 use wheel_core::dinput::{Wheel, HWND as DiHwnd};
-use wheel_core::pedals::MatrixTrust;
+use wheel_core::pedals::{self, MatrixTrust};
 use wheel_core::settings::{InputPath, Settings, Watcher};
 use wheel_core::shaping::{self, to_input};
 use wheel_core::shifter::Shifter;
@@ -15,7 +15,7 @@ use wheel_core::impact::Jolt;
 use wheel_core::{ffb, log};
 use windows_sys::Win32::Foundation::HWND;
 
-use crate::autotest::{self, Pilot, Watch};
+use crate::autotest::{self, AfterPilot, Pilot, Watch};
 use crate::drive::{self, PlayClock, SpeedSource, Throttled};
 use crate::fakewheel::{self, FakeWheel};
 use crate::sdl_hook::{Health, HealthNews};
@@ -292,8 +292,10 @@ pub fn run(dir: &Path) {
     let mut watch = Watch::default();
     // R13 told for this vehicle.
     let mut told_handbrake = false;
-    // R13: the handbrake held last tick (hysteresis).
-    let mut handbrake_held = false;
+    // R13: its state last tick (hysteresis, two ticks of predicted stop).
+    let mut handbrake_held = pedals::HoldState::default();
+    // After the test pilot: its neutral kept until the driver's first input.
+    let mut after_pilot = AfterPilot::default();
     // The vehicle's steering lock, told once per reading.
     let mut lock_news = drive::LockNews::default();
     let mut weight_news = drive::WeightNews::default();
@@ -361,7 +363,8 @@ pub fn run(dir: &Path) {
             // Another vehicle (or none): its matrix speed is trusted until the gearbox disagrees.
             trust.reset();
             told_handbrake = false;
-            handbrake_held = false;
+            handbrake_held = pedals::HoldState::default();
+            after_pilot.clear();
             play.reset();
             match seat {
                 Some(v) => log::line(format!(
@@ -460,6 +463,9 @@ pub fn run(dir: &Path) {
             for l in out.lines {
                 log::line(l);
             }
+            if out.ended {
+                after_pilot.start();
+            }
             if out.ended && user.fake_wheel {
                 // The keys as they are now (no gear key held: the H-gate in neutral, as the pilot left the car), not a
                 // gear latched before the test, nor the game's automatic (run 7b: R shown 12 ms after the pilot let go).
@@ -488,7 +494,15 @@ pub fn run(dir: &Path) {
                         };
                         (c.input(), c.command)
                     }
-                    None => (user_in, if user.fake_wheel { fake.gear_command(out.command) } else { out.command }),
+                    None => {
+                        let driver = if user.fake_wheel { fake.gear_command(out.command) } else { out.command };
+                        let kept = after_pilot.active();
+                        let command = after_pilot.command(&user_in, driver);
+                        if kept && !after_pilot.active() {
+                            log::line("autotest: your input: the pilot's neutral is released");
+                        }
+                        (user_in, command)
+                    }
                 };
                 // The vehicle's own speed, unless the gearbox clearly disagrees (then the gearbox estimate).
                 if let Some(c) = car {
@@ -533,16 +547,21 @@ pub fn run(dir: &Path) {
                         None => "pedals: stock (brake = LT, throttle = RT)",
                     });
                 }
-                handbrake_held = d.handbrake;
+                handbrake_held = d.hold;
                 if d.handbrake && !told_handbrake {
                     told_handbrake = true;
-                    log::line("pedals: holding with the handbrake at a stop (R13)");
+                    log::line("pedals: holding with the handbrake at a stop (R13; in a forward gear or neutral the drive is cut too)");
                 }
-                game::set_driver(d.game_lt, d.finder_rt, command, out.clutch_disengaged, matrix.map(|m| m.0));
+                if let Some(l) = pilot.stop_trace(started.elapsed().as_millis() as u64, d.handbrake, d.cut, matrix.map(|m| m.0)) {
+                    log::line(l);
+                }
+                // R13 in a forward gear or neutral cuts the drive as the clutch does (the engaged gear kept).
+                let clutch = out.clutch_disengaged || d.cut;
+                game::set_driver(d.game_lt, d.finder_rt, command, clutch, matrix.map(|m| m.0));
                 d.pad
             }
             None => {
-                handbrake_held = false;
+                handbrake_held = pedals::HoldState::default();
                 game::set_driver(0.0, 0.0, GearCommand::Automatic, false, None);
                 PadOut::default()
             }

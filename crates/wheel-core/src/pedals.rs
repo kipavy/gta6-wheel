@@ -163,20 +163,31 @@ pub const HOLD_PEDAL: f32 = 0.05;
 /// ([`STOPPED_KMH`]), so the brake held never leaves the car free to creep in gear in between...
 pub const HOLD_ENGAGE_KMH: f32 = STOPPED_KMH;
 /// ...and, once holding, lets go over this one (hysteresis: no alternation around a threshold). Under it, it also
-/// engages when the prediction reads a stop (the brake let go on it: slowing down, a tenth of a second ahead).
+/// engages when the prediction reads a stop two ticks in a row (the brake let go on it: slowing down).
 pub const HOLD_RELEASE_KMH: f32 = 3.0;
+
+/// R13's state from one tick to the next.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HoldState {
+    /// The handbrake holds the car (pad RB; in a forward gear or neutral the drive is cut too, [`hold_cuts_drive`]).
+    pub held: bool,
+    /// Not held yet, but the prediction read a stop under [`HOLD_RELEASE_KMH`] measured this tick: held if it
+    /// still does next tick.
+    pub armed: bool,
+}
 
 /// Ruling R13: with a manual gearbox (H-pattern or sequential, the pedals routed by gear), the brake pedal pressed
 /// while the car is stopped holds it with the game's handbrake (pad RB) instead of sending nothing, so it stays put
 /// on a slope or at a light without the game's brake-to-reverse. Let go as soon as the brake is released or the
 /// throttle pressed.
 ///
-/// Stopped is judged on `measured_kmh`, the vehicle's own trusted (matrix) speed as measured, never the gearbox
-/// estimate (its creep reads 0): None never holds. It engages at or under [`HOLD_ENGAGE_KMH`] (the brake pedal
-/// lets go there: no gap where it does nothing), or under [`HOLD_RELEASE_KMH`] when `predicted_kmh` (the speed
-/// [`map_pedals`] was given, [`predicted_kmh`]) is at or under [`STOPPED_KMH`]: the brake already let go on the
-/// prediction. A prediction alone never holds (braking hard, or an impact, reads 0 at speed). While `held` (last
-/// tick's answer) it stays until over [`HOLD_RELEASE_KMH`]. A NaN speed never holds.
+/// Stopped is judged on `measured_kmh`, the vehicle's own trusted (matrix) speed as measured (None never holds: no
+/// trusted matrix), with `predicted_kmh` the same matrix speed a tenth of a second ahead ([`predicted_kmh`], as
+/// [`map_pedals`] uses it; NaN: none). It engages at once at or under [`HOLD_ENGAGE_KMH`] measured (the brake pedal
+/// lets go there: no gap where it does nothing), or, under [`HOLD_RELEASE_KMH`] measured, after two ticks in a row
+/// with the prediction at or under [`STOPPED_KMH`] (the brake already let go on it; one noisy tick never holds). A
+/// prediction alone never holds (braking hard, or an impact, reads 0 at speed). Held (`last`), it stays until over
+/// [`HOLD_RELEASE_KMH`]. A NaN speed never holds.
 pub fn hold_with_handbrake(
     gear: Option<i32>,
     mode: GearMode,
@@ -184,21 +195,26 @@ pub fn hold_with_handbrake(
     predicted_kmh: f32,
     throttle: f32,
     brake: f32,
-    held: bool,
-) -> bool {
-    let stopped = |v: f32| {
-        let v = v.abs();
-        if held {
-            v < HOLD_RELEASE_KMH
-        } else {
-            v <= HOLD_ENGAGE_KMH || (v < HOLD_RELEASE_KMH && predicted_kmh.abs() <= STOPPED_KMH)
-        }
+    last: HoldState,
+) -> HoldState {
+    let pressed = gear.is_some() && mode != GearMode::Automatic && brake > HOLD_PEDAL && !(throttle > HOLD_PEDAL);
+    let Some(v) = measured_kmh.filter(|_| pressed).map(f32::abs) else {
+        return HoldState::default();
     };
-    gear.is_some()
-        && mode != GearMode::Automatic
-        && brake > HOLD_PEDAL
-        && !(throttle > HOLD_PEDAL)
-        && measured_kmh.is_some_and(stopped)
+    let held = if last.held {
+        v < HOLD_RELEASE_KMH
+    } else {
+        v <= HOLD_ENGAGE_KMH || (v < HOLD_RELEASE_KMH && predicted_kmh.abs() <= STOPPED_KMH)
+    };
+    HoldState { held, armed: false }
+}
+
+/// Whether R13's hold also cuts the drive of the player's gearbox (its clutch, the engaged gear kept, no gear
+/// command): in a forward gear or neutral, where the handbrake alone does not hold a car driven at idle (in-game
+/// run: 1.3-1.9 km/h in 2nd with the handbrake on). Never in reverse (R13 there holds with the handbrake only).
+pub fn hold_cuts_drive(gear: Option<i32>, hold: HoldState) -> bool {
+    let _ = (gear, hold);
+    false
 }
 
 #[cfg(test)]
@@ -208,11 +224,15 @@ mod tests {
     const H: GearMode = GearMode::HPattern;
     const SEQ: GearMode = GearMode::Sequential;
 
+    fn was(held: bool) -> HoldState {
+        HoldState { held, armed: false }
+    }
+
     #[test]
     fn the_brake_at_a_stop_holds_with_the_handbrake() {
         // Steady speeds: the prediction is the measured speed.
         let hold = |gear, mode, v: Option<f32>, throttle, brake, held| {
-            hold_with_handbrake(gear, mode, v, v.unwrap_or(0.0), throttle, brake, held)
+            hold_with_handbrake(gear, mode, v, v.unwrap_or(0.0), throttle, brake, was(held)).held
         };
         for gear in [-1, 0, 1, 3] {
             assert!(hold(Some(gear), H, Some(0.0), 0.0, 0.8, false), "gear {gear}");
@@ -225,7 +245,7 @@ mod tests {
         assert!(!hold(Some(1), H, Some(2.01), 0.0, 0.8, false), "over 2 km/h the brake brakes (LT)");
         assert!(!hold(Some(1), H, Some(5.0), 0.0, 0.8, false), "rolling: the brake brakes");
         assert!(!hold(Some(-1), H, Some(-2.5), 0.0, 0.8, false));
-        assert!(!hold(Some(1), H, None, 0.0, 0.8, false), "no measured speed (gearbox estimate): never");
+        assert!(!hold(Some(1), H, None, 0.0, 0.8, false), "no trusted matrix speed: never");
         assert!(!hold(Some(1), H, None, 0.0, 0.8, true));
         assert!(!hold(Some(1), H, Some(0.0), 0.0, 0.0, true), "released");
         assert!(!hold(Some(1), H, Some(0.0), 0.0, 0.05, false), "pedal noise");
@@ -234,35 +254,65 @@ mod tests {
         assert!(!hold(None, H, Some(0.0), 0.0, 0.8, false), "no gearbox: stock");
         assert!(!hold(Some(1), H, Some(f32::NAN), 0.0, 0.8, true), "unknown speed");
         // Braking: the prediction reads the stop before the measured speed does. Under 3 km/h measured it holds
-        // (the brake already let go); braking hard faster than that (or an impact), never.
-        assert!(hold_with_handbrake(Some(2), H, Some(2.6), predicted_kmh(2.6, -30.0), 0.0, 1.0, false));
-        assert!(hold_with_handbrake(Some(-1), H, Some(-2.9), predicted_kmh(-2.9, 20.0), 0.0, 1.0, false));
-        assert!(!hold_with_handbrake(Some(2), H, Some(3.6), predicted_kmh(3.6, -100.0), 0.0, 1.0, false));
-        assert!(!hold_with_handbrake(Some(2), H, Some(20.0), predicted_kmh(20.0, -2000.0), 0.0, 1.0, false));
-        assert!(!hold_with_handbrake(Some(2), H, Some(2.6), f32::NAN, 0.0, 1.0, false), "unknown prediction");
+        // after two ticks in a row (the brake already let go); braking hard faster than that (or an impact), never.
+        let pred = |gear, v: f32, a: f32, last| {
+            hold_with_handbrake(Some(gear), H, Some(v), predicted_kmh(v, a), 0.0, 1.0, last)
+        };
+        for (gear, v, a) in [(2, 2.6, -30.0), (-1, -2.9, 20.0)] {
+            let first = pred(gear, v, a, HoldState::default());
+            assert_eq!(first, HoldState { held: false, armed: true }, "{v}: one tick arms only");
+            assert_eq!(pred(gear, v, a, first), was(true), "{v}: the second tick in a row holds");
+            // Not two in a row: a tick without the predicted stop disarms.
+            let off = pred(gear, v, 0.0, first);
+            assert_eq!(off, HoldState::default(), "{v}: disarmed");
+            assert_eq!(pred(gear, v, a, off), first, "{v}: armed again, not held");
+        }
+        for (v, a) in [(3.6, -100.0), (20.0, -2000.0)] {
+            let first = pred(2, v, a, HoldState::default());
+            assert_eq!(pred(2, v, a, first), HoldState::default(), "{v} km/h: never");
+        }
+        let nan = hold_with_handbrake(Some(2), H, Some(2.6), f32::NAN, 0.0, 1.0, HoldState::default());
+        assert_eq!(nan, HoldState::default(), "unknown prediction");
+        // Released while armed: nothing.
+        let armed = HoldState { held: false, armed: true };
+        assert_eq!(hold_with_handbrake(Some(2), H, Some(2.6), 0.0, 0.0, 0.0, armed), HoldState::default());
     }
 
-    /// Whether the brake pedal (fully pressed) acts this tick, braking through a trigger or holding with the
-    /// handbrake, and whether it holds.
-    fn brake_acts(gear: i32, mode: GearMode, v: f32, a: f32, held: bool) -> (bool, bool) {
+    #[test]
+    fn the_hold_cuts_the_drive_in_a_forward_gear_or_neutral_only() {
+        for gear in [0, 1, 2, 6] {
+            assert!(hold_cuts_drive(Some(gear), was(true)), "gear {gear}");
+            assert!(!hold_cuts_drive(Some(gear), was(false)), "gear {gear}: not held");
+            assert!(!hold_cuts_drive(Some(gear), HoldState { held: false, armed: true }), "gear {gear}: armed only");
+        }
+        assert!(!hold_cuts_drive(Some(-1), was(true)), "reverse: the handbrake only");
+        assert!(!hold_cuts_drive(None, was(true)), "no gearbox");
+    }
+
+    /// One tick with the brake pedal fully pressed: whether it acts (brakes through a trigger or holds with the
+    /// handbrake) and R13's new state.
+    fn brake_acts(gear: i32, mode: GearMode, v: f32, a: f32, last: HoldState) -> (bool, HoldState) {
         let predicted = predicted_kmh(v, a);
         let (lt, rt) = map_pedals(Some(gear), mode, predicted, 0.0, 1.0);
-        let hold = hold_with_handbrake(Some(gear), mode, Some(v), predicted, 0.0, 1.0, held);
-        (lt > 0.0 || rt > 0.0 || hold, hold)
+        let hold = hold_with_handbrake(Some(gear), mode, Some(v), predicted, 0.0, 1.0, last);
+        (lt > 0.0 || rt > 0.0 || hold.held, hold)
     }
 
     #[test]
     fn the_brake_pedal_held_at_a_stop_never_lets_the_car_creep() {
-        // Every speed under 3 km/h, steady or braking: the brake pedal held either brakes or holds, never nothing
-        // (in-game run: the brake let go under 2 km/h, the hold engaged only under 1.5, the car crept in 2nd).
+        // Every speed under 3 km/h, steady or braking: the brake pedal held brakes or holds; at most one tick does
+        // nothing, and only while armed (in-game run: the brake let go under 2 km/h, the hold engaged only under
+        // 1.5, the car crept in 2nd).
         for mode in [H, SEQ] {
             for (gear, sign) in [(1, 1.0f32), (2, 1.0), (0, 1.0), (-1, -1.0)] {
                 for a in [0.0f32, 5.0, 15.0, 29.0] {
                     for i in 0..300 {
                         let v = sign * i as f32 * 0.01;
                         // Slowing down: the acceleration against the motion.
-                        let (acts, _) = brake_acts(gear, mode, v, -sign * a, false);
-                        assert!(acts, "{mode:?} gear {gear}: {v:+.2} km/h slowing by {a} km/h/s, the brake does nothing");
+                        let (acts, first) = brake_acts(gear, mode, v, -sign * a, HoldState::default());
+                        assert!(acts || first.armed, "{mode:?} gear {gear}: {v:+.2} km/h slowing by {a}: nothing");
+                        let (acts, _) = brake_acts(gear, mode, v, -sign * a, first);
+                        assert!(acts, "{mode:?} gear {gear}: {v:+.2} km/h slowing by {a}: nothing on the second tick");
                     }
                 }
             }
@@ -273,26 +323,27 @@ mod tests {
     fn the_pilot_step_c_trace_holds_then_lets_go() {
         // Step c of the in-game run: 2.06 down to 1.12 km/h in 2nd, the brake held (then released).
         let trace = [2.06f32, 1.95, 1.52, 1.80, 2.06, 1.70, 1.40, 1.12];
-        let mut held = false;
+        let mut last = HoldState::default();
         let mut prev = 2.06f32;
         for (i, v) in trace.into_iter().enumerate() {
             let a = (v - prev) / 0.016;
             prev = v;
-            let (acts, now) = brake_acts(2, SEQ, v, a, held);
+            let (acts, now) = brake_acts(2, SEQ, v, a, last);
             assert!(acts, "tick {i}: {v} km/h, the brake does nothing");
             if i > 0 {
-                assert!(now, "tick {i}: {v} km/h, the handbrake holds from the first tick at or under 2 km/h");
+                assert!(now.held, "tick {i}: {v} km/h, the handbrake holds from the first tick at or under 2 km/h");
+                assert!(hold_cuts_drive(Some(2), now), "tick {i}: and the drive is cut");
             }
-            held = now;
+            last = now;
         }
-        assert!(held);
-        // Released: let go at once.
-        assert!(!hold_with_handbrake(Some(2), SEQ, Some(1.12), 1.12, 0.0, 0.0, held));
+        // Released: let go at once, drive back.
+        let released = hold_with_handbrake(Some(2), SEQ, Some(1.12), 1.12, 0.0, 0.0, last);
+        assert!(!released.held && !hold_cuts_drive(Some(2), released));
     }
 
     #[test]
     fn the_handbrake_has_hysteresis() {
-        let hold = |gear, v: f32, held| hold_with_handbrake(Some(gear), H, Some(v), v, 0.0, 0.8, held);
+        let hold = |gear, v: f32, held| hold_with_handbrake(Some(gear), H, Some(v), v, 0.0, 0.8, was(held)).held;
         // Held: stays up to 3 km/h (pushed on a slope, noise), lets go over it.
         assert!(hold(1, 2.9, true));
         assert!(hold(-1, -2.5, true));

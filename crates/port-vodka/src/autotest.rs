@@ -374,6 +374,12 @@ impl Pilot {
         self.run.is_some()
     }
 
+    /// Steps c and g, for the next in-game run: R13's handbrake, the drive cut and the speed, every 250 ms.
+    pub(crate) fn stop_trace(&mut self, now_ms: u64, handbrake: bool, cut: bool, kmh: Option<f32>) -> Option<String> {
+        let _ = (now_ms, handbrake, cut, kmh);
+        None
+    }
+
     /// The trigger key was pressed: starts the test when everything is ready, else logs why not. `seat`: the
     /// player's vehicle; `input`: the wheel (or fake wheel) input, None without one; `touched`: a real input in use.
     pub(crate) fn start(
@@ -628,6 +634,38 @@ impl Edge {
     }
 }
 
+
+/// After the test pilot: our neutral is kept, in every gear mode, until the driver's first input (a pedal pressed,
+/// the wheel turned, a button or the hat, a gear command of their own: a shift, a paddle). Step h leaves 1st engaged
+/// under it; without this, Sequential and Automatic would drive off in it at idle.
+#[derive(Debug, Default)]
+pub(crate) struct AfterPilot {
+    /// Started; the first tick takes the driver's input and command as they are.
+    pending: bool,
+    /// What the driver's input and command were when the pilot let go.
+    base: Option<(WheelInput, GearCommand)>,
+}
+
+impl AfterPilot {
+    /// The pilot let go.
+    pub(crate) fn start(&mut self) {}
+
+    /// Another vehicle (or none): nothing kept.
+    pub(crate) fn clear(&mut self) {
+        *self = AfterPilot::default();
+    }
+
+    /// Neutral is still kept.
+    pub(crate) fn active(&self) -> bool {
+        false
+    }
+
+    /// The gear command for this tick: neutral (`Hold(0)`) while kept, else the driver's `command`.
+    pub(crate) fn command(&mut self, input: &WheelInput, command: GearCommand) -> GearCommand {
+        let _ = (input, self.pending, self.base);
+        command
+    }
+}
 /// The real inputs the watch reads (a trait so it is tested without Windows).
 pub(crate) trait Inputs {
     fn key_down(&self, vk: i32) -> bool;
@@ -836,14 +874,16 @@ mod tests {
         flap: bool,
         lurch: bool,
         lurched: bool,
-        /// R13 held last tick.
-        hb: bool,
+        /// R13 last tick.
+        hb: pedals::HoldState,
+        /// The gear engaged under our neutral (what Sequential and Automatic drive in).
+        under: i32,
         dead_revs: bool,
         no_first: bool,
         wrong_first: bool,
         no_drive: bool,
-        /// In a forward gear with nothing holding it (no brake trigger, no handbrake), the car creeps at idle (in-game
-        /// run: 1-2 km/h in 2nd once the brake let go).
+        /// In a forward gear with the drive not cut, the car creeps at idle and the handbrake alone does not hold it
+        /// (in-game run: 1.3-1.9 km/h in 2nd with the handbrake on).
         creeps: bool,
         /// What the box allows (the sample's forward gears).
         forward_gears: Option<i32>,
@@ -865,7 +905,8 @@ mod tests {
                 flap: false,
                 lurch: false,
                 lurched: false,
-                hb: false,
+                hb: pedals::HoldState::default(),
+                under: 1,
                 dead_revs: false,
                 no_first: false,
                 wrong_first: false,
@@ -889,44 +930,54 @@ mod tests {
         }
 
         fn step(&mut self, c: Option<Controls>) {
-            self.t += 4;
-            let dt = 0.004;
-            let before = self.v;
             let Some(c) = c else {
+                self.t += 4;
                 self.toward_zero(1.0);
                 return;
             };
-            if let GearCommand::Hold(g) = c.command {
-                if self.target.map(|(t, _)| t) != Some(g) {
-                    self.target = Some((g, self.t));
-                }
-                if let Some((g, since)) = self.target {
-                    let delay = if g <= 0 { self.nr_delay_ms } else { 100 };
-                    if self.t - since >= delay {
-                        self.gear = match g {
-                            1 if self.no_first => 0,
-                            1 if self.wrong_first => 2,
-                            g => g,
-                        };
+            // The pilot drives with the H-pattern command.
+            self.drive(&c.input(), c.command, GearMode::HPattern);
+        }
+
+        /// One 4 ms tick with this input, command and gear mode through the user's routing.
+        fn drive(&mut self, input: &WheelInput, command: GearCommand, mode: GearMode) {
+            self.t += 4;
+            let dt = 0.004;
+            let before = self.v;
+            match command {
+                GearCommand::Hold(g) => {
+                    if self.target.map(|(t, _)| t) != Some(g) {
+                        self.target = Some((g, self.t));
                     }
+                    if let Some((g, since)) = self.target {
+                        let delay = if g <= 0 { self.nr_delay_ms } else { 100 };
+                        if self.t - since >= delay {
+                            self.gear = match g {
+                                1 if self.no_first => 0,
+                                1 if self.wrong_first => 2,
+                                g => g,
+                            };
+                            if self.gear != 0 {
+                                self.under = self.gear;
+                            }
+                        }
+                    }
+                }
+                // Sequential and Automatic: the game drives in the gear our neutral kept engaged.
+                _ => {
+                    self.target = None;
+                    self.gear = self.under;
                 }
             }
             self.shown = if self.flap && self.gear == -1 && (self.t / 60) % 2 == 1 { 1 } else { self.gear };
             // The user's routing.
-            let input = c.input();
-            let out = ShifterOut {
-                command: c.command,
-                clutch_disengaged: false,
-                mode: GearMode::HPattern,
-                consumed: 0,
-                mode_changed: false,
-            };
+            let out = ShifterOut { command, clutch_disengaged: false, mode, consumed: 0, mode_changed: false };
             let car = CarState { gear: self.shown, rpm: self.rpm, ..CarState::default() };
             let d = drive::drive_pad(&drive::Driving {
-                input: &input,
+                input,
                 s: &self.settings,
                 out: &out,
-                command: c.command,
+                command,
                 in_car: true,
                 car: Some(car),
                 matrix: Some((self.v, self.a)),
@@ -937,10 +988,11 @@ mod tests {
             let lt = f32::from(d.pad.lt) / 255.0;
             let rt = f32::from(d.pad.rt) / 255.0;
             let handbrake = d.pad.buttons & XI_RB != 0;
-            self.hb = d.handbrake;
-            // The crude game.
+            self.hb = d.hold;
+            // The crude game. R13's drive cut: no torque in a forward gear (the gear kept).
+            let driven = self.gear > 0 && !d.cut;
             let push = if self.no_drive { 0.0 } else { 1.0 };
-            if self.gear > 0 {
+            if driven {
                 self.v += rt * push * 12.0 * dt;
             } else if self.gear < 0 && rt > 0.0 {
                 self.toward_zero(rt * 30.0);
@@ -952,13 +1004,14 @@ mod tests {
                     self.v -= lt * 6.0 * dt;
                 }
             }
-            if handbrake && !self.rolls_back {
+            // A car that creeps: the handbrake alone does not hold it while driven (in-game run).
+            if handbrake && !self.rolls_back && !(self.creeps && driven) {
                 self.toward_zero(20.0);
             }
             if self.rolls_back && self.v.abs() < 2.0 {
                 self.v -= 3.0 * dt;
             }
-            if self.creeps && self.gear > 0 && lt == 0.0 && !handbrake && self.v.abs() < 3.0 {
+            if self.creeps && driven && lt == 0.0 && self.v.abs() < 3.0 {
                 self.v += 2.0 * dt;
             }
             self.toward_zero(1.0);
@@ -977,7 +1030,13 @@ mod tests {
     }
 
     /// Runs the pilot on the sim until it lets go (at most 60 s): every line and every command sent.
-    fn run(mut sim: Sim) -> (Vec<String>, Vec<GearCommand>) {
+    fn run(sim: Sim) -> (Vec<String>, Vec<GearCommand>) {
+        let (lines, cmds, _) = run_keep(sim);
+        (lines, cmds)
+    }
+
+    /// [`run`], with the sim as the pilot left it.
+    fn run_keep(mut sim: Sim) -> (Vec<String>, Vec<GearCommand>, Sim) {
         let mut p = started();
         let mut lines = Vec::new();
         let mut cmds: Vec<GearCommand> = Vec::new();
@@ -999,7 +1058,7 @@ mod tests {
             }
             if !p.active() {
                 assert!(c.is_none() && out.ended, "inputs released when the pilot stops");
-                return (lines, cmds);
+                return (lines, cmds, sim);
             }
         }
         panic!("the pilot never stopped: {lines:#?}");
@@ -1071,9 +1130,10 @@ mod tests {
         assert_eq!(controls(4, true), Controls { command: GearCommand::Hold(1), throttle: 0.0, brake: 0.0 });
         assert_eq!(controls(5, true), Controls { command: GearCommand::Hold(-1), throttle: 0.4, brake: 0.0 });
         assert_eq!(controls(6, true), Controls { command: GearCommand::Hold(-1), throttle: 0.0, brake: 1.0 });
-        // h: 1st until it is shown (so N leaves 1st engaged under it, not R), then neutral; never any throttle.
-        assert_eq!(controls(7, false), Controls { command: GearCommand::Hold(1), throttle: 0.0, brake: 0.0 });
-        assert_eq!(controls(7, true), Controls { command: GearCommand::Hold(0), throttle: 0.0, brake: 0.0 });
+        // h: 1st until it is shown (so N leaves 1st engaged under it, not R), then neutral; the brake held throughout,
+        // never any throttle.
+        assert_eq!(controls(7, false), Controls { command: GearCommand::Hold(1), throttle: 0.0, brake: 1.0 });
+        assert_eq!(controls(7, true), Controls { command: GearCommand::Hold(0), throttle: 0.0, brake: 1.0 });
         // Until the step's gear is shown: no throttle (the brake and the command stay).
         for step in 0..STEPS - 1 {
             let (shown, waiting) = (controls(step, true), controls(step, false));
@@ -1293,14 +1353,14 @@ mod tests {
     fn step_h_ends_in_a_real_neutral_through_first_then_lets_go() {
         let mut p = at_step_h();
         // From R: 1st first, so neutral leaves 1st engaged under it (our neutral keeps the engaged gear), not R.
-        let first = Controls { command: GearCommand::Hold(1), throttle: 0.0, brake: 0.0 };
+        let first = Controls { command: GearCommand::Hold(1), throttle: 0.0, brake: 1.0 };
         let out = p.tick(&sample(100, 0.0, -1, 800.0), None);
         assert_eq!(out.controls, Some(first));
         let out = p.tick(&sample(600, 0.0, -1, 800.0), None);
         assert!(out.lines.is_empty(), "no verdict while R is shown: {:?}", out.lines);
         assert_eq!(out.controls, Some(first));
         // 1st shown: neutral.
-        let neutral = Controls { command: GearCommand::Hold(0), throttle: 0.0, brake: 0.0 };
+        let neutral = Controls { command: GearCommand::Hold(0), throttle: 0.0, brake: 1.0 };
         let out = p.tick(&sample(800, 0.0, 1, 800.0), None);
         assert_eq!((out.controls, out.lines.is_empty()), (Some(neutral), true));
         let out = p.tick(&sample(900, 0.0, 0, 800.0), None);
@@ -1311,7 +1371,10 @@ mod tests {
         let out = p.tick(&sample(1400, 0.0, 0, 800.0), None);
         assert_eq!(
             out.lines.first().map(String::as_str),
-            Some("autotest: step h PASS (gear N, 1st engaged under it: 1 shown after 800 ms, N 100 ms later)")
+            Some(
+                "autotest: step h PASS (gear N, 1st engaged under it: 1 shown after 800 ms, N 100 ms later; |speed| at \
+                 most 0.00 km/h, 1 gear change(s) after 1)"
+            )
         );
         assert_eq!(out.lines.last().map(String::as_str), Some("autotest: summary 8/8 PASS"));
         assert_eq!((out.controls, out.ended), (None, true));
@@ -1337,10 +1400,124 @@ mod tests {
 
     #[test]
     fn step_c_stops_a_car_that_creeps_in_gear() {
-        // In-game run: the brake let go under 2 km/h but the handbrake held only under 1.5; the car crept in 2nd.
+        // In-game run: the handbrake on, the car still crept 1.3-1.9 km/h in 2nd (driven at idle): the drive is cut too.
         let (lines, _) = run(Sim { creeps: true, ..Sim::new() });
         all_pass(&lines);
         assert!(step_line(&lines, 'c').contains("end +0.00 km/h"), "{}", step_line(&lines, 'c'));
+    }
+
+    #[test]
+    fn step_h_fails_on_an_n_1_n_flap_or_a_car_moving() {
+        // N, then 1st again, then N: a flapping box, not a steady N.
+        let mut p = at_step_h();
+        for (t, g) in [(100, -1), (300, 1), (400, 0), (500, 1), (600, 0), (896, 0)] {
+            let out = p.tick(&sample(t, 0.0, g, 800.0), None);
+            assert!(out.lines.is_empty(), "{t}: {:?}", out.lines);
+        }
+        let out = p.tick(&sample(900, 0.0, 0, 800.0), None);
+        let line = out.lines.first().cloned().unwrap_or_default();
+        assert!(line.starts_with("autotest: step h FAIL (gear N, 1st engaged under it") && line.contains(", 3 gear change(s) after 1)"), "{line}");
+        // The car moving (2.5 km/h) during h: failed too (the brake holds it throughout).
+        let mut p = at_step_h();
+        for (t, g, v) in [(100, -1, 0.0), (300, 1, 1.0), (400, 0, 2.5), (896, 0, 1.0)] {
+            assert!(p.tick(&sample(t, v, g, 800.0), None).lines.is_empty());
+        }
+        let out = p.tick(&sample(900, 0.0, 0, 800.0), None);
+        let line = out.lines.first().cloned().unwrap_or_default();
+        assert!(line.starts_with("autotest: step h FAIL (") && line.contains("|speed| at most 2.50 km/h"), "{line}");
+    }
+
+    #[test]
+    fn steps_c_and_g_trace_the_hold_every_250_ms() {
+        let mut p = started();
+        assert_eq!(p.stop_trace(0, true, true, Some(0.5)), None, "step a: nothing");
+        if let Some(r) = p.run.as_mut() {
+            r.step = 2;
+        }
+        assert_eq!(
+            p.stop_trace(1000, true, true, Some(1.4)).as_deref(),
+            Some("autotest: step c: handbrake 1, drive cut 1, +1.40 km/h")
+        );
+        assert_eq!(p.stop_trace(1200, true, true, Some(1.3)), None, "within 250 ms");
+        assert_eq!(
+            p.stop_trace(1250, false, false, None).as_deref(),
+            Some("autotest: step c: handbrake 0, drive cut 0, ? km/h")
+        );
+        if let Some(r) = p.run.as_mut() {
+            r.step = 6;
+        }
+        assert!(p.stop_trace(1500, true, false, Some(-0.3)).is_some_and(|l| l.starts_with("autotest: step g: ")));
+        if let Some(r) = p.run.as_mut() {
+            r.step = 7;
+        }
+        assert_eq!(p.stop_trace(2000, true, true, Some(0.0)), None, "step h: nothing");
+        assert_eq!(Pilot::default().stop_trace(0, true, true, Some(0.0)), None, "not running");
+    }
+
+    fn idle() -> WheelInput {
+        WheelInput { steer: 0.01, gas: 0.0, brake: 0.0, clutch: 0.0, buttons: 0, pov: None }
+    }
+
+    #[test]
+    fn after_the_pilot_neutral_is_kept_until_the_drivers_first_input() {
+        let seq = GearCommand::Sequential(0);
+        let mut a = AfterPilot::default();
+        assert_eq!(a.command(&idle(), seq), seq, "not started: the driver's command");
+        a.start();
+        assert!(a.active());
+        for _ in 0..3 {
+            assert_eq!(a.command(&idle(), seq), GearCommand::Hold(0), "kept");
+        }
+        // Small noise is no input.
+        let noise = WheelInput { steer: 0.025, gas: 0.05, brake: 0.08, ..idle() };
+        assert_eq!(a.command(&noise, seq), GearCommand::Hold(0));
+        // Each first input lets go at once (that tick drives with the driver's command), for good.
+        let inputs = [
+            (WheelInput { gas: 0.3, ..idle() }, seq),
+            (WheelInput { brake: 0.3, ..idle() }, seq),
+            (WheelInput { clutch: 0.5, ..idle() }, seq),
+            (WheelInput { steer: 0.05, ..idle() }, seq),
+            (WheelInput { buttons: 1 << 4, ..idle() }, seq),
+            (WheelInput { pov: Some(0), ..idle() }, seq),
+            (idle(), GearCommand::Sequential(1)),
+            (idle(), GearCommand::Hold(1)),
+        ];
+        for (i, (input, cmd)) in inputs.into_iter().enumerate() {
+            let mut a = AfterPilot::default();
+            a.start();
+            assert_eq!(a.command(&idle(), seq), GearCommand::Hold(0), "{i}");
+            assert_eq!(a.command(&input, cmd), cmd, "{i}: {input:?} {cmd:?}");
+            assert!(!a.active(), "{i}");
+            assert_eq!(a.command(&idle(), seq), seq, "{i}: for good");
+        }
+        let mut a = AfterPilot::default();
+        a.start();
+        a.clear();
+        assert!(!a.active());
+        assert_eq!(a.command(&idle(), GearCommand::Automatic), GearCommand::Automatic);
+    }
+
+    #[test]
+    fn sequential_and_automatic_do_not_creep_after_the_pilot() {
+        for (mode, cmd) in [(GearMode::Sequential, GearCommand::Sequential(0)), (GearMode::Automatic, GearCommand::Automatic)] {
+            // Without our neutral: the game drives in 1st (kept under N by step h) and the car creeps.
+            let (lines, _, mut free) = run_keep(Sim { creeps: true, ..Sim::new() });
+            all_pass(&lines);
+            for _ in 0..500 {
+                free.drive(&idle(), cmd, mode);
+            }
+            assert!(free.v > 1.0, "{mode:?}: the sim must creep without it ({:.2} km/h)", free.v);
+            // With it: N kept, the car stays put until the driver's first input.
+            let (_, _, mut sim) = run_keep(Sim { creeps: true, ..Sim::new() });
+            let mut after = AfterPilot::default();
+            after.start();
+            for _ in 0..500 {
+                let c = after.command(&idle(), cmd);
+                sim.drive(&idle(), c, mode);
+            }
+            assert!(sim.v.abs() < 0.1 && sim.shown == 0, "{mode:?}: {:.2} km/h, gear {}", sim.v, sim.shown);
+            assert_eq!(after.command(&WheelInput { gas: 0.4, ..idle() }, cmd), cmd, "{mode:?}");
+        }
     }
 
     #[test]

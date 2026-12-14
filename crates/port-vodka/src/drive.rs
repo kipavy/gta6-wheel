@@ -35,8 +35,8 @@ pub(crate) struct Driving<'a> {
     pub car: Option<CarState>,
     /// The vehicle's own speed and acceleration (km/h, km/h per s) when available and trusted.
     pub matrix: Option<(f32, f32)>,
-    /// R13: the handbrake held last tick (hysteresis).
-    pub handbrake_held: bool,
+    /// R13: its state last tick (hysteresis, two ticks of predicted stop).
+    pub handbrake_held: pedals::HoldState,
     /// The vehicle's steering lock and ratio (real wheel, lock known); None: the phase-1 mapping.
     pub steer: Option<VehicleSteer>,
     /// Fake-wheel mode: the real pad (hidden from the game while driving), passed through.
@@ -58,6 +58,11 @@ pub(crate) struct DriveOut {
     pub routing: Option<SpeedSource>,
     /// R13: the brake holds the stopped car with the game's handbrake (pad RB pressed on the virtual pad).
     pub handbrake: bool,
+    /// R13's state, for the next tick.
+    pub hold: pedals::HoldState,
+    /// R13 holds in a forward gear or neutral: the player's gearbox has its drive cut too (as the clutch: the
+    /// engaged gear kept, no gear command), released with the hold.
+    pub cut: bool,
 }
 
 /// The pad's right shoulder: the game's handbrake in a car.
@@ -233,15 +238,22 @@ pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
         }
     }
     // R13: at a stop the brake holds the car with the handbrake (ORed with whatever already presses RB).
-    // Judged on the measured trusted matrix speed (the prediction only under 3 km/h measured, where the brake let go
-    // on it; never the gearbox estimate).
+    // Judged on the trusted matrix speed only, measured and predicted (never the gearbox estimate, nor the forward
+    // estimate replacing a backward spike above).
     let measured = d.matrix.map(|(v, _)| v);
-    let handbrake = routing.is_some()
-        && pedals::hold_with_handbrake(gear, d.out.mode, measured, speed, gas, brake, d.handbrake_held);
+    let predicted = d.matrix.map_or(f32::NAN, |(v, a)| pedals::predicted_kmh(v, a));
+    let hold = if routing.is_some() {
+        pedals::hold_with_handbrake(gear, d.out.mode, measured, predicted, gas, brake, d.handbrake_held)
+    } else {
+        pedals::HoldState::default()
+    };
+    let handbrake = hold.held;
     if handbrake {
         pad.buttons |= XI_RB;
     }
-    DriveOut { pad, game_lt: lt, finder_rt, gear, routing, handbrake }
+    // In a forward gear or neutral the handbrake alone does not hold a car driven at idle: the drive is cut too.
+    let cut = pedals::hold_cuts_drive(gear, hold);
+    DriveOut { pad, game_lt: lt, finder_rt, gear, routing, handbrake, hold, cut }
 }
 
 #[cfg(test)]
@@ -275,7 +287,7 @@ mod tests {
         let s = Settings::default();
         let i = input(gas, brake);
         let out = shifter(mode, command);
-        drive_pad(&Driving { input: &i, s: &s, out: &out, command, in_car: true, car, matrix, handbrake_held: false, steer: None, fake_real: None })
+        drive_pad(&Driving { input: &i, s: &s, out: &out, command, in_car: true, car, matrix, handbrake_held: pedals::HoldState::default(), steer: None, fake_real: None })
     }
 
     #[test]
@@ -320,7 +332,7 @@ mod tests {
             in_car: false,
             car: None,
             matrix: None,
-            handbrake_held: false,
+            handbrake_held: pedals::HoldState::default(),
             steer: None,
             fake_real: None,
         });
@@ -394,11 +406,13 @@ mod tests {
     #[test]
     fn the_brake_at_a_stop_presses_the_handbrake_r13() {
         // Any gear, measured stopped (at or under 2 km/h, where the brake lets go), brake pressed: RB, no trigger.
-        let stops = [(1, (0.0, 0.0)), (2, (1.4, -30.0)), (2, (1.8, 0.0)), (2, (2.6, -30.0)), (0, (-1.0, 0.0))];
+        let stops = [(1, (0.0, 0.0)), (2, (1.4, -30.0)), (2, (1.8, 0.0)), (0, (-1.0, 0.0))];
         for (gear, matrix) in stops.into_iter().chain([(-1, (0.5, 0.0)), (-1, (-2.0, 0.0))]) {
             let d = tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(gear), car(gear), Some(matrix));
             assert!(d.handbrake, "gear {gear} {matrix:?}");
             assert_eq!((d.pad.lt, d.pad.rt, d.pad.buttons & XI_RB), (0, 0, XI_RB), "gear {gear}");
+            // A forward gear or neutral: the drive is cut too (the handbrake alone does not hold a car at idle).
+            assert_eq!(d.cut, gear >= 0, "gear {gear} {matrix:?}");
         }
         let d = tick(0.0, 0.8, GearMode::Sequential, GearCommand::Sequential(0), car(2), Some((0.0, 0.0)));
         assert!(d.handbrake, "sequential too");
@@ -411,6 +425,29 @@ mod tests {
         // The gearbox estimate (no trusted matrix; its creep reads 0): never.
         let d = tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(2), car(2), None);
         assert_eq!((d.routing, d.handbrake), (Some(SpeedSource::Gearbox), false));
+        // Slowing at 2.6 km/h (the prediction reads a stop, the brake let go on it): held on the second tick in a
+        // row only, then the drive cut too.
+        let i = input(0.0, 1.0);
+        let s = Settings::default();
+        let out = shifter(GearMode::HPattern, GearCommand::Hold(2));
+        let slowing = |last| {
+            drive_pad(&Driving {
+                input: &i,
+                s: &s,
+                out: &out,
+                command: GearCommand::Hold(2),
+                in_car: true,
+                car: car(2),
+                matrix: Some((2.6, -30.0)),
+                handbrake_held: last,
+                steer: None,
+                fake_real: None,
+            })
+        };
+        let first = slowing(pedals::HoldState::default());
+        assert_eq!((first.handbrake, first.cut, first.hold.armed), (false, false, true));
+        let second = slowing(first.hold);
+        assert_eq!((second.handbrake, second.cut), (true, true));
         // Rolling, brake released, throttle pressed, automatic, no gearbox, on foot: no handbrake.
         let off = [
             tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(2), car(2), Some((2.1, 0.0))),
@@ -422,6 +459,7 @@ mod tests {
         ];
         for (i, d) in off.iter().enumerate() {
             assert!(!d.handbrake && d.pad.buttons & XI_RB == 0, "case {i}: {d:?}");
+            assert!(!d.cut, "case {i}: no hold, no cut");
         }
         let s = Settings::default();
         let i = input(0.0, 0.8);
@@ -434,7 +472,7 @@ mod tests {
             in_car: false,
             car: car(1),
             matrix: Some((0.0, 0.0)),
-            handbrake_held: false,
+            handbrake_held: pedals::HoldState::default(),
             steer: None,
             fake_real: None,
         });
@@ -449,7 +487,7 @@ mod tests {
             in_car: true,
             car: car(1),
             matrix: Some((0.0, 0.0)),
-            handbrake_held: false,
+            handbrake_held: pedals::HoldState::default(),
             steer: None,
             fake_real: Some(real),
         });
@@ -464,7 +502,7 @@ mod tests {
             in_car: true,
             car: car(1),
             matrix: Some((0.0, 0.0)),
-            handbrake_held: false,
+            handbrake_held: pedals::HoldState::default(),
             steer: None,
             fake_real: Some(PadOut { buttons: XI_RB, ..PadOut::default() }),
         });
@@ -485,7 +523,7 @@ mod tests {
                 in_car: true,
                 car: car(1),
                 matrix: Some((v, 0.0)),
-                handbrake_held: held,
+                handbrake_held: pedals::HoldState { held, armed: false },
                 steer: None,
                 fake_real: None,
             })
@@ -549,7 +587,7 @@ mod tests {
                 in_car: true,
                 car: car(1),
                 matrix: Some((0.0, 0.0)),
-                handbrake_held: false,
+                handbrake_held: pedals::HoldState::default(),
                 steer,
                 fake_real,
             })
@@ -644,7 +682,7 @@ mod tests {
             in_car: true,
             car: car(1),
             matrix: Some((0.0, 0.0)),
-            handbrake_held: false,
+            handbrake_held: pedals::HoldState::default(),
             steer: None,
             fake_real: Some(real),
         });
