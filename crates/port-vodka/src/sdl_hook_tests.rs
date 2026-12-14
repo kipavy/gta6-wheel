@@ -483,6 +483,29 @@ fn health_with_sdl_only_says_no_sdl_after_30_focused_seconds() {
 }
 
 #[test]
+fn the_menu_mask_releases_its_buttons_on_real_pads_even_with_no_wheel_presented() {
+    reset(vec![3]);
+    // A (0), B (1), View (4), Menu (6), LB (9), d-pad up (11).
+    fake(|f| f.buttons = 1 << 0 | 1 << 1 | 1 << 4 | 1 << 6 | 1 << 9 | 1 << 11);
+    let w = bound();
+    // SAFETY: the wrapper's functions, as VODKA calls them.
+    unsafe {
+        let gp = w.open(3);
+        let held = |w: &Wrap| (0..15).filter(|&b| w.button(gp, b)).collect::<Vec<c_int>>();
+        assert_eq!(held(&w), vec![0, 1, 4, 6, 9, 11], "no menu: as SDL reads it");
+        assert_eq!(w.real_buttons(), XI_A | 0x2000 | 0x0020 | XI_MENU | XI_LB | XI_UP);
+        w.set_menu_mask(wheel_core::menu::NAV_BUTTONS);
+        assert!(!w.virtual_open(), "no wheel presented");
+        assert_eq!(held(&w), vec![9], "menu open: only LB reaches the game");
+        assert_eq!(w.real_buttons(), XI_A | 0x2000 | 0x0020 | XI_MENU | XI_LB | XI_UP, "the menu still reads them raw");
+        w.set_menu_mask(0x0020 | XI_MENU);
+        assert_eq!(held(&w), vec![0, 1, 9, 11], "the pad combo under way: View and Menu only");
+        w.set_menu_mask(0);
+        assert_eq!(held(&w), vec![0, 1, 4, 6, 9, 11]);
+    }
+}
+
+#[test]
 fn real_pads_are_never_masked_while_our_pad_cannot_be_in_the_game() {
     // No SDL_malloc (never listed), a partial bind, an SDL id equal to ours: masking asked, real pads untouched.
     for (skip, ids) in [(&[MALLOC][..], vec![3]), (&[RUMBLE][..], vec![3]), (&[][..], vec![3, VIRTUAL_ID])] {

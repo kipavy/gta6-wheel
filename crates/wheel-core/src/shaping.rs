@@ -60,7 +60,7 @@ pub fn to_input(raw: &RawWheel, s: &Settings) -> WheelInput {
     }
 }
 
-fn dpad(pov: Option<u16>) -> u16 {
+pub(crate) fn dpad(pov: Option<u16>) -> u16 {
     let Some(a) = pov else { return 0 };
     if a >= 36000 {
         return 0;
