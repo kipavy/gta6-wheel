@@ -21,7 +21,7 @@
 
 use core::ffi::{c_char, c_int, c_void, CStr};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -80,6 +80,9 @@ type GpaFn = unsafe extern "system" fn(HMODULE, *const u8) -> usize;
 pub(crate) const MASK_DRIVE: u8 = 1;
 /// Mask: the real pads' LB reads 0 (the fake wheel's clutch).
 pub(crate) const MASK_LB: u8 = 2;
+/// Mask: the real pads' left stick Y reads 0 (real wheel: VODKA takes the whole stick pushed furthest, so LY
+/// drift would beat small wheel angles).
+pub(crate) const MASK_LY: u8 = 4;
 
 /// Things seen on VODKA's thread, for the runtime to tell once ([`Wrap::events`]).
 pub(crate) const EV_LISTED: u32 = 1;
@@ -171,7 +174,7 @@ pub(crate) fn pad_from_raw(buttons: u32, axes: [i16; 6]) -> PadOut {
 }
 
 fn masked_axis(mask: u8, axis: c_int) -> bool {
-    mask & MASK_DRIVE != 0 && matches!(axis, 0 | 4 | 5)
+    (mask & MASK_DRIVE != 0 && matches!(axis, 0 | 4 | 5)) || (mask & MASK_LY != 0 && axis == 1)
 }
 
 fn masked_button(mask: u8, button: c_int) -> bool {
@@ -293,6 +296,8 @@ pub(crate) struct Wrap {
     /// `SDL_GetGamepads` calls (VODKA's SDL thread ticking).
     calls: AtomicU64,
     events: AtomicU32,
+    /// VODKA has our pad open (set by `SDL_OpenGamepad` of it, cleared by `SDL_CloseGamepad`).
+    opened: AtomicBool,
     /// Its address is the virtual pad's handle.
     marker: AtomicU8,
 }
@@ -308,6 +313,7 @@ impl Wrap {
             virtual_rumble: Motors::new(),
             calls: AtomicU64::new(0),
             events: AtomicU32::new(0),
+            opened: AtomicBool::new(false),
             marker: AtomicU8::new(0),
         }
     }
@@ -355,10 +361,25 @@ impl Wrap {
         self.pad.store(pad, n);
     }
 
-    /// `drive`: the real pads' LX and triggers read 0; `lb`: their LB too.
-    pub(crate) fn set_mask(&self, drive: bool, lb: bool) {
-        let m = if drive { MASK_DRIVE } else { 0 } | if lb { MASK_LB } else { 0 };
+    /// `drive`: the real pads' LX and triggers read 0; `lb`: their LB too; `ly`: their LY too.
+    pub(crate) fn set_mask(&self, drive: bool, lb: bool, ly: bool) {
+        let m = if drive { MASK_DRIVE } else { 0 } | if lb { MASK_LB } else { 0 } | if ly { MASK_LY } else { 0 };
         self.mask.store(m, Relaxed);
+    }
+
+    /// VODKA has our pad open and the runtime presents it: only then is the wheel in the game.
+    pub(crate) fn virtual_open(&self) -> bool {
+        self.opened.load(Relaxed) && self.present()
+    }
+
+    /// The mask in force: none unless our pad is in the game (a collision, no `SDL_malloc`, a partial bind or
+    /// VODKA's slots all taken never mute the real pads with no wheel to replace them).
+    fn mask(&self) -> u8 {
+        if self.virtual_open() {
+            self.mask.load(Relaxed)
+        } else {
+            0
+        }
     }
 
     fn entry(&self, gp: *mut c_void) -> Option<&Entry> {
@@ -457,6 +478,7 @@ impl Wrap {
         if id == VIRTUAL_ID && self.events() & EV_COLLISION == 0 {
             if self.present() {
                 self.note(EV_OPENED);
+                self.opened.store(true, Relaxed);
                 return self.sentinel();
             }
             return core::ptr::null_mut();
@@ -480,6 +502,7 @@ impl Wrap {
     pub(crate) unsafe fn close(&self, gp: *mut c_void) {
         if gp == self.sentinel() {
             self.virtual_rumble.clear();
+            self.opened.store(false, Relaxed);
             return;
         }
         if let Some(e) = self.entry(gp) {
@@ -551,7 +574,7 @@ impl Wrap {
                 e.buttons.store(new, Relaxed);
             }
         }
-        raw && !masked_button(self.mask.load(Relaxed), button)
+        raw && !masked_button(self.mask(), button)
     }
 
     /// `SDL_GetGamepadAxis`.
@@ -571,7 +594,7 @@ impl Wrap {
         if let Some(a) = self.claim(gp).and_then(|e| usize::try_from(axis).ok().and_then(|i| e.axes.get(i))) {
             a.store(u32::from(raw as u16), Relaxed);
         }
-        if masked_axis(self.mask.load(Relaxed), axis) {
+        if masked_axis(self.mask(), axis) {
             0
         } else {
             raw
@@ -883,9 +906,14 @@ pub fn set_virtual(pad: Option<PadOut>) {
     WRAP.set_virtual(pad);
 }
 
-/// Masking of the real pads (`drive`: LX and triggers; `lb`: LB).
-pub fn set_mask(drive: bool, lb: bool) {
-    WRAP.set_mask(drive, lb);
+/// Masking of the real pads while our pad is open in VODKA (`drive`: LX and triggers; `lb`: LB; `ly`: LY).
+pub fn set_mask(drive: bool, lb: bool, ly: bool) {
+    WRAP.set_mask(drive, lb, ly);
+}
+
+/// VODKA has the wheel's SDL gamepad open (and it is presented).
+pub fn virtual_open() -> bool {
+    WRAP.virtual_open()
 }
 
 /// `SDL_GetGamepads` calls through our wrapper so far (VODKA's SDL thread ticks every 1 ms).

@@ -28,6 +28,8 @@ const WINDOW_SEARCH: Duration = Duration::from_secs(1);
 const FINDER_LOG: Duration = Duration::from_secs(3);
 /// How long a refused gear change keeps shaking the wheel.
 const REFUSED_SHAKE: Duration = Duration::from_millis(150);
+/// How long the wheel's SDL gamepad may stay presented without VODKA opening it before the log says so.
+const NEVER_OPENED: Duration = Duration::from_secs(3);
 /// The pad slot the fake wheel reads (and hides from the game while driving).
 const FAKE_SLOT: u32 = 0;
 
@@ -295,6 +297,9 @@ pub fn run(dir: &Path) {
     let mut health = Health::default();
     let mut sdl_told = 0u32;
     let mut was_presented = false;
+    // Since when the wheel is presented and not yet opened by VODKA; the "never opened" line told.
+    let mut presented_since: Option<Instant> = None;
+    let mut never_open_told = false;
     let mut sony_noted = false;
     let mut next_tick = Instant::now();
 
@@ -536,18 +541,33 @@ pub fn run(dir: &Path) {
         }
         if sdl_on {
             // The SDL gamepad exists only while the wheel (or the fake wheel) drives a car; the real pads' LX and
-            // triggers (and LB, the fake wheel's clutch) are muted only then. Otherwise real pads are untouched.
+            // triggers (LB too in fake mode, its clutch; LY too with a real wheel, as VODKA takes the whole stick
+            // pushed furthest) are muted only then, and only once VODKA has our pad open. Otherwise untouched.
             let presented = in_car && user_input.is_some();
             sdl_hook::set_virtual(presented.then_some(pad));
-            sdl_hook::set_mask(presented, presented && user.fake_wheel);
+            sdl_hook::set_mask(presented, presented && user.fake_wheel, presented && !user.fake_wheel);
             if presented != was_presented {
                 was_presented = presented;
+                presented_since = presented.then(Instant::now);
                 if sdl_live {
                     log::line(if presented {
-                        "sdl: wheel presented as an SDL gamepad; real pads' left stick X and triggers muted"
+                        "sdl: wheel presented as an SDL gamepad; real pads muted once VODKA opens it"
                     } else {
                         "sdl: wheel's SDL gamepad removed; real pads untouched"
                     });
+                }
+            }
+            if let Some(since) = presented_since {
+                if sdl_hook::virtual_open() {
+                    presented_since = None;
+                } else if sdl_live && !never_open_told && since.elapsed() >= NEVER_OPENED {
+                    never_open_told = true;
+                    presented_since = None;
+                    log::line(format!(
+                        "sdl: the wheel's SDL gamepad was presented 3 s ago but VODKA has not opened it (its 4 pad slots \
+                         full, or not listed: {}); real pads are not muted, the wheel does not reach the game",
+                        sdl_hook::bound_summary()
+                    ));
                 }
             }
         }

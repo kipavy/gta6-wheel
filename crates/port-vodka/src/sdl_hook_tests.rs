@@ -216,7 +216,7 @@ fn the_virtual_pad_is_served_by_the_wrapper_and_never_reaches_sdl() {
             assert_eq!(w.button(s, b), want, "SDL button {b}");
         }
         // Masking is for the real pads only: ours keeps LX, the triggers and LB.
-        w.set_mask(true, true);
+        w.set_mask(true, true, true);
         assert_eq!((w.axis(s, 0), w.axis(s, 4), w.button(s, 9)), (-32768, 32767, true));
         // Rumble for our pad: kept, swallowed.
         assert!(w.rumble(s, 1000, 2000, 2000, 0));
@@ -250,19 +250,42 @@ fn real_pads_are_masked_while_driving_and_their_raw_values_kept() {
         let axes = |w: &Wrap| (0..6).map(|a| w.axis(gp, a)).collect::<Vec<i16>>();
         assert_eq!(axes(&w), vec![12000, -5000, 300, 400, 30000, 20000], "no mask: as SDL reads it");
         assert!(w.button(gp, 9));
-        w.set_mask(true, false);
+        // Masking asked but our pad not presented, then presented but not opened by VODKA: real pads untouched.
+        w.set_mask(true, true, true);
+        assert_eq!(axes(&w), vec![12000, -5000, 300, 400, 30000, 20000], "no wheel in the game: no mask");
+        w.set_virtual(Some(PadOut::default()));
+        assert_eq!(axes(&w), vec![12000, -5000, 300, 400, 30000, 20000], "presented, not opened yet: no mask");
+        assert!(w.button(gp, 9));
+        let s = w.open(VIRTUAL_ID);
+        assert!(w.virtual_open());
+        // Fake wheel: LX, the triggers and LB.
+        w.set_mask(true, true, false);
         assert_eq!(axes(&w), vec![0, -5000, 300, 400, 0, 0], "driving: LX and the triggers read 0, the rest passes");
-        assert!(w.button(gp, 9) && w.button(gp, 0), "LB kept unless the clutch is on it");
-        w.set_mask(true, true);
         assert!(!w.button(gp, 9), "fake wheel: LB (its clutch) reads 0");
         assert!(w.button(gp, 0) && w.button(gp, 12));
+        // Real wheel: LX, LY and the triggers; LB kept.
+        w.set_mask(true, false, true);
+        assert_eq!(axes(&w), vec![0, 0, 300, 400, 0, 0], "real wheel: the whole left stick and the triggers read 0");
+        assert!(w.button(gp, 9) && w.button(gp, 0), "LB kept unless the clutch is on it");
+        w.set_mask(true, true, false);
         // The raw values are kept from before the mask.
         fake(|f| f.axes[0] = -7000);
         assert_eq!(w.axis(gp, 0), 0);
         let raw = w.real_pad().expect("a real pad open");
         assert_eq!(raw, PadOut { buttons: XI_A | XI_LB | XI_DOWN, lt: 233, rt: 156, lx: -7000, ly: 5000, rx: 300, ry: -400 });
-        w.set_mask(false, false);
+        w.set_mask(false, false, false);
         assert_eq!(w.axis(gp, 0), -7000);
+        // VODKA closing our pad (taken away, or its slot lost) ends the mask at once.
+        w.set_mask(true, true, true);
+        assert_eq!(w.axis(gp, 0), 0);
+        w.close(s);
+        assert!(!w.virtual_open());
+        assert_eq!(w.axis(gp, 0), -7000, "our pad closed: real pads untouched");
+        let s = w.open(VIRTUAL_ID);
+        assert_eq!(w.axis(gp, 0), 0);
+        w.set_virtual(None);
+        assert!(!w.virtual_open() && w.axis(gp, 0) == -7000, "no longer presented: untouched");
+        let _ = s;
         w.close(gp);
         assert_eq!(fake(|f| f.closed.clone()), vec![handle(3) as usize]);
         assert_eq!(w.real_pad(), None, "closed: no real pad");
@@ -457,4 +480,26 @@ fn health_with_sdl_only_says_no_sdl_after_30_focused_seconds() {
     }
     assert_eq!(h.update(0, 0, ms(t0, 90_000), true, false), Some(HealthNews::NoSdl));
     assert_eq!(h.update(0, 0, ms(t0, 120_000), true, false), None, "told once");
+}
+
+#[test]
+fn real_pads_are_never_masked_while_our_pad_cannot_be_in_the_game() {
+    // No SDL_malloc (never listed), a partial bind, an SDL id equal to ours: masking asked, real pads untouched.
+    for (skip, ids) in [(&[MALLOC][..], vec![3]), (&[RUMBLE][..], vec![3]), (&[][..], vec![3, VIRTUAL_ID])] {
+        reset(ids.clone());
+        fake(|f| f.axes = [12000, -5000, 0, 0, 30000, 20000]);
+        let w = bound_except(skip);
+        w.set_virtual(Some(PadOut::default()));
+        w.set_mask(true, true, true);
+        let listed = list(&w).0;
+        assert!(!listed.contains(&VIRTUAL_ID) || ids.contains(&VIRTUAL_ID), "{skip:?}: not listed");
+        // SAFETY: the wrapper's functions, as VODKA calls them (it only opens what it was given in the list).
+        unsafe {
+            let gp = w.open(3);
+            assert!(!w.virtual_open(), "{skip:?}");
+            assert_eq!(w.axis(gp, 0), 12000, "{skip:?}: LX untouched");
+            assert_eq!(w.axis(gp, 1), -5000, "{skip:?}: LY untouched");
+            assert_eq!(w.axis(gp, 4), 30000, "{skip:?}: LT untouched");
+        }
+    }
 }
