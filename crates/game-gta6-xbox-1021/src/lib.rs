@@ -14,6 +14,7 @@ mod research;
 mod slowmo;
 mod steering;
 mod timescale;
+mod tyres;
 mod vehicle;
 
 #[cfg(windows)]

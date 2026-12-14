@@ -128,6 +128,9 @@ pub struct Settings {
     /// Discovery build (development): logs per-vehicle game data (steering lock, steering pipeline, velocity, mass
     /// scan) while driving. Reads only.
     pub research: bool,
+    /// With `research = 1`: the key (Windows virtual-key code) that writes a step marker (`mark: <n>`) to the logs.
+    /// Not in the default ini (development only).
+    pub mark_key: u8,
     /// The key (Windows virtual-key code) that opens and closes the in-game menu.
     pub menu_key: u8,
     /// Wheel buttons pressed together that open and close the menu (empty = none).
@@ -191,6 +194,7 @@ fn builtin() -> Settings {
         autotest: false,
         autotest_key: VK_DELETE,
         research: false,
+        mark_key: VK_F9,
         menu_key: VK_HOME,
         menu_combo: Vec::new(),
         language: Language::Auto,
@@ -307,6 +311,8 @@ pub const VK_INSERT: u8 = 0x2D;
 pub const VK_DELETE: u8 = 0x2E;
 /// Windows virtual-key code of Home, the menu's default key (not F7: VODKA's first-person view).
 pub const VK_HOME: u8 = 0x24;
+/// Windows virtual-key code of F9, the research build's default step-marker key (`mark_key`).
+pub const VK_F9: u8 = 0x78;
 
 /// A key name for `fake_mode_key`, `autotest_key` and `menu_key`: its Windows virtual-key code.
 pub fn parse_key(v: &str) -> Result<u8, String> {
@@ -1065,6 +1071,21 @@ mod tests {
         for key in ["\nmenu_key = Home\n", "\nmenu_combo =\n", "\nlanguage = auto\n"] {
             assert!(Settings::DEFAULT_INI.contains(key), "documented in the default ini: {key:?}");
         }
+    }
+
+    #[test]
+    fn mark_key_is_f9_by_default_parses_like_menu_key_and_stays_out_of_the_default_ini() {
+        let d = Settings::default();
+        assert_eq!(d.mark_key, VK_F9);
+        assert_eq!(VK_F9, 0x78);
+        let (s, w) = Settings::parse("mark_key = F10");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.mark_key, 0x79);
+        assert_eq!(Settings::parse("mark_key = End").0.mark_key, 0x23);
+        let (s, w) = Settings::parse("mark_key = Space");
+        assert_eq!((s.mark_key, w.len()), (VK_F9, 1), "a bad name keeps F9 with a warning");
+        assert!(!Settings::DEFAULT_INI.contains("\nmark_key"), "development only: not a default ini line");
+        assert!(Settings::DEFAULT_INI.contains("mark_key"), "named in the research comment");
     }
 
     #[test]

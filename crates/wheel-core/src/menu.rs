@@ -630,7 +630,14 @@ pub struct Masker {
 
 impl Masker {
     pub fn update(&mut self, open: bool, held: Held, s: &Settings) -> Mask {
+        self.update_with(open, held, s, 0)
+    }
+
+    /// [`Masker::update`] with `extra` pad buttons hidden this tick too, latched like the rest (the research
+    /// build's step marker, [`mark_mask`]).
+    pub fn update_with(&mut self, open: bool, held: Held, s: &Settings, extra: u16) -> Mask {
         let base = input_mask(open, held.pad & (XI_VIEW | XI_MENU) == XI_VIEW | XI_MENU, s);
+        let _ = extra;
         let l = &mut self.latched;
         // Released: no longer latched. Hidden and held: latched.
         l.pad = (l.pad | base.pad) & held.pad;
@@ -642,6 +649,33 @@ impl Masker {
     /// Nothing hidden any more (the menu turned off).
     pub fn clear(&mut self) {
         self.latched = Mask::default();
+    }
+}
+
+/// The research build's step marker on a pad: View + D-pad Up held [`PAD_COMBO_MS`].
+pub const XI_MARK: u16 = XI_VIEW | XI_UP;
+
+/// The pad buttons hidden for the step marker: View and Up while both are held and markers are on (`research = 1`,
+/// the menu closed), so the game does not take them as its own. Given to [`Masker::update_with`], each then stays
+/// hidden until its own release.
+pub fn mark_mask(enabled: bool, pad: u16) -> u16 {
+    let _ = (enabled, pad);
+    0
+}
+
+/// When to write a step marker (`research = 1`): `mark_key` pressed, or View + Up held [`PAD_COMBO_MS`] on a pad.
+/// Once per press or hold; a press or hold begun while markers are off never fires.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MarkTrigger {
+    key: Edge,
+    pad: Hold,
+}
+
+impl MarkTrigger {
+    /// One tick: `key` whether `mark_key` is down, `pad` the real pads' buttons (XInput bits). Whether to mark.
+    pub fn update(&mut self, enabled: bool, key: bool, pad: u16, now_ms: u64) -> bool {
+        let _ = (enabled, key, pad, now_ms, &mut self.key, &mut self.pad);
+        false
     }
 }
 
@@ -1216,6 +1250,66 @@ mod tests {
         tick(&mut m, Nav { accept: true, ..none }, 20, &mut s);
         assert_eq!(s.default_mode, GearMode::HPattern);
         assert_eq!(edits(&s, &["default_mode", "spring", "nope"]), [("default_mode", "hpattern".to_owned()), ("spring", "30".to_owned())]);
+    }
+
+    #[test]
+    fn the_step_marker_fires_once_per_key_press_or_pad_hold_and_only_when_on() {
+        let mut t = MarkTrigger::default();
+        // The key: on its rising edge only.
+        assert!(t.update(true, true, 0, 0));
+        assert!(!t.update(true, true, 0, 4), "held: once");
+        assert!(!t.update(true, false, 0, 8));
+        assert!(t.update(true, true, 0, 12), "pressed again");
+        assert!(!t.update(true, false, 0, 16));
+        // Off (research = 0 or the menu open): never, and a press begun then does not fire later.
+        assert!(!t.update(false, true, 0, 20));
+        assert!(!t.update(true, true, 0, 24), "begun while off");
+        assert!(!t.update(true, false, 0, 28));
+        // View + Up held 0.5 s: once, at 500 ms.
+        let mut fired = Vec::new();
+        for now in (1000..=2000).step_by(4) {
+            if t.update(true, false, XI_MARK, now) {
+                fired.push(now);
+            }
+        }
+        assert_eq!(fired, [1500]);
+        assert!(!t.update(true, false, 0, 2004));
+        // View alone, Up alone, or View + Menu: never.
+        for pad in [XI_VIEW, XI_UP, XI_VIEW | XI_MENU] {
+            for now in (3000..=4000).step_by(4) {
+                assert!(!t.update(true, false, pad, now), "{pad:#x}");
+            }
+            t.update(true, false, 0, 4004);
+        }
+        // Off while the hold completes: used up, not fired later.
+        for now in (5000..=5600).step_by(4) {
+            assert!(!t.update(false, false, XI_MARK | XI_A, now));
+        }
+        assert!(!t.update(true, false, XI_MARK, 5604));
+    }
+
+    #[test]
+    fn the_step_marker_combo_is_hidden_until_each_button_is_released() {
+        let s = Settings::default();
+        assert_eq!(mark_mask(true, XI_MARK | XI_A), XI_MARK);
+        assert_eq!(mark_mask(true, XI_VIEW), 0, "View alone is the game's");
+        assert_eq!(mark_mask(true, XI_UP), 0, "Up alone is the game's");
+        assert_eq!(mark_mask(false, XI_MARK), 0, "off: nothing hidden");
+        let mut mk = Masker::default();
+        let held = |pad| Held { pad, ..Held::default() };
+        assert_eq!(mk.update_with(false, held(XI_UP), &s, mark_mask(true, XI_UP)), Mask::default());
+        let m = mk.update_with(false, held(XI_MARK), &s, mark_mask(true, XI_MARK));
+        assert_eq!(m, Mask { pad: XI_MARK, ..Mask::default() });
+        // Up let go first: View still hidden; then everything let go.
+        let m = mk.update_with(false, held(XI_VIEW), &s, mark_mask(true, XI_VIEW));
+        assert_eq!(m.pad, XI_VIEW);
+        assert_eq!(mk.update_with(false, held(0), &s, 0), Mask::default());
+        // An empty extra changes nothing of the menu's own mask.
+        let mut a = Masker::default();
+        let mut b = Masker::default();
+        for (open, pad) in [(false, XI_VIEW | XI_MENU), (true, XI_A), (false, XI_A), (false, 0)] {
+            assert_eq!(a.update(open, held(pad), &s), b.update_with(open, held(pad), &s, 0));
+        }
     }
 
     #[test]
