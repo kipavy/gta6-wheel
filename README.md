@@ -3,9 +3,10 @@
 Steering wheel support for **GTA VI story mode** on **[VODKA](https://github.com/skuza-oss/vodka)**: direct wheel
 input, three pedals, H-shifter with clutch, and force feedback. One file dropped into `VODKA\mods`.
 
-> **Status: in development, first in-game tests (December 2026).** Confirmed in game: the mod loads, hooks the
-> gearbox, and detects when you are driving. Being validated: gear changes, the virtual pad, force feedback on a real
-> wheel. Not released yet. Phase 2 needs reverse engineering and is not guaranteed. Version française plus bas.
+> **Status: in development (December 2026).** Confirmed in game with a pad (fake-wheel mode): gear changes and the
+> clutch (test pilot 8/8), holding at a stop, per-vehicle steering lock and mass, the SDL and XInput input paths,
+> impact detection and the game's slow motion. Not yet confirmed: force feedback on a real wheel. A test build
+> (v0.1.0-probe) is published as a pre-release. Phase 2 needs reverse engineering and is not guaranteed. Version française plus bas.
 
 > **No game files.** You need your own copy of GTA VI (Xbox Series build 1.0.2.1). Story mode only, never online.
 
@@ -152,9 +153,10 @@ GPL-3.0-or-later.
 
 ## En bref (français)
 
-Mod volant pour GTA VI (mode histoire) sur VODKA, **en développement, premiers tests en jeu** : le mod se charge,
-prend la main sur la boîte et détecte quand on conduit ; les vitesses, la manette virtuelle et le retour de force sont
-en cours de validation. Pas encore publié.
+Mod volant pour GTA VI (mode histoire) sur VODKA, **en développement**. Confirmés en jeu à la manette (mode faux volant) : les vitesses et
+l'embrayage (pilote d'essai 8/8), le maintien à l'arrêt, le braquage et la masse de chaque véhicule, les entrées SDL et
+XInput, la détection des chocs et les ralentis du jeu. Reste à confirmer : le retour de force sur un vrai volant. Une
+version de test (v0.1.0-probe) est publiée en pré-version.
 
 - Un seul fichier à copier dans `VODKA\mods`, compatible avec les mises à jour de VODKA.
 - Pour les volants à retour de force (réglé pour le PXN V99 ; Fanatec, Logitech, Thrustmaster… devraient marcher).
