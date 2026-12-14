@@ -10,6 +10,9 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 
 > **No game files.** You need your own copy of GTA VI (Xbox Series build 1.0.2.1). Story mode only, never online.
 
+<p align="center"><img src="docs/menu.png" alt="In-game settings menu (Home key)" width="360"></p>
+<p align="center"><em>The in-game settings menu (Home, or hold View + Menu on a pad).</em></p>
+
 ## Features
 
 ### Install and compatibility
