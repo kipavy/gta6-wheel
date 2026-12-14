@@ -26,6 +26,8 @@ pub(crate) const IMPACT_POLL_MS: u64 = 4;
 pub(crate) const STILL_MS: u64 = 40;
 /// At most one jolt line this often (ms).
 const LOG_MS: u64 = 500;
+/// Polls whose factor is kept (about 1 s at 4 ms: the confirmation window at a scale of 0.1 is 320 ms).
+const FACTORS_KEPT: usize = 256;
 
 /// The frames of the vehicle the wheel drives, as the poller sees them.
 #[derive(Debug, Default)]
@@ -44,6 +46,8 @@ pub(crate) struct ImpactFeed {
     clock: f64,
     clock_at: Option<u64>,
     clock_factor: f32,
+    /// The factor at each poll by the game clock (the last [`FACTORS_KEPT`] polls).
+    factors: std::collections::VecDeque<(f64, f32)>,
 }
 
 impl ImpactFeed {
@@ -51,10 +55,12 @@ impl ImpactFeed {
     pub(crate) fn reset(&mut self) {
         let log = std::mem::take(&mut self.log);
         let (clock, clock_at, clock_factor) = (self.clock, self.clock_at, self.clock_factor);
-        *self = ImpactFeed { log, clock, clock_at, clock_factor, ..ImpactFeed::default() };
+        let factors = std::mem::take(&mut self.factors);
+        *self = ImpactFeed { log, clock, clock_at, clock_factor, factors, ..ImpactFeed::default() };
     }
 
     /// One poll at `now_ms` in normal play (time scale 1.0): see [`ImpactFeed::poll_at`].
+    #[cfg(test)]
     pub(crate) fn poll(&mut self, veh: u64, read: Stable, now_ms: u64, thresholds: impl Into<Thresholds>) -> Option<Jolt> {
         self.poll_at(veh, read, now_ms, 1.0, thresholds)
     }
@@ -76,6 +82,10 @@ impl ImpactFeed {
         }
         self.clock_at = Some(now_ms);
         self.clock_factor = factor;
+        self.factors.push_back((self.clock, factor));
+        if self.factors.len() > FACTORS_KEPT {
+            self.factors.pop_front();
+        }
         if veh != self.veh || veh == 0 {
             self.reset();
             self.veh = veh;
@@ -106,7 +116,7 @@ impl ImpactFeed {
 
     /// [`ImpactFeed::poll_at`] behind the slow-motion gate, at its factor: a jolt while it is muted (a step edge)
     /// is dropped; one let through is noted (a weapon wheel or aim starting just after cancels it) and, in slow
-    /// motion, stretched ([`crate::slowmo::stretch`]).
+    /// motion, stretched ([`crate::slowmo::stretch`]) by the factor at its candidate frame.
     pub(crate) fn poll_gated(
         &mut self,
         veh: u64,
@@ -121,7 +131,15 @@ impl ImpactFeed {
             return None;
         }
         gate.note_jolt(now_ms);
-        Some(crate::slowmo::stretch(j, factor))
+        // Stretched by the scale when the detector first saw the hit (its candidate frame, the confirmation window
+        // earlier in game time): a crash at the start of a crash camera's ramp plays nearly unstretched.
+        let seen = self.factor_at(self.clock - wheel_core::impact::CONFIRM_MS as f64);
+        Some(crate::slowmo::stretch(j, seen))
+    }
+
+    /// The factor at the game time `g` (the newest poll at or before it; the oldest kept if none; 1.0 if none).
+    fn factor_at(&self, g: f64) -> f32 {
+        self.factors.iter().rev().find(|&&(at, _)| at <= g).or(self.factors.front()).map_or(1.0, |&(_, f)| f)
     }
 }
 

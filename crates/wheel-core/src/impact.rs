@@ -62,8 +62,9 @@ pub const KERB_MAX: f32 = 0.3;
 pub const JOLT_MS: u32 = 60;
 pub const JOLT_MS_SPAN: u32 = 60;
 pub const KERB_MS: u32 = 50;
-/// Frames kept (32 frames: 96 ms of history up to 300 frames a second).
-const HISTORY: usize = 32;
+/// Frames kept (128 frames: the two 48 ms windows at up to 1300 frames a second; in game time, a time scale of 0.1
+/// at 60 frames a second puts a frame every 1.7 game ms, about 57 frames per 96 ms).
+const HISTORY: usize = 128;
 
 /// One physics frame of the vehicle: when it was first seen (ms), how late that can be (`err_ms`: the time since
 /// the poll before), its position and axes (right, forward, up) from its entity matrix.
@@ -113,7 +114,7 @@ impl From<f32> for Thresholds {
 }
 
 /// The impact detector: frames in, jolts out.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ImpactDetector {
     ring: [Frame; HISTORY],
     len: usize,
@@ -122,6 +123,12 @@ pub struct ImpactDetector {
     last_jolt: Option<u64>,
     /// Times the history started over (for the log and tests).
     pub restarts: u32,
+}
+
+impl Default for ImpactDetector {
+    fn default() -> Self {
+        ImpactDetector { ring: [Frame::default(); HISTORY], len: 0, next: 0, pending: None, last_jolt: None, restarts: 0 }
+    }
 }
 
 /// A candidate waiting for its confirmation window.
