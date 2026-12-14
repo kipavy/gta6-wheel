@@ -457,7 +457,7 @@ impacts = 1
 impact_strength = 0.7
 impact_threshold_g = 2.5
 # Front and rear hits need impact_threshold_long_g (1..30, about 1.6 x the above): a stutter or slow motion in the
-# game reads as a front/rear change; a change of speed along the travel under 90% of the speed is never a hit.
+# game reads as a front/rear change (a change of the frame cadence while each frame moves the car as far is ignored).
 impact_threshold_long_g = 4
 
 [debug]
