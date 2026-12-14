@@ -508,6 +508,12 @@ fn wheels_block(m: &Mem, o: u64, s: u64, wheels: &[u64]) -> Vec<String> {
 const W_INTEGRITY: u64 = 0x12d0;
 const W_OFFROAD: u64 = 0x13c;
 const W_MATERIAL: u64 = 0x128;
+/// In W: f32, 0 on an intact tyre, set once at a burst and then frozen (run 18: 1.13-1.70 on the four wheels).
+const W_BURST_MARK: u64 = 0x12cc;
+/// The plausible band of [`W_BURST_MARK`] on a burst tyre.
+pub(crate) const BURST_MARK_BAND: (f32, f32) = (0.5, 3.0);
+/// A wheel is flat after this many consecutive polls with the integrity under 0.5 and the burst mark in its band.
+pub(crate) const FLAT_POLLS: u8 = 3;
 /// W+0x1190 bits 2 (rears) and 3 (fronts): the game's burnout state.
 pub(crate) const BURNOUT_BITS: u64 = 0xc;
 /// In S: the wheel count (i32), when O is not known (an electric car's link).
@@ -543,7 +549,18 @@ pub(crate) struct Feel {
     handle: u32,
     filter: TyreFilter,
     last_ms: Option<u64>,
+    /// Per wheel: consecutive polls that read it flat (integrity and burst mark), up to [`FLAT_POLLS`].
+    flat_polls: [u8; WHEELS],
+    /// Per wheel: read not flat at least once on this vehicle (a flat after it is a burst; before it, "already").
+    seen_intact: [bool; WHEELS],
     burst: [bool; WHEELS],
+}
+
+/// A wheel reads flat: integrity under 0.5 and the burst mark set, finite and in its plausible band (a 0 integrity
+/// alone, mark 0, is not a flat: a false burst).
+pub(crate) fn reads_flat(integrity: f32, mark: Option<f32>) -> bool {
+    integrity < wheel_core::tyre::FLAT_BELOW
+        && mark.is_some_and(|v| v.is_finite() && (BURST_MARK_BAND.0..=BURST_MARK_BAND.1).contains(&v))
 }
 
 impl Feel {
@@ -571,6 +588,19 @@ impl Feel {
             if slot.is_some() && m.u64(w + W_F1190).is_some_and(|f| f & BURNOUT_BITS != 0) {
                 raw.burnout = true;
             }
+            // Flat only after FLAT_POLLS consecutive polls reading integrity < 0.5 with the burst mark in its band;
+            // until then the wheel counts as intact.
+            if let Some(r) = slot.as_mut() {
+                if reads_flat(r.integrity, m.f32(w + W_BURST_MARK)) {
+                    self.flat_polls[i] = self.flat_polls[i].saturating_add(1).min(FLAT_POLLS);
+                } else {
+                    self.flat_polls[i] = 0;
+                    self.seen_intact[i] = true;
+                }
+                if self.flat_polls[i] < FLAT_POLLS {
+                    r.integrity = r.integrity.max(1.0);
+                }
+            }
         }
         if raw.wheels.iter().all(Option::is_none) {
             self.last_ms = None;
@@ -586,10 +616,11 @@ impl Feel {
         };
         self.last_ms = Some(now);
         let st = self.filter.feed(&raw, dt_s);
-        for ((told, flat), name) in self.burst.iter_mut().zip(st.flats()).zip(NAMES) {
-            if flat && !*told {
-                *told = true;
-                lines.push(format!("tyre: {name} burst"));
+        for (i, (flat, name)) in st.flats().into_iter().zip(NAMES).enumerate() {
+            if flat && !self.burst[i] {
+                self.burst[i] = true;
+                let what = if self.seen_intact[i] { "burst" } else { "already flat" };
+                lines.push(format!("tyre: {name} {what}"));
             }
         }
         (Some(st), lines)
@@ -614,12 +645,19 @@ pub(crate) fn fresh(p: Option<Published>, veh: u64, handle: u32, now: u64) -> Op
     (veh != 0 && (v, h) == (veh, handle) && now.saturating_sub(at) <= FEEL_STALE_MS).then_some(st)
 }
 
+/// The tyre state the runtime gets: none while the game is paused or in its frontend (`in_play` false) or while its
+/// time stands still (the main time scale reads 0).
+pub(crate) fn gated(in_play: bool, stopped: bool, st: Option<TyreState>) -> Option<TyreState> {
+    st.filter(|_| in_play && !stopped)
+}
+
 /// The tyre state of the vehicle the wheel drives (filtered, at most 200 ms old); None on foot, as a passenger, in a
-/// car whose drivetrain is not walked, or while paused. Cheap: from any thread.
+/// car whose drivetrain is not walked, while paused or in the frontend, or while the time scale reads 0. Cheap: from
+/// any thread.
 pub fn tyre_state() -> Option<TyreState> {
     let (veh, handle) = crate::player::wheel_vehicle_and_handle();
     let p = *FEEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    fresh(p, veh, handle, crate::player::ms())
+    gated(crate::player::game_in_play(), crate::slowmo::time_stopped(), fresh(p, veh, handle, crate::player::ms()))
 }
 
 /// The runtime, every tick: the aligning torque it computed (share of full force; None: none), for the research
@@ -1109,7 +1147,7 @@ mod tests {
     }
 
     #[test]
-    fn the_feel_reads_each_wheel_filters_and_tells_a_burst_once_per_wheel() {
+    fn the_feel_reads_each_wheel_filters_and_tells_a_burst_after_3_polls_once_per_wheel() {
         let mut f = car();
         for w in W {
             f.put(w + W_INTEGRITY, &1.0f32.to_le_bytes());
@@ -1134,34 +1172,116 @@ mod tests {
         let want = 2.0f32.atan2(20.0).to_degrees() / 2.0;
         assert!((st.alpha_f_deg.unwrap_or(0.0) - want).abs() < 1e-3, "{st:?}");
         assert!(!st.burnout && st.offroad().is_none() && st.flats() == [false; 4]);
-        // Off-road, the burnout bits, then a burst: told once.
+        // Off-road, the burnout bits, then a burst (integrity 0, the burst mark set): flat after 3 polls, told once.
         f.put(W[1] + W_OFFROAD, &1u32.to_le_bytes());
         f.put(W[1] + W_MATERIAL, &0x15u16.to_le_bytes());
         f.put(W[0] + W_F1190, &0x8u64.to_le_bytes());
         f.put(W[1] + W_INTEGRITY, &0.0f32.to_le_bytes());
+        f.put(W[1] + W_BURST_MARK, &1.1647f32.to_le_bytes());
         let (st, lines) = poll(&f, &mut feel, 50);
         let st = st.unwrap_or_default();
         assert_eq!(st.offroad(), Some(0x15));
         assert!(st.burnout);
-        assert_eq!(st.flats(), [false, true, false, false]);
+        assert_eq!((st.flats(), lines.len()), ([false; 4], 0), "1 poll: not yet");
+        assert_eq!(poll(&f, &mut feel, 100).0.unwrap_or_default().flats(), [false; 4], "2 polls: not yet");
+        let (st, lines) = poll(&f, &mut feel, 150);
+        assert_eq!(st.unwrap_or_default().flats(), [false, true, false, false]);
         assert_eq!(lines, ["tyre: FR burst"]);
-        assert!(poll(&f, &mut feel, 100).1.is_empty(), "once per wheel");
+        assert!(poll(&f, &mut feel, 200).1.is_empty(), "once per wheel");
         // The load low-passed (tau 0.15 s) once the filter runs.
         f.put(W[0] + W_LOAD, &6000.0f32.to_le_bytes());
-        let l = poll(&f, &mut feel, 150).0.and_then(|s| s.wheels[0]).map_or(0.0, |w| w.load);
+        let l = poll(&f, &mut feel, 250).0.and_then(|s| s.wheels[0]).map_or(0.0, |w| w.load);
         assert!(l > 4000.0 && l < 5000.0, "{l}");
-        // Another vehicle: told again; none, or no drivetrain: nothing.
+        // Another vehicle, flat when got in: "already flat" after 3 polls; none, or no drivetrain: nothing.
         let read = |at, len| f.read(at, len);
-        let (_, lines) = feel.poll(&Mem(&read), 0x6000_0000, 0x0004_0009, O, S, 200);
-        assert_eq!(lines, ["tyre: FR burst"]);
-        assert_eq!(feel.poll(&Mem(&read), 0, 0, O, S, 250), (None, vec![]));
-        assert_eq!(feel.poll(&Mem(&read), 0x6000_0000, 0x0004_0009, O, 0, 300), (None, vec![]));
+        let other = |feel: &mut Feel, now| feel.poll(&Mem(&read), 0x6000_0000, 0x0004_0009, O, S, now);
+        assert!(other(&mut feel, 300).1.is_empty());
+        assert!(other(&mut feel, 350).1.is_empty());
+        let (st, lines) = other(&mut feel, 400);
+        assert_eq!(st.unwrap_or_default().flats(), [false, true, false, false]);
+        assert_eq!(lines, ["tyre: FR already flat"]);
+        assert_eq!(feel.poll(&Mem(&read), 0, 0, O, S, 450), (None, vec![]));
+        assert_eq!(feel.poll(&Mem(&read), 0x6000_0000, 0x0004_0009, O, 0, 500), (None, vec![]));
         // An unreadable velocity: that wheel is none.
         let mut g = car();
         g.0.retain(|&a, _| !(W[0] + W_VLAT..W[0] + W_VLAT + 4).contains(&a));
         let read = |at, len| g.read(at, len);
         let (st, _) = Feel::default().poll(&Mem(&read), 0x5000_0000, 0x0004_0007, O, S, 0);
         assert!(st.is_some_and(|s| s.wheels[0].is_none() && s.wheels[1].is_some()));
+    }
+
+    /// A car rolling at 20 m/s on two readable wheels (FL, FR), FR's integrity and burst mark as given.
+    fn fr_reading(integrity: f32, mark: f32) -> Fake {
+        let mut f = car();
+        for w in W {
+            f.put(w + W_INTEGRITY, &1.0f32.to_le_bytes());
+            f.put(w + W_VLONG, &20.0f32.to_le_bytes());
+            f.put(w + W_LOAD, &4000.0f32.to_le_bytes());
+        }
+        f.put(W[1] + W_INTEGRITY, &integrity.to_le_bytes());
+        f.put(W[1] + W_BURST_MARK, &mark.to_le_bytes());
+        f.put(S + SIM_Y + Y_ON, &[1, 1]);
+        f
+    }
+
+    #[test]
+    fn a_car_already_flat_at_entry_is_flat_after_3_polls() {
+        let f = fr_reading(0.0, 1.6955);
+        let read = |at, len| f.read(at, len);
+        let mut feel = Feel::default();
+        let mut poll = |now| feel.poll(&Mem(&read), 0x5000_0000, 0x0004_0007, O, S, now);
+        assert_eq!(poll(0).0.unwrap_or_default().flats(), [false; 4]);
+        assert_eq!(poll(50).0.unwrap_or_default().flats(), [false; 4]);
+        let (st, lines) = poll(100);
+        assert_eq!(st.unwrap_or_default().flats(), [false, true, false, false]);
+        assert_eq!(lines, ["tyre: FR already flat"]);
+        assert!(poll(150).1.is_empty(), "once");
+        assert_eq!(poll(200).0.unwrap_or_default().flats(), [false, true, false, false], "stays flat");
+    }
+
+    #[test]
+    fn a_zero_integrity_without_the_burst_mark_is_not_flat() {
+        for mark in [0.0f32, 0.2, 3.5, f32::NAN, f32::INFINITY] {
+            let f = fr_reading(0.0, mark);
+            let read = |at, len| f.read(at, len);
+            let mut feel = Feel::default();
+            for now in (0..500).step_by(50) {
+                let (st, lines) = feel.poll(&Mem(&read), 0x5000_0000, 0x0004_0007, O, S, now);
+                assert_eq!((st.unwrap_or_default().flats(), lines.len()), ([false; 4], 0), "mark {mark}");
+            }
+        }
+        // The mark in its band but the tyre intact: not flat either.
+        assert!(!reads_flat(1.0, Some(1.2)));
+        assert!(!reads_flat(0.0, None), "the mark unreadable");
+        assert!(reads_flat(0.0, Some(0.5)) && reads_flat(0.49, Some(3.0)));
+    }
+
+    #[test]
+    fn a_flat_reading_that_breaks_off_starts_its_count_over() {
+        let mut f = fr_reading(0.0, 1.2);
+        let mut feel = Feel::default();
+        let at = |f: &Fake, feel: &mut Feel, now| {
+            let read = |a, l| f.read(a, l);
+            feel.poll(&Mem(&read), 0x5000_0000, 0x0004_0007, O, S, now)
+        };
+        at(&f, &mut feel, 0);
+        at(&f, &mut feel, 50);
+        // One glitch back to intact: the count starts over, and it was seen intact (a later flat is a burst).
+        f.put(W[1] + W_INTEGRITY, &1.0f32.to_le_bytes());
+        assert_eq!(at(&f, &mut feel, 100).0.unwrap_or_default().flats(), [false; 4]);
+        f.put(W[1] + W_INTEGRITY, &0.0f32.to_le_bytes());
+        assert!(at(&f, &mut feel, 150).1.is_empty());
+        assert!(at(&f, &mut feel, 200).1.is_empty());
+        assert_eq!(at(&f, &mut feel, 250).1, ["tyre: FR burst"]);
+    }
+
+    #[test]
+    fn no_tyre_state_while_paused_or_with_time_standing_still() {
+        let st = Some(TyreState { burnout: true, ..TyreState::default() });
+        assert_eq!(gated(true, false, st), st);
+        assert_eq!(gated(false, false, st), None, "paused or in the frontend");
+        assert_eq!(gated(true, true, st), None, "the time scale reads 0");
+        assert_eq!(gated(true, false, None), None);
     }
 
     #[test]

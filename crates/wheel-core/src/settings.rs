@@ -542,7 +542,9 @@ weight_by_mass = 1
 weight_max = 2
 # Directional impacts (real wheel): when the car is shoved (side hit, rear-end, kerb) the wheel gives a short kick
 # the way the car is shoved (hit on its left: kick to the right); a front or rear hit and a kerb a short
-# back-and-forth. impact_strength -1..1 (negative: the other way round, if the kick goes toward the hit);
+# back-and-forth. impact_strength -1..1 (negative: the other way round, if the kick goes toward the hit; a negative
+# value, like an inverted steering axis, also reverses the tyre forces: if the wheel pushes away from centre while
+# driving, make impact_strength negative);
 # impact_threshold_g 1..20 (hard braking is about 1 g, cornering up to about 1.2 g). Each kick is logged with its
 # g values (at most 2 a second). 0 = off.
 impacts = 1
@@ -563,8 +565,11 @@ autodrive = 1
 autodrive_follow = 1
 autodrive_follow_strength = 0.3
 # Tyres and road (0..100; real wheel, while driving; fake wheel: computed and logged only). tyre_feel: the front
-# tyres' self-aligning torque takes over from the speed spring with speed (lighter when the fronts slide).
-# surface_feel: a road texture off the road (grass, dirt). damage_feel: a flat tyre's pull and vibration.
+# tyres' self-aligning torque takes over from the speed spring with speed (lighter when the fronts slide); its
+# direction follows impact_strength's sign and the steering axis invert: if the wheel pushes away from centre while
+# driving, make impact_strength negative.
+# surface_feel: a road texture off the road (grass, dirt). damage_feel: a flat tyre's pull and vibration, and the
+# wheelspin rumble.
 tyre_feel = 60
 surface_feel = 50
 damage_feel = 60

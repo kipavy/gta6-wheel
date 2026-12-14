@@ -360,6 +360,8 @@ pub fn run(dir: &Path) {
     let mut clock_at = Instant::now();
     let mut feel_told = false;
     let mut tyre_news = drive::TyreNews::default();
+    // Eases the aligning torque, the spring hand-over and the flat pull in and out (reversing, stale, dropped).
+    let mut tyre_ramp = wheel_core::tyre::TyreRamp::default();
     let mut next_tick = Instant::now();
 
     loop {
@@ -420,6 +422,7 @@ pub fn run(dir: &Path) {
             riding_told = false;
             feel_told = false;
             tyre_news.reset();
+            tyre_ramp.reset();
             handbrake_held = pedals::HoldState::default();
             after_pilot.clear();
             play.reset();
@@ -802,14 +805,28 @@ pub fn run(dir: &Path) {
         // auto-drive drives (nor as a passenger: no state then). Vibrations run in game time (the jolts' slow motion).
         let clock_now = Instant::now();
         let factor = game::time_factor();
-        game_clock_ms += clock_now.saturating_duration_since(clock_at).as_secs_f64() * 1000.0 * f64::from(factor);
+        let real_dt_s = clock_now.saturating_duration_since(clock_at).as_secs_f32();
+        game_clock_ms += f64::from(real_dt_s) * 1000.0 * f64::from(factor);
         clock_at = clock_now;
-        let feel = (if in_car && !autodrive { game::tyre_state() } else { None }).map(|state| wheel_core::tyre::TyreFeel {
-            state,
-            game_ms: game_clock_ms as u64,
-            time_factor: factor,
+        let state = if in_car && !autodrive { game::tyre_state() } else { None };
+        // The steady forces through the ramp: live while the fronts roll forward; on reversing, a stale or a dropped
+        // state the last ones ease to 0 over 0.3 s (a dropped state keeps a wheel-less state while easing out).
+        let live = state.filter(|t| t.forward()).map(|t| wheel_core::tyre::effects(&t, game_clock_ms as u64, &s).steady());
+        let was_active = tyre_ramp.active();
+        let steady = tyre_ramp.step(live, real_dt_s);
+        let feel = state
+            .or_else(|| was_active.then(wheel_core::tyre::TyreState::default))
+            .map(|state| wheel_core::tyre::TyreFeel {
+                state,
+                game_ms: game_clock_ms as u64,
+                time_factor: factor,
+                steady: Some(steady),
+            });
+        let tyre_out = feel.map(|f| {
+            let mut o = wheel_core::tyre::effects(&f.state, f.game_ms, &s);
+            (o.blend, o.sat, o.pull) = (steady.blend, steady.sat, steady.pull);
+            o
         });
-        let tyre_out = feel.map(|f| wheel_core::tyre::effects(&f.state, f.game_ms, &s));
         game::set_tyre_sat(tyre_out.map(|o| o.sat));
         if feel.is_some() && !feel_told {
             feel_told = true;

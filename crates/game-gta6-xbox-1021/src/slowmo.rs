@@ -7,7 +7,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Release};
 
 /// The time scale, RVAs in the title image's .data, each an f32 equal to 1.0 in normal play. Found by the research
 /// time-scale scan in run 12 (`timescale:` lines): this one was exactly 0.100 during the weapon-wheel slow motion
@@ -418,6 +418,25 @@ pub(crate) fn publish_gate(gate: &SlowGate) {
 /// The game's time factor as the speed thread last saw it (f32 bits; 1.0 until then).
 static TIME_FACTOR: AtomicU32 = AtomicU32::new(0x3f80_0000);
 
+/// The game's time stands still (a pause: the main scale reads 0), as the speed thread last read it.
+static TIME_STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the values read say time stands still: the main scale (the first, [`SCALE_RVA`]) reads 0 (under
+/// [`SCALE_MIN`], finite, not negative). Unreadable: not stopped (the walk's pause flags still apply).
+pub(crate) fn stopped(reads: &[Option<f32>; 4]) -> bool {
+    reads[0].is_some_and(|v| v.is_finite() && (0.0..SCALE_MIN).contains(&v))
+}
+
+/// From the speed thread after each read of the scale.
+pub(crate) fn publish_stopped(reads: &[Option<f32>; 4]) {
+    TIME_STOPPED.store(stopped(reads), Release);
+}
+
+/// Whether the game's time stands still now (its main scale read 0 on the speed thread's last read). Cheap.
+pub(crate) fn time_stopped() -> bool {
+    TIME_STOPPED.load(Acquire)
+}
+
 /// How fast game time runs against real time: 1.0, or the scale while in slow motion (what slows the jolts). The
 /// tyre vibrations run in game time with it. Cheap: from any thread.
 pub fn time_factor() -> f32 {
@@ -465,6 +484,15 @@ pub(crate) fn time_scale(slots: &mut ScaleSlots) -> (Option<f32>, [Option<f32>; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zero_main_scale_is_time_standing_still() {
+        assert!(stopped(&[Some(0.0), Some(1.0), Some(1.0), Some(1.0)]));
+        assert!(stopped(&[Some(0.001), None, None, None]));
+        for r in [Some(1.0), Some(0.3), Some(SCALE_MIN), Some(-1.0), Some(f32::NAN), None] {
+            assert!(!stopped(&[r, Some(0.0), Some(0.0), Some(0.0)]), "{r:?}");
+        }
+    }
 
     /// Slots all seen at 1.0 first.
     fn armed() -> ScaleSlots {

@@ -25,8 +25,16 @@ pub const FLAT_BELOW: f32 = 0.5;
 pub const SAT_PEAK_DEG: f32 = 7.0;
 /// Past the peak it falls toward this share of the peak (the wheel goes light when the fronts slide).
 pub const SAT_FLOOR: f32 = 0.3;
-/// The aligning torque at the peak, static load, `tyre_feel = 100`: this share of the wheel's full force.
-pub const SAT_MAX: f32 = 0.25;
+/// The aligning torque at the peak, static load, `tyre_feel = 100`: this share of the wheel's full force (about 10%
+/// at the default `tyre_feel = 60`).
+pub const SAT_MAX: f32 = 0.17;
+/// The front slip angle passes through a soft deadband of this many degrees first (the ±2° noise on straights).
+pub const ALPHA_DEADBAND_DEG: f32 = 1.0;
+/// The fronts must roll forward faster than this (m/s, mean of the front axle) for the aligning torque and the
+/// spring hand-over: reversing, atan2(vlat, |vlong|) would turn them anti-centring.
+pub const FORWARD_MIN_VLONG: f32 = 1.5;
+/// The steady tyre forces ease in and out over this long (s): reversing, a stale or a dropped state.
+pub const RAMP_S: f32 = 0.3;
 /// The front load ratio (to static) is capped here (hard braking reads 1.3-1.5).
 pub const LOAD_RATIO_MAX: f32 = 1.6;
 /// At full blend (`tyre_feel = 100`, full speed) the speed spring keeps this share; the aligning torque does the rest.
@@ -162,13 +170,81 @@ impl TyreState {
     }
 }
 
-/// What the force feedback gets from the tyres: the state, the game's clock (ms, slowed in slow motion) and the
-/// game's time factor (1 normal, under 1 in slow motion: the vibrations slow down with it).
+impl TyreState {
+    /// The front axle rolls forward: the mean vlong of the readable fronts is over [`FORWARD_MIN_VLONG`].
+    pub fn forward(&self) -> bool {
+        let (n, sum) = self.wheels[..2]
+            .iter()
+            .flatten()
+            .filter(|w| w.vlong.is_finite())
+            .fold((0u32, 0.0f32), |(n, s), w| (n + 1, s + w.vlong));
+        n > 0 && sum / n as f32 > FORWARD_MIN_VLONG
+    }
+}
+
+/// The steady part of the tyre effects: the spring hand-over, the aligning torque and the flat pull.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Steady {
+    pub blend: f32,
+    pub sat: f32,
+    pub pull: f32,
+}
+
+/// What the force feedback gets from the tyres: the state, the game's clock (ms, slowed in slow motion), the game's
+/// time factor (1 normal, under 1 in slow motion: the vibrations slow down with it), and the steady forces as eased
+/// by a [`TyreRamp`] (None: as `state` gives them, at once).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TyreFeel {
     pub state: TyreState,
     pub game_ms: u64,
     pub time_factor: f32,
+    pub steady: Option<Steady>,
+}
+
+/// Eases the steady tyre forces in and out over [`RAMP_S`]: while the state is live (driving forward) they follow
+/// it with the weight ramping up to 1; when it stops (reversing, stale, dropped) the last live values fade to 0.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TyreRamp {
+    w: f32,
+    held: Steady,
+}
+
+impl TyreRamp {
+    /// One tick, `dt_s` after the last: `live` the steady forces now (None: not live).
+    pub fn step(&mut self, live: Option<Steady>, dt_s: f32) -> Steady {
+        let dt = if dt_s.is_finite() { dt_s.clamp(0.0, 1.0) } else { 0.0 };
+        let up = match live {
+            Some(l) => {
+                self.held = l;
+                true
+            }
+            None => false,
+        };
+        let step = dt / RAMP_S;
+        self.w = if up { (self.w + step).min(1.0) } else { (self.w - step).max(0.0) };
+        Steady { blend: self.held.blend * self.w, sat: self.held.sat * self.w, pull: self.held.pull * self.w }
+    }
+
+    /// Still easing out (or live): the forces are not 0 yet.
+    pub fn active(&self) -> bool {
+        self.w > 0.0
+    }
+
+    pub fn reset(&mut self) {
+        *self = TyreRamp::default();
+    }
+}
+
+/// The soft deadband on a slip angle (degrees): 0 at 0, quadratic up to 2 × [`ALPHA_DEADBAND_DEG`], then the angle
+/// less the deadband (continuous with its slope: no step).
+pub fn deadband(alpha_deg: f32) -> f32 {
+    if !alpha_deg.is_finite() {
+        return 0.0;
+    }
+    let m = alpha_deg.abs();
+    let knee = 2.0 * ALPHA_DEADBAND_DEG;
+    let out = if m < knee { m * m / (2.0 * knee) } else { m - ALPHA_DEADBAND_DEG };
+    out.copysign(alpha_deg)
 }
 
 /// A car rolling straight at `kmh` on road, static loads (1955 kg, front 45%), fronts at the slip angle `alpha_f`
@@ -366,8 +442,14 @@ pub struct TyreOut {
     /// Off-road texture and flat vibration: (share of full force, Hz in game time).
     pub texture: Option<(f32, f32)>,
     pub flat_vib: Option<(f32, f32)>,
-    /// Wheelspin or burnout.
+    /// Wheelspin or burnout (with `damage_feel` > 0).
     pub spin: bool,
+}
+
+impl TyreOut {
+    pub fn steady(&self) -> Steady {
+        Steady { blend: self.blend, sat: self.sat, pull: self.pull }
+    }
 }
 
 /// The tyre effects for `t` at `game_ms` (the game's clock) with `s`'s `tyre_feel`, `surface_feel` and
@@ -376,10 +458,12 @@ pub fn effects(t: &TyreState, game_ms: u64, s: &Settings) -> TyreOut {
     let kmh = t.speed_kmh();
     let fade = speed_fade(kmh);
     // The aligning torque fades in with speed, as the spring hands over to it, weighted by tyre_feel; the
-    // fronts' sign is kept as it comes (in oversteer it points toward the slide: the counter-steer cue).
-    let blend = fade * pct(s.tyre_feel);
+    // fronts' sign is kept as it comes (in oversteer it points toward the slide: the counter-steer cue). Only while
+    // the fronts roll forward: reversing, the slip angle's sign would make it anti-centring.
+    let forward = t.forward();
+    let blend = if forward { fade * pct(s.tyre_feel) } else { 0.0 };
     let sat = match t.alpha_f_deg {
-        Some(a) if blend > 0.0 => blend * SAT_MAX * sat_curve(a) * t.front_load_ratio(),
+        Some(a) if blend > 0.0 => blend * SAT_MAX * sat_curve(deadband(a)) * t.front_load_ratio(),
         _ => 0.0,
     };
     let texture = t
@@ -387,7 +471,7 @@ pub fn effects(t: &TyreState, game_ms: u64, s: &Settings) -> TyreOut {
         .filter(|_| s.surface_feel > 0)
         .map(|m| texture(kmh, m, game_ms, s.surface_feel))
         .filter(|&(a, _)| a > 0.0);
-    let pull = flat_pull(t.flats(), fade, s.damage_feel);
+    let pull = if forward { flat_pull(t.flats(), fade, s.damage_feel) } else { 0.0 };
     let vib = FLAT_VIB * pct(s.damage_feel) * fade;
     let flat_vib = t
         .wheels
@@ -396,7 +480,7 @@ pub fn effects(t: &TyreState, game_ms: u64, s: &Settings) -> TyreOut {
         .find(|w| w.flat())
         .filter(|_| vib > 0.0)
         .map(|w| (vib, rotation_hz(w.omega)));
-    TyreOut { blend, sat, pull, texture, flat_vib, spin: t.spinning() }
+    TyreOut { blend, sat, pull, texture, flat_vib, spin: s.damage_feel > 0 && t.spinning() }
 }
 
 #[cfg(test)]
@@ -634,19 +718,19 @@ mod tests {
     fn the_tyre_effects_scale_with_their_settings() {
         let s = Settings { tyre_feel: 100, surface_feel: 100, damage_feel: 100, ..Settings::default() };
         // At speed, at the peak slip angle, static load: SAT_MAX, the spring fully handed over.
-        let out = effects(&state(80.0, SAT_PEAK_DEG), 0, &s);
+        let out = effects(&state(80.0, PEAK), 0, &s);
         assert!((out.sat - SAT_MAX).abs() < 1e-5, "{out:?}");
         assert_eq!(out.blend, 1.0);
         assert!(effects(&state(80.0, -3.0), 0, &s).sat < 0.0, "left slip: pushes left");
         // tyre_feel scales both.
-        let half = effects(&state(80.0, SAT_PEAK_DEG), 0, &Settings { tyre_feel: 50, ..s.clone() });
+        let half = effects(&state(80.0, PEAK), 0, &Settings { tyre_feel: 50, ..s.clone() });
         assert!((half.sat - SAT_MAX / 2.0).abs() < 1e-5 && (half.blend - 0.5).abs() < 1e-6, "{half:?}");
         // Faded in with speed.
-        let slow = effects(&state(17.5, SAT_PEAK_DEG), 0, &s);
+        let slow = effects(&state(17.5, PEAK), 0, &s);
         assert!((slow.blend - 0.5).abs() < 1e-5 && (slow.sat - SAT_MAX / 2.0).abs() < 1e-5, "{slow:?}");
-        assert_eq!(effects(&state(4.0, SAT_PEAK_DEG), 0, &s), TyreOut::default(), "under 5 km/h: nothing");
+        assert_eq!(effects(&state(4.0, PEAK), 0, &s), TyreOut::default(), "under 5 km/h: nothing");
         // Heavier front axle, heavier torque.
-        let mut heavy = state(80.0, SAT_PEAK_DEG);
+        let mut heavy = state(80.0, PEAK);
         for w in heavy.wheels[..2].iter_mut().flatten() {
             w.load *= 1.2;
         }
@@ -672,10 +756,86 @@ mod tests {
         }
         assert!((effects(&fl, 0, &s).pull + FLAT_PULL).abs() < 1e-6);
         assert!(effects(&TyreState { burnout: true, ..state(80.0, 0.0) }, 0, &s).spin);
-        // All three at 0: nothing but the spin flag (scaled by `rumble` in the mix).
+        // All three at 0: nothing at all (the spin rumble goes with damage_feel too).
         let zero = Settings { tyre_feel: 0, surface_feel: 0, damage_feel: 0, ..Settings::default() };
-        for t in [state(80.0, SAT_PEAK_DEG), off, fl] {
+        for t in [state(80.0, PEAK), off, fl, TyreState { burnout: true, ..state(80.0, 0.0) }] {
             assert_eq!(effects(&t, 0, &zero), TyreOut::default(), "{t:?}");
         }
+        // The default tyre_feel (60) gives about 10% of full force at the peak.
+        let d = effects(&state(80.0, PEAK), 0, &Settings::default()).sat;
+        assert!((d - 0.10).abs() < 0.005, "{d}");
+    }
+
+    /// The peak of the torque after the deadband.
+    const PEAK: f32 = SAT_PEAK_DEG + ALPHA_DEADBAND_DEG;
+
+    #[test]
+    fn reversing_gives_no_aligning_torque_nor_spring_hand_over() {
+        let s = Settings { tyre_feel: 100, surface_feel: 100, damage_feel: 100, ..Settings::default() };
+        for kmh in [10.0f32, 30.0] {
+            for alpha in [-25.0f32, -8.0, -3.0, 3.0, 8.0, 25.0] {
+                let back = state(-kmh, alpha);
+                assert!(!back.forward(), "{kmh} {alpha}");
+                let out = effects(&back, 0, &s);
+                assert_eq!((out.sat, out.blend, out.pull), (0.0, 0.0, 0.0), "reversing at {kmh} km/h, {alpha} deg");
+                // A flat front pulls no more either.
+                let mut fl = back;
+                if let Some(w) = fl.wheels[0].as_mut() {
+                    w.integrity = 0.0;
+                }
+                assert_eq!(effects(&fl, 0, &s).steady(), Steady::default());
+            }
+        }
+        // Forward over 1.5 m/s: on; creeping forward under it: off.
+        assert!(state(6.0, 0.0).forward());
+        assert!(!state(5.0, 0.0).forward());
+        assert!(!TyreState::default().forward(), "no fronts read");
+    }
+
+    #[test]
+    fn the_slip_angle_has_a_soft_deadband() {
+        assert_eq!(deadband(0.0), 0.0);
+        assert!((deadband(1.0) - 0.25).abs() < 1e-6, "quadratic inside the knee");
+        assert!((deadband(2.0) - 1.0).abs() < 1e-6, "meets the line at the knee");
+        assert!((deadband(5.0) - 4.0).abs() < 1e-6);
+        assert_eq!(deadband(-5.0), -deadband(5.0));
+        assert_eq!(deadband(f32::NAN), 0.0);
+        // Continuous, monotone, no step anywhere.
+        let mut last = 0.0f32;
+        for i in 1..=400 {
+            let v = deadband(i as f32 * 0.01);
+            assert!(v >= last && v - last < 0.011, "{}", i as f32 * 0.01);
+            last = v;
+        }
+        // Noise on a straight (±1 degree) gives a quarter of what it did: a quiet centre.
+        let s = Settings { tyre_feel: 100, ..Settings::default() };
+        let quiet = effects(&state(80.0, 1.0), 0, &s).sat;
+        assert!(quiet > 0.0 && quiet < 0.3 * SAT_MAX * sat_curve(1.0), "{quiet}");
+    }
+
+    #[test]
+    fn the_ramp_eases_the_steady_forces_in_and_out_over_300_ms() {
+        let live = Steady { blend: 1.0, sat: 0.17, pull: -0.08 };
+        let mut r = TyreRamp::default();
+        assert!(!r.active());
+        // In: 0.1 s = a third.
+        let a = r.step(Some(live), 0.1);
+        assert!((a.blend - 1.0 / 3.0).abs() < 1e-5 && (a.sat - 0.17 / 3.0).abs() < 1e-5, "{a:?}");
+        let b = r.step(Some(live), 0.25);
+        assert_eq!(b, live, "full after 0.3 s");
+        // Out (reversing, stale, dropped): the last live values fade, never a step.
+        let c = r.step(None, 0.15);
+        assert!((c.blend - 0.5).abs() < 1e-5 && (c.pull + 0.04).abs() < 1e-5, "{c:?}");
+        assert!(r.active());
+        assert_eq!(r.step(None, 0.2), Steady::default(), "0 at the end, never below");
+        assert!(!r.active());
+        assert_eq!(r.step(None, 1.0), Steady::default());
+        // Live again: from 0, following the new values.
+        let n = Steady { blend: 0.5, sat: -0.1, pull: 0.0 };
+        let d = r.step(Some(n), 0.03);
+        assert!((d.sat + 0.01).abs() < 1e-5, "{d:?}");
+        r.reset();
+        assert!(!r.active());
+        assert_eq!(r.step(None, f32::NAN), Steady::default());
     }
 }

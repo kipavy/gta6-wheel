@@ -736,8 +736,9 @@ pub(crate) fn start(base: usize) {
                 walk_time.restart();
             }
             // Phase 2 force feedback: the tyre signals of the vehicle the wheel drives (reads only), published with
-            // their time for the runtime; nothing while paused.
-            let (state, lines) = if IN_PLAY.load(Acquire) {
+            // their time for the runtime; nothing while paused (the walk reads the pause flags: NotInPlay) or while
+            // the time scale reads 0.
+            let (state, lines) = if IN_PLAY.load(Acquire) && !crate::slowmo::time_stopped() {
                 feel.poll(&mem, veh, handle, link.comp, link.sim, ms())
             } else {
                 (None, Vec::new())
@@ -793,6 +794,8 @@ pub(crate) fn start(base: usize) {
         let mut scale_told = false;
         loop {
             let (scale, reads) = crate::slowmo::time_scale(&mut slots);
+            // A pause reads 0 on the main scale: the tyre feel publishes nothing then.
+            crate::slowmo::publish_stopped(&reads);
             let now_ms = ms();
             if !scale_told {
                 scale_told = true;
