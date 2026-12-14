@@ -316,21 +316,23 @@ mod tests {
         s.spring = 30;
         s.spring_speed = 40;
         s.damper = 15;
-        let at = |speed: f32, kg: Option<f32>| compute(Some(&CarState { mass_kg: kg, ..car(speed) }), (0, 0), &s);
+        fn at(s: &Settings, speed: f32, kg: Option<f32>) -> Effects {
+            compute(Some(&CarState { mass_kg: kg, ..car(speed) }), (0, 0), s)
+        }
         // Mass unknown: exactly as before.
-        assert_eq!(at(0.0, None), compute(Some(&car(0.0)), (0, 0), &s));
-        assert_eq!(at(0.8, None), compute(Some(&car(0.8)), (0, 0), &s));
-        assert_eq!(at(0.0, Some(1400.0)), compute(Some(&car(0.0)), (0, 0), &s), "reference mass: x1");
+        assert_eq!(at(&s, 0.0, None), compute(Some(&car(0.0)), (0, 0), &s));
+        assert_eq!(at(&s, 0.8, None), compute(Some(&car(0.8)), (0, 0), &s));
+        assert_eq!(at(&s, 0.0, Some(1400.0)), compute(Some(&car(0.0)), (0, 0), &s), "reference mass: x1");
         // City car 1580 kg (x1.062): parked 30% -> 31.9% -> 3200; damper 1500 -> 1593 -> 1600.
-        let e = at(0.0, Some(1580.0));
+        let e = at(&s, 0.0, Some(1580.0));
         assert_eq!((e.spring_coeff, e.damper_coeff), (3200, 1600));
         // Bus (x2): parked 6000 / 3000; at speed 70% -> 100% capped; damper at speed 750 -> 1500.
-        let e = at(0.0, Some(10_000.0));
+        let e = at(&s, 0.0, Some(10_000.0));
         assert_eq!((e.spring_coeff, e.damper_coeff), (6000, 3000));
-        let e = at(1.0, Some(10_000.0));
+        let e = at(&s, 1.0, Some(10_000.0));
         assert_eq!((e.spring_coeff, e.damper_coeff), (10_000, 1500));
         // Light (x0.6): parked 1800 / 900.
-        let e = at(0.0, Some(400.0));
+        let e = at(&s, 0.0, Some(400.0));
         assert_eq!((e.spring_coeff, e.damper_coeff), (1800, 900));
         // Spring in steps of 100, damper in its old steps of 50 (750 at speed), inside the device's 0..10000.
         s.spring = 100;
@@ -338,9 +340,9 @@ mod tests {
         s.weight_max = 4.0;
         for kg in [300.0, 1580.0, 2205.0, 10_000.0, 60_000.0] {
             for i in 0..=20 {
-                let e = at(i as f32 / 20.0, Some(kg));
+                let e = at(&s, i as f32 / 20.0, Some(kg));
                 assert!(e.spring_coeff % 100 == 0 && (0..=10_000).contains(&e.spring_coeff), "{kg} {i}: {e:?}");
-                assert!(e.damper_coeff % 50 == 0 &&(0..=10_000).contains(&e.damper_coeff), "{kg} {i}: {e:?}");
+                assert!(e.damper_coeff % 50 == 0 && (0..=10_000).contains(&e.damper_coeff), "{kg} {i}: {e:?}");
             }
         }
         // The end stop still adds on top, capped.
@@ -348,7 +350,7 @@ mod tests {
         assert_eq!(compute(Some(&past), (0, 0), &s).spring_coeff, 10_000);
         // weight_by_mass = 0: as before.
         s.weight_by_mass = false;
-        assert_eq!(at(0.3, Some(10_000.0)), compute(Some(&car(0.3)), (0, 0), &s));
+        assert_eq!(at(&s, 0.3, Some(10_000.0)), compute(Some(&car(0.3)), (0, 0), &s));
     }
 
     #[test]
