@@ -233,7 +233,8 @@ pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
         }
     }
     // R13: at a stop the brake holds the car with the handbrake (ORed with whatever already presses RB).
-    // Judged on the measured trusted matrix speed only (never the prediction, never the gearbox estimate).
+    // Judged on the measured trusted matrix speed (the prediction only under 3 km/h measured, where the brake let go
+    // on it; never the gearbox estimate).
     let measured = d.matrix.map(|(v, _)| v);
     let handbrake = routing.is_some()
         && pedals::hold_with_handbrake(gear, d.out.mode, measured, speed, gas, brake, d.handbrake_held);

@@ -15,7 +15,9 @@
 //! - e: 1st at a standstill (gear 1 shown, the car stays put; the downshift test is skipped);
 //! - f: reverse, throttle 0.4 until -5 km/h (gear R shown, no gear change once R is shown: no R/1 flapping);
 //! - g: brake 1.0 to a stop, then a 1 s window as in c, never above +1 km/h (no forward lurch);
-//! - h: neutral for 0.5 s (gear N shown), then control goes back to the driver.
+//! - h: 1st (gear 1 shown), then neutral for 0.5 s (gear N shown): a real N, 1st engaged under it (our neutral keeps
+//!   the engaged gear: straight from R, Sequential and Automatic would hold R after the test); then control goes
+//!   back to the driver.
 //!
 //! Aborted at once, every input released and the normal routing back, when the driver touches any real input (a
 //! pad, the wheel, any key but the trigger key; the trigger key pressed again too), leaves the seat, the gearbox
@@ -114,6 +116,8 @@ struct Track {
     slow_ms: Option<u64>,
     slow_kmh: f32,
     win_max_abs: f32,
+    /// Step h: when N was first shown after 1st.
+    neutral_ms: Option<u64>,
 }
 
 impl Track {
@@ -157,6 +161,9 @@ impl Track {
         if self.slow_ms.is_some() {
             self.win_max_abs = self.win_max_abs.max(kmh.abs());
         }
+        if step == 7 && self.gear_ok_ms.is_some() && self.neutral_ms.is_none() && gear == Some(0) {
+            self.neutral_ms = Some(now);
+        }
     }
 
     fn max_abs(&self) -> f32 {
@@ -197,13 +204,16 @@ fn controls(step: usize, shown: bool) -> Controls {
         4 => c(GearCommand::Hold(1), 0.0, 0.0),
         5 => c(GearCommand::Hold(-1), 0.4, 0.0),
         6 => c(GearCommand::Hold(-1), 0.0, 1.0),
-        _ => c(GearCommand::Hold(0), 0.0, 0.0),
+        // h: 1st until it is shown, then neutral over it (a real N); never any throttle.
+        _ if shown => c(GearCommand::Hold(0), 0.0, 0.0),
+        _ => c(GearCommand::Hold(1), 0.0, 0.0),
     }
 }
 
 fn expected_gear(step: usize) -> Option<i32> {
     Some(match step {
-        0 | 4 => 1,
+        // h: 1st first, then N over it.
+        0 | 4 | 7 => 1,
         1 | 2 => 2,
         5 | 6 => -1,
         _ => 0,
@@ -219,7 +229,7 @@ fn describe(step: usize) -> &'static str {
         4 => "1st at a standstill (downshift test skipped)",
         5 => "reverse, throttle 0.4 until -5 km/h (gear R, no R/1 flapping)",
         6 => "brake 1.0 to a stop, held 1 s (no forward lurch: never above +1 km/h)",
-        _ => "neutral, then control back to the driver",
+        _ => "1st, then neutral for 0.5 s (a real N: 1st engaged under it, not R), then control back to the driver",
     }
 }
 
@@ -342,7 +352,19 @@ fn verdict(step: usize, t: &Track, now: u64, kmh: f32) -> Option<(bool, String)>
             )
         }),
         6 => stop_verdict(step, t, now, kmh, 1000),
-        _ => (el >= 500).then(|| (t.gear == Some(0), format!("gear {}", gear_name(t.gear)))),
+        // A real N: shown 0.5 s over 1st (our neutral keeps the engaged gear: straight from R it would keep R, and
+        // Sequential or Automatic would hold R once the driver has the car back).
+        _ => t.neutral_ms.filter(|&n| now.saturating_sub(n) >= 500).map(|n| {
+            (
+                t.gear == Some(0),
+                format!(
+                    "gear {}, 1st engaged under it: 1 shown after {}, N {} ms later",
+                    gear_name(t.gear),
+                    after(t.gear_ok_ms, t.start_ms),
+                    n.saturating_sub(t.gear_ok_ms.unwrap_or(n))
+                ),
+            )
+        }),
     }
 }
 

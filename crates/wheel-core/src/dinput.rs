@@ -789,7 +789,10 @@ mod win {
             };
             match open(&di, &found[i], hwnd, s, probe_only) {
                 Ok(mut o) => {
-                    if probe_only {
+                    // The same device lost earlier and not read since: its lines are not repeated (the probe-only
+                    // note too: a device lost and reopened every 3 s would log it each time).
+                    let quiet = self.quiet == Some(o.guid);
+                    if probe_only && !quiet {
                         let (v, p) = found[i].dev.vidpid;
                         self.note(format!(
                             "probe: no wheel found ({}), logging the input of {:?} VID_{v:04X}&PID_{p:04X} only: \
@@ -801,7 +804,7 @@ mod win {
                             },
                             o.name
                         ));
-                    } else if self.quiet != Some(o.guid) {
+                    } else if !probe_only && !quiet {
                         self.note(format!("wheel found: {}", o.name));
                         log::line(if o.fx.is_some() { "ffb: on" } else { "ffb: unsupported" });
                         if o.foreground {

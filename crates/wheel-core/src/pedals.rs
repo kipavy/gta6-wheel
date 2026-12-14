@@ -12,9 +12,9 @@
 //!   the car rolls forward faster than [`STOPPED_KMH`], so braking to a stop never engages the game's reverse;
 //!   rolling backward faster than that (a slope), the brake is the game's RT, which brakes a car rolling back
 //!   (ruling R11);
-//! - at a stop (measured trusted speed under [`HOLD_ENGAGE_KMH`], released over [`HOLD_RELEASE_KMH`]), the brake
-//!   pedal holds the car with the game's handbrake (pad RB) while
-//!   the throttle is released (ruling R13, [`hold_with_handbrake`]).
+//! - at a stop (measured trusted speed at or under [`HOLD_ENGAGE_KMH`], where the brake lets go, released over
+//!   [`HOLD_RELEASE_KMH`]), the brake pedal holds the car with the game's handbrake (pad RB) while the throttle is
+//!   released (ruling R13, [`hold_with_handbrake`]): held, the brake pedal never leaves the car free to creep.
 //!
 //! The speed given is the one [`predicted_kmh`] expects a moment ahead, so the brake is let go just before the
 //! stop, not after it (the game would start reversing in between). [`MatrixTrust`] drops the vehicle's own speed
@@ -159,9 +159,11 @@ impl MatrixTrust {
 
 /// A pedal past this counts as pressed for [`hold_with_handbrake`].
 pub const HOLD_PEDAL: f32 = 0.05;
-/// R13 engages under this measured speed (km/h, either way)...
-pub const HOLD_ENGAGE_KMH: f32 = 1.5;
-/// ...and, once holding, lets go over this one (hysteresis: no alternation around a threshold).
+/// R13 engages at or under this measured speed (km/h, either way): where the brake pedal stops braking
+/// ([`STOPPED_KMH`]), so the brake held never leaves the car free to creep in gear in between...
+pub const HOLD_ENGAGE_KMH: f32 = STOPPED_KMH;
+/// ...and, once holding, lets go over this one (hysteresis: no alternation around a threshold). Under it, it also
+/// engages when the prediction reads a stop (the brake let go on it: slowing down, a tenth of a second ahead).
 pub const HOLD_RELEASE_KMH: f32 = 3.0;
 
 /// Ruling R13: with a manual gearbox (H-pattern or sequential, the pedals routed by gear), the brake pedal pressed
@@ -169,10 +171,12 @@ pub const HOLD_RELEASE_KMH: f32 = 3.0;
 /// on a slope or at a light without the game's brake-to-reverse. Let go as soon as the brake is released or the
 /// throttle pressed.
 ///
-/// Stopped is judged on `measured_kmh`, the vehicle's own trusted (matrix) speed as measured, never a prediction
-/// (braking hard, or an impact, would read 0 at speed) nor the gearbox estimate (its creep reads 0): None never
-/// holds. Engages under [`HOLD_ENGAGE_KMH`]; while `held` (last tick's answer) stays until over
-/// [`HOLD_RELEASE_KMH`]. A NaN speed never holds.
+/// Stopped is judged on `measured_kmh`, the vehicle's own trusted (matrix) speed as measured, never the gearbox
+/// estimate (its creep reads 0): None never holds. It engages at or under [`HOLD_ENGAGE_KMH`] (the brake pedal
+/// lets go there: no gap where it does nothing), or under [`HOLD_RELEASE_KMH`] when `predicted_kmh` (the speed
+/// [`map_pedals`] was given, [`predicted_kmh`]) is at or under [`STOPPED_KMH`]: the brake already let go on the
+/// prediction. A prediction alone never holds (braking hard, or an impact, reads 0 at speed). While `held` (last
+/// tick's answer) it stays until over [`HOLD_RELEASE_KMH`]. A NaN speed never holds.
 pub fn hold_with_handbrake(
     gear: Option<i32>,
     mode: GearMode,
@@ -182,13 +186,19 @@ pub fn hold_with_handbrake(
     brake: f32,
     held: bool,
 ) -> bool {
-    let _ = predicted_kmh;
-    let limit = if held { HOLD_RELEASE_KMH } else { HOLD_ENGAGE_KMH };
+    let stopped = |v: f32| {
+        let v = v.abs();
+        if held {
+            v < HOLD_RELEASE_KMH
+        } else {
+            v <= HOLD_ENGAGE_KMH || (v < HOLD_RELEASE_KMH && predicted_kmh.abs() <= STOPPED_KMH)
+        }
+    };
     gear.is_some()
         && mode != GearMode::Automatic
         && brake > HOLD_PEDAL
         && !(throttle > HOLD_PEDAL)
-        && measured_kmh.is_some_and(|v| v.abs() < limit)
+        && measured_kmh.is_some_and(stopped)
 }
 
 #[cfg(test)]

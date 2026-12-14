@@ -499,9 +499,11 @@ impl Watcher {
 
     fn load(&mut self) -> Option<Settings> {
         self.mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
-        match std::fs::read_to_string(&self.path) {
-            Ok(text) => {
-                let (s, warnings) = Settings::parse(&text);
+        // Lossy: a byte that is not UTF-8 (an ini saved as Latin-1, an accent in a comment) costs that character only,
+        // never every setting.
+        match std::fs::read(&self.path) {
+            Ok(bytes) => {
+                let (s, warnings) = Settings::parse(&String::from_utf8_lossy(&bytes));
                 for w in warnings {
                     log::line(format_args!("settings: {w}"));
                 }

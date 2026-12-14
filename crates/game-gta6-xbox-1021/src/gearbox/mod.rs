@@ -138,8 +138,48 @@ static SHAPE: AtomicU64 = AtomicU64::new(0);
 /// The shape last told or seen at the found line (0: none yet for this car), and when it was told (ms).
 static SHAPE_TOLD: AtomicU64 = AtomicU64::new(0);
 static SHAPE_TOLD_AT: AtomicU64 = AtomicU64::new(0);
+/// The shapes seen for this car (the found one and those told), for [`shape_news`]'s de-dup; cleared when a car is
+/// found. Locked only when the shape changes.
+static SHAPES_SEEN: Mutex<ShapesSeen> = Mutex::new(ShapesSeen::new());
 /// At most one `gear count now` line this often (ms); the latest shape is told once the time has passed.
 const SHAPE_TELL_MS: u64 = 2000;
+/// The shapes [`ShapesSeen`] keeps per car.
+const SHAPES_KEPT: usize = 8;
+
+/// The shapes seen for one car (at most [`SHAPES_KEPT`], the oldest dropped).
+#[derive(Debug)]
+struct ShapesSeen {
+    shapes: [u64; SHAPES_KEPT],
+    len: usize,
+}
+
+impl ShapesSeen {
+    const fn new() -> Self {
+        ShapesSeen { shapes: [0; SHAPES_KEPT], len: 0 }
+    }
+    fn as_slice(&self) -> &[u64] {
+        self.shapes.get(..self.len).unwrap_or(&[])
+    }
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+    fn add(&mut self, shape: u64) {
+        if shape == 0 || self.as_slice().contains(&shape) {
+            return;
+        }
+        if self.len < SHAPES_KEPT {
+            if let Some(s) = self.shapes.get_mut(self.len) {
+                *s = shape;
+                self.len += 1;
+            }
+        } else {
+            self.shapes.rotate_left(1);
+            if let Some(s) = self.shapes.last_mut() {
+                *s = shape;
+            }
+        }
+    }
+}
 /// The drive states the clutch replaced, put back at the next update's entry.
 static DRIVE: Mutex<DriveCut> = Mutex::new(DriveCut::new());
 /// The player's held gear, watched for the game moving off it (game thread).
@@ -1042,13 +1082,14 @@ fn forward_count(shape: u64) -> Option<i32> {
 }
 
 /// What a shape seen at an update says, against the one `told` at `told_at`: None, nothing to do; Some(None), the
-/// first one for this car (remembered, the found line told it); Some(Some(line)), a change to tell (at most every
+/// first one for this car (remembered, the found line told it) or one already `seen` for this car (told or found:
+/// a cap flapping on and off logs each shape once per car); Some(Some(line)), a change to tell (at most every
 /// [`SHAPE_TELL_MS`]).
-fn shape_news(told: u64, shape: u64, told_at: u64, now: u64, _seen: &[u64]) -> Option<Option<String>> {
+fn shape_news(told: u64, shape: u64, told_at: u64, now: u64, seen: &[u64]) -> Option<Option<String>> {
     if shape == told || shape == 0 {
         return None;
     }
-    if told == 0 {
+    if told == 0 || seen.contains(&shape) {
         return Some(None);
     }
     if now.saturating_sub(told_at) < SHAPE_TELL_MS {
@@ -1832,6 +1873,7 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
             SEQ_HELD.store(i32::MIN, Relaxed);
             SHAPE.store(0, Relaxed);
             SHAPE_TOLD.store(0, Relaxed);
+            SHAPES_SEEN.lock().unwrap_or_else(PoisonError::into_inner).clear();
         }
         LOGGED_GEAR.store(i32::MIN, Relaxed);
         let why: String = match verdict.how {
@@ -1872,9 +1914,11 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     SHAPE.store(shape, Relaxed);
     let told = SHAPE_TOLD.load(Relaxed);
     if told != shape {
-        if let Some(line) = shape_news(told, shape, SHAPE_TOLD_AT.load(Relaxed), now, &[]) {
+        let mut seen = SHAPES_SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(line) = shape_news(told, shape, SHAPE_TOLD_AT.load(Relaxed), now, seen.as_slice()) {
             // One overlapping update tells it.
             if SHAPE_TOLD.compare_exchange(told, shape, Relaxed, Relaxed).is_ok() {
+                seen.add(shape);
                 SHAPE_TOLD_AT.store(now, Relaxed);
                 if let Some(line) = line {
                     queue_log(line);
@@ -2915,6 +2959,19 @@ mod tests {
         assert_eq!(shape_news(s7, s1, 2100, 9000, &[s1, s7]), Some(None), "back to the found shape");
         assert_eq!(shape_news(s1, s7, 9000, 20000, &[s1, s7]), Some(None), "back to a told shape");
         assert_eq!(shape_news(s1, shape_of(&capped), 9000, 20000, &[s1, s7]).map(|l| l.is_some()), Some(true), "a new one");
+        // What it keeps per car: each shape once, the oldest dropped past 8, cleared for the next car.
+        let mut seen = ShapesSeen::new();
+        for s in [s1, s7, s1, 0] {
+            seen.add(s);
+        }
+        assert_eq!(seen.as_slice(), [s1, s7]);
+        for s in 100..107 {
+            seen.add(s);
+        }
+        assert_eq!(seen.as_slice().len(), SHAPES_KEPT);
+        assert!(!seen.as_slice().contains(&s1) && seen.as_slice().contains(&s7) && seen.as_slice().contains(&106));
+        seen.clear();
+        assert!(seen.as_slice().is_empty());
     }
 
     #[test]

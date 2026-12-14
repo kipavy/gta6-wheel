@@ -41,7 +41,8 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
   brakes while rolling forward (and, on a slope, while rolling back) but never at a standstill, so **braking to a
   stop never backs the car up** (the stock game reverses on the brake at a standstill); the brake lets go a tenth of
   a second before the stop. **At a stop the brake holds the car with the handbrake** (as if pressing the pad's RB)
-  until you release the brake or press the throttle, so it stays put on a slope or at a light. Automatic and electric
+  until you release the brake or press the throttle, so it stays put on a slope or at a light; it takes over where
+  the brake lets go (2 km/h), so holding the brake never lets the car creep in gear. Automatic and electric
   cars keep the stock pedals.
 
 ### Force feedback (phase 1)
@@ -123,7 +124,7 @@ logs one line per step in `gta6_wheel.log`:
 | e | 1st at a standstill (downshift test skipped) | gear 1 shown, under 2 km/h |
 | f | reverse, throttle 0.4 until -5 km/h | gear R shown, no gear change once R is shown (no R/1 flapping) |
 | g | brake 1.0 to a stop; 1 s window as in c | never above +1 km/h (no forward lurch), stopped at the end |
-| h | neutral 0.5 s, then control back to you | gear N shown |
+| h | 1st, then neutral 0.5 s, then control back to you | gear 1 shown, then N shown 0.5 s (a real N: 1st engaged under it, so Sequential and Automatic never hold R after the test) |
 
 `autotest: step <x> PASS|FAIL (<measured>)` per step, then `autotest: summary n/8 PASS` (`n/7 PASS (skipped: b)` when b is skipped). The test stops at once
 (every input released, normal control back) when you touch anything (a pad button, stick or trigger, the wheel, a
