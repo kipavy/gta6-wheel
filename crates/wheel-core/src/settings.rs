@@ -51,6 +51,9 @@ pub struct Settings {
     pub steer_lock_default_deg: f32,
     /// 1: the game's speed-sensitive steering reduction stays stock; 0: removed for the player's car (not active yet).
     pub speed_steer_reduction: bool,
+    /// Direct steering (on by default): the road wheels follow the wheel exactly, set where the game turns its steering
+    /// into wheel angles (no game smoothing or speed-sensitive reduction). The hook is installed at start only.
+    pub steer_direct: bool,
     pub axis_steer: AxisMap,
     pub axis_gas: AxisMap,
     pub axis_brake: AxisMap,
@@ -83,6 +86,14 @@ pub struct Settings {
     pub impact_threshold_g: f32,
     /// The front/rear threshold (g, 1..30; higher: a change of the game's speed reads as a front/rear change).
     pub impact_threshold_long_g: f32,
+    /// The jolts are also felt as a passenger of a car (the wheel does not follow the road); 0 = driver only.
+    pub passenger_impacts: bool,
+    /// The game's auto-drive is handled (steering neutral, the game's gears, the follow); 0 = ignored entirely.
+    pub autodrive: bool,
+    /// During the game's auto-drive the wheel turns by itself to follow the car (real wheel; fake wheel: logged).
+    pub autodrive_follow: bool,
+    /// The follow's largest force (0..1 of the wheel's full force).
+    pub autodrive_follow_strength: f32,
     pub probe: bool,
     pub probe_env: bool,
     pub fake_wheel: bool,
@@ -119,6 +130,7 @@ fn builtin() -> Settings {
         heavy_kg: 3500.0,
         steer_lock_default_deg: 40.0,
         speed_steer_reduction: true,
+        steer_direct: true,
         axis_steer: am(Axis::X),
         axis_gas: am(Axis::Y),
         axis_brake: am(Axis::Rz),
@@ -143,6 +155,10 @@ fn builtin() -> Settings {
         impact_strength: 0.7,
         impact_threshold_g: 2.5,
         impact_threshold_long_g: 4.0,
+        passenger_impacts: true,
+        autodrive: true,
+        autodrive_follow: true,
+        autodrive_follow_strength: 0.3,
         probe: false,
         probe_env: false,
         fake_wheel: false,
@@ -307,6 +323,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "heavy_kg" => s.heavy_kg = parse_f32(v, 500.0, 100_000.0)?,
         "steer_lock_default_deg" => s.steer_lock_default_deg = parse_f32(v, 10.0, 80.0)?,
         "speed_steer_reduction" => s.speed_steer_reduction = parse_bool(v)?,
+        "steer_direct" => s.steer_direct = parse_bool(v)?,
         "steer" => s.axis_steer = parse_axis(v)?,
         "gas" => s.axis_gas = parse_axis(v)?,
         "brake" => s.axis_brake = parse_axis(v)?,
@@ -331,6 +348,10 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "impact_strength" => s.impact_strength = parse_f32(v, -1.0, 1.0)?,
         "impact_threshold_g" => s.impact_threshold_g = parse_f32(v, 1.0, 20.0)?,
         "impact_threshold_long_g" => s.impact_threshold_long_g = parse_f32(v, 1.0, 30.0)?,
+        "passenger_impacts" => s.passenger_impacts = parse_bool(v)?,
+        "autodrive" => s.autodrive = parse_bool(v)?,
+        "autodrive_follow" => s.autodrive_follow = parse_bool(v)?,
+        "autodrive_follow_strength" => s.autodrive_follow_strength = parse_f32(v, 0.0, 1.0)?,
         "probe" => s.probe = parse_bool(v)?,
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
@@ -401,6 +422,10 @@ steer_lock_default_deg = 40
 # 1: the game's own speed-sensitive steering reduction stays. 0: removed for your car only (not active yet in this
 # build: accepted, logged, no effect)
 speed_steer_reduction = 1
+# 1 (default) = the road wheels follow the wheel exactly (no game smoothing or speed-sensitive steering
+# reduction), with the per-vehicle lock (steer_ratio > 0). 0 = the game's own steering (softer at high speed). Read at
+# start: restart the game after changing it.
+steer_direct = 1
 
 [pedals]
 # Axes: X Y Z Rx Ry Rz Slider0 Slider1 None; trailing - inverts (e.g. Rz-)
@@ -459,6 +484,17 @@ impact_threshold_g = 2.5
 # Front and rear hits need impact_threshold_long_g (1..30, about 1.6 x the above): a stutter or slow motion in the
 # game reads as a front/rear change (a change of the frame cadence while each frame moves the car as far is ignored).
 impact_threshold_long_g = 4
+# The jolts are also felt as a passenger of a car (the wheel does not follow the road: no spring, no steering, the
+# pedals and pads stock). 0 = driver only.
+passenger_impacts = 1
+# The game's auto-drive (cinematic camera, then hold Square (PS) / X (Xbox)): 1 = while it drives, no steering is sent
+# (the pedals set its speed) and the game picks the gears; 0 = ignored entirely (the wheel drives as always).
+autodrive = 1
+# During auto-drive the wheel turns by itself to follow the car (a negative impact_strength also turns it round);
+# taking back control hands it back to you (real wheel). autodrive_follow_strength 0..1: its largest force (share of
+# the wheel's full force). 0 = the wheel is left alone.
+autodrive_follow = 1
+autodrive_follow_strength = 0.3
 
 [debug]
 probe = 0
@@ -720,6 +756,17 @@ mod tests {
     }
 
     #[test]
+    fn steer_direct_is_on_by_default_and_parses() {
+        assert!(Settings::default().steer_direct, "on by default since v0.2.0 (validated in game, run 16)");
+        let (s, w) = Settings::parse("steer_direct = 0");
+        assert!(!s.steer_direct && w.is_empty(), "{w:?}");
+        let (s, w) = Settings::parse("steer_direct = maybe");
+        assert!(s.steer_direct);
+        assert_eq!(w.len(), 1);
+        assert!(Settings::DEFAULT_INI.contains("\nsteer_direct = 1\n"), "documented in the default ini");
+    }
+
+    #[test]
     fn per_vehicle_lock_keys_parse_with_ranges() {
         let d = Settings::default();
         assert_eq!((d.steer_ratio, d.steer_ratio_heavy, d.heavy_kg, d.steer_lock_default_deg), (15.0, 22.0, 3500.0, 40.0));
@@ -775,6 +822,55 @@ mod tests {
         assert_eq!((d.impact_threshold_long_g, s.impact_threshold_long_g), (4.0, 6.0));
         for key in ["impacts = 1", "impact_strength = 0.7", "impact_threshold_g = 2.5", "impact_threshold_long_g = 4"] {
             assert!(Settings::DEFAULT_INI.contains(&format!("\n{key}\n")), "{key} documented in the default ini");
+        }
+    }
+
+    #[test]
+    fn passenger_impacts_is_on_by_default_and_parses() {
+        assert!(Settings::default().passenger_impacts);
+        let (s, w) = Settings::parse("passenger_impacts = 0");
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!s.passenger_impacts);
+        assert_eq!(Settings { passenger_impacts: true, ..s }, Settings::default(), "nothing else changed");
+        let (s, w) = Settings::parse("passenger_impacts = maybe");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(s.passenger_impacts);
+        // Documented in the impacts section, after its last key.
+        let ini = Settings::DEFAULT_INI;
+        let at = |k: &str| ini.find(k).unwrap_or(usize::MAX);
+        assert!(at("\npassenger_impacts = 1\n") != usize::MAX, "documented in the default ini");
+        assert!(at("\nimpact_threshold_long_g = 4\n") < at("\npassenger_impacts = 1\n"));
+        assert!(at("\npassenger_impacts = 1\n") < at("[debug]"));
+    }
+
+    #[test]
+    fn autodrive_is_on_by_default_and_parses() {
+        assert!(Settings::default().autodrive);
+        let (s, w) = Settings::parse("autodrive = 0");
+        assert!(!s.autodrive && w.is_empty(), "{w:?}");
+        assert_eq!(Settings { autodrive: true, ..s }, Settings::default(), "nothing else changed");
+        let (s, w) = Settings::parse("autodrive = maybe");
+        assert!(s.autodrive);
+        assert_eq!(w.len(), 1);
+        assert!(Settings::DEFAULT_INI.contains("\nautodrive = 1\n"), "documented in the default ini");
+    }
+
+    #[test]
+    fn autodrive_follow_is_on_by_default_and_parses_with_its_range() {
+        let d = Settings::default();
+        assert!(d.autodrive_follow);
+        assert_eq!(d.autodrive_follow_strength, 0.3);
+        let (s, w) = Settings::parse("autodrive_follow = 0\nautodrive_follow_strength = 0.8");
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!s.autodrive_follow);
+        assert_eq!(s.autodrive_follow_strength, 0.8);
+        let (s, w) =
+            Settings::parse("autodrive_follow = maybe\nautodrive_follow_strength = 1.5\nautodrive_follow_strength = -0.1");
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(s.autodrive_follow);
+        assert_eq!(s.autodrive_follow_strength, 0.3);
+        for key in ["\nautodrive_follow = 1\n", "\nautodrive_follow_strength = 0.3\n"] {
+            assert!(Settings::DEFAULT_INI.contains(key), "documented in the default ini: {key:?}");
         }
     }
 

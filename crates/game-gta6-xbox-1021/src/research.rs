@@ -10,7 +10,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use crate::player::{drivetrain_of, ptr_ok, veh_comp, Drivetrain, Mem, GB_GEARS};
 
@@ -25,11 +25,56 @@ pub(crate) fn on() -> bool {
     ON.load(Relaxed)
 }
 
+/// What the mod last sent the game (packed by [`pack_cmd`]; 0: nothing sent).
+static CMD: AtomicU64 = AtomicU64::new(0);
+
+/// The runtime, every tick: the virtual pad's LX and triggers as sent to the game (`None`: no input sent). One
+/// relaxed store, for the research line.
+pub fn set_commanded(sent: Option<(i16, u8, u8)>) {
+    CMD.store(pack_cmd(sent), Relaxed);
+}
+
+/// `(lx, lt, rt)` in one word: bit 63 sent, LX in bits 16..32, LT in 8..16, RT in 0..8.
+pub(crate) fn pack_cmd(sent: Option<(i16, u8, u8)>) -> u64 {
+    match sent {
+        None => 0,
+        Some((lx, lt, rt)) => 1 << 63 | u64::from(lx as u16) << 16 | u64::from(lt) << 8 | u64::from(rt),
+    }
+}
+
+/// `cmd_steer=+0.500 cmd_gas=1.00 cmd_brake=0.00` from a packed word: LX normalised to -1..1, the game's
+/// throttle (RT) and brake (LT) to 0..1; `?` when nothing was sent.
+pub(crate) fn cmd_text(word: u64) -> String {
+    if word >> 63 == 0 {
+        return "cmd_steer=? cmd_gas=? cmd_brake=?".to_owned();
+    }
+    let lx = (word >> 16) as u16 as i16;
+    let steer = (f32::from(lx) / 32767.0).clamp(-1.0, 1.0);
+    let (lt, rt) = ((word >> 8) as u8, word as u8);
+    format!(
+        "cmd_steer={steer:+.3} cmd_gas={:.2} cmd_brake={:.2}",
+        f32::from(rt) / 255.0,
+        f32::from(lt) / 255.0
+    )
+}
+
+/// The CSV row `#cmd,t_ms,steer,gas,brake,desired,steer_game` (`t_ms` on the log's clock): the commanded inputs
+/// of a packed word (empty when nothing was sent) and the game's desired steering Y+0x1bc and steering Y+0x1b8
+/// (empty when unread).
+pub(crate) fn cmd_row(t_ms: u64, word: u64, desired: Option<f32>, steer: Option<f32>) -> String {
+    let f = |v: Option<f32>, prec: usize| v.map_or(String::new(), |v| format!("{v:.prec$}"));
+    let sent = word >> 63 != 0;
+    let steer_cmd = sent.then(|| (f32::from((word >> 16) as u16 as i16) / 32767.0).clamp(-1.0, 1.0));
+    let gas = sent.then(|| f32::from(word as u8) / 255.0);
+    let brake = sent.then(|| f32::from((word >> 8) as u8) / 255.0);
+    format!("#cmd,{t_ms},{},{},{},{},{}", f(steer_cmd, 4), f(gas, 3), f(brake, 3), f(desired, 4), f(steer, 4))
+}
+
 /// In S: D (the per-model steering/handling block), the wheel count (i32) and list, steering and desired steering.
 pub(crate) const SIM_D: u64 = 0x48;
 const SIM_WHEEL_COUNT: u64 = 0x74;
 const SIM_WHEELS: u64 = 0x2f8;
-const SIM_STEER: u64 = 0x2e30 + 0x1b8;
+pub(crate) const SIM_STEER: u64 = 0x2e30 + 0x1b8;
 const SIM_DESIRED: u64 = 0x2e30 + 0x1bc;
 /// In D: the steering lock (f32, radians expected), smoothing rates and a per-wheel steer parameter, flags (u32).
 pub(crate) const D_LOCK: u64 = 0x08;
@@ -38,9 +83,10 @@ const D_FLAGS: u64 = 0x208;
 /// In O: the wheel count (u32). In H: the gear count (u16).
 const O_WHEEL_COUNT: u64 = 0x94;
 const H_GEARS: u64 = 0xc0;
-/// In a wheel: flags (4 = steered), the applied steer angle (f32 radians).
+/// In a wheel: flags (8 = steered: `5135f0e test al,8`, research-phase2 §A2; phase 1.5 had 4), the applied steer angle
+/// (f32 radians).
 const W_FLAGS: u64 = 0x1198;
-const W_STEERED: u8 = 4;
+const W_STEERED: u8 = 8;
 const W_ANGLE: u64 = 0x12bc;
 /// The physics instance `*(V+0x38)`: flags (0x20 = packed, no velocity there) and its body `*(+0x28)` with the
 /// linear (+0x80) and angular (+0x90) velocities, world frame.
@@ -52,12 +98,12 @@ const BODY_LINEAR: u64 = 0x80;
 const BODY_ANGULAR: u64 = 0x90;
 /// Vehicle component 0x0c (the controls value store) and its processor list `*(C0C+0xe0)`: count (u32) at +0x0c,
 /// entries (pointers) from +0x10.
-const VEH_COMP_CONTROLS: u64 = 0x0c;
-const CONTROLS_PROCESSORS: u64 = 0xe0;
-const LIST_COUNT: u64 = 0x0c;
-const LIST_ENTRIES: u64 = 0x10;
+pub(crate) const VEH_COMP_CONTROLS: u64 = 0x0c;
+pub(crate) const CONTROLS_PROCESSORS: u64 = 0xe0;
+pub(crate) const LIST_COUNT: u64 = 0x0c;
+pub(crate) const LIST_ENTRIES: u64 = 0x10;
 /// More entries than this: not the list.
-const LIST_MAX: u32 = 64;
+pub(crate) const LIST_MAX: u32 = 64;
 /// The steering processor's vtable (RVA), its speed factor and its speed-curve tuning.
 const STEER_PROC_VTABLE_RVA: u64 = 0x0651_1ec0;
 const PROC_FACTOR: u64 = 0xe4;
@@ -417,7 +463,7 @@ impl Research {
         let desired = self.f32_at(m, out, "desired steering Y+0x1bc", s + SIM_DESIRED);
         let lock = m.u64(s + SIM_D).filter(|&p| ptr_ok(p)).and_then(|dd| m.f32(dd + D_LOCK));
         let expected = lock.zip(steer).map(|(l, st)| deg(l * st));
-        // The wheels: the steered ones (W+0x1198 & 4), at most 4.
+        // The wheels: the steered ones (W+0x1198 & 8), at most 4.
         let mut wheels = Vec::new();
         match m.u32(s + SIM_WHEEL_COUNT).map(|n| n as i32) {
             Some(n) if (1..=MAX_WHEELS).contains(&n) => {
@@ -447,11 +493,17 @@ impl Research {
             }
             vel.push_str(&format!(" wz={} rad/s", opt(w, 3)));
         }
+        // The same moment for the offline CSV (next to the log, on the log's clock).
+        let row = cmd_row(wheel_core::log::ms(), CMD.load(Relaxed), desired, steer);
+        crate::autodrive_scan::csv_rows(std::slice::from_ref(&row));
         out.push(format!(
-            "research: steer={} desired={} lock*steer={} deg wheels(deg)=[{}] P+0xe4={} {vel} matrix={} km/h",
+            "research: steer={} desired={} {} lock*steer={} deg {} {} wheels(deg)=[{}] P+0xe4={} {vel} matrix={} km/h",
             opt(steer, 3),
             opt(desired, 3),
+            cmd_text(CMD.load(Relaxed)),
             opt(expected, 1),
+            crate::steering::research_text(lock),
+            crate::autodrive::research_text(),
             if wheels.is_empty() { "none steered".to_owned() } else { wheels.join(" ") },
             factor.map_or("?".to_owned(), |f| format!("{f:.3}")),
             opt(matrix_kmh, 1)
@@ -526,6 +578,28 @@ mod tests {
         let (found, unreadable) = scan_region(&Mem(&read), base);
         assert_eq!(found, vec![(0x8, 1600.0), (0x3fc, 12_000.0)]);
         assert_eq!(unreadable, vec![0x100]);
+    }
+
+    #[test]
+    fn the_commanded_inputs_round_trip_normalised() {
+        assert_eq!(cmd_text(pack_cmd(None)), "cmd_steer=? cmd_gas=? cmd_brake=?");
+        assert_eq!(cmd_text(pack_cmd(Some((16384, 0, 255)))), "cmd_steer=+0.500 cmd_gas=1.00 cmd_brake=0.00");
+        assert_eq!(cmd_text(pack_cmd(Some((-32768, 128, 0)))), "cmd_steer=-1.000 cmd_gas=0.00 cmd_brake=0.50");
+        assert_eq!(cmd_text(pack_cmd(Some((0, 0, 0)))), "cmd_steer=+0.000 cmd_gas=0.00 cmd_brake=0.00");
+        assert_eq!(cmd_text(pack_cmd(Some((32767, 255, 255)))), "cmd_steer=+1.000 cmd_gas=1.00 cmd_brake=1.00");
+        set_commanded(Some((-16384, 0, 0)));
+        assert_eq!(cmd_text(CMD.load(Relaxed)), "cmd_steer=-0.500 cmd_gas=0.00 cmd_brake=0.00");
+        set_commanded(None);
+    }
+
+    #[test]
+    fn the_cmd_csv_row_has_every_field_and_leaves_missing_ones_empty() {
+        assert_eq!(
+            cmd_row(1234, pack_cmd(Some((16384, 0, 255))), Some(0.25), Some(-0.125)),
+            "#cmd,1234,0.5000,1.000,0.000,0.2500,-0.1250"
+        );
+        assert_eq!(cmd_row(5, pack_cmd(None), None, Some(1.0)), "#cmd,5,,,,,1.0000");
+        assert_eq!(cmd_row(7, pack_cmd(Some((-32768, 128, 0))), None, None), "#cmd,7,-1.0000,0.000,0.502,,");
     }
 
     #[test]

@@ -299,6 +299,20 @@ pub(crate) fn enabled() -> bool {
     ON.load(Acquire)
 }
 
+/// The player rides as a passenger with `passenger_impacts = 1` (set by the runtime each tick): the impact poll and
+/// the jolts follow the car the player sits in ([`crate::player::impact_vehicle`]). Off: the wheel vehicle only, as
+/// before.
+static RIDING: AtomicBool = AtomicBool::new(false);
+
+/// From the runtime, each tick: whether the player rides as a passenger whose jolts are felt (or logged).
+pub fn set_impacts_riding(riding: bool) {
+    RIDING.store(riding, Release);
+}
+
+pub(crate) fn riding() -> bool {
+    RIDING.load(Acquire)
+}
+
 fn thresholds() -> Thresholds {
     Thresholds {
         side_g: f32::from_bits(THRESHOLD.load(Acquire) as u32),
@@ -320,14 +334,15 @@ fn read_words() -> Option<(u64, u64, u64, u64, u64)> {
     (s1 == s2).then_some((s1 / 2, words.0, words.1, words.2, words.3))
 }
 
-/// The last jolt of the vehicle the wheel drives: (jolt number, jolt, age in ms); None before any, or for another
-/// vehicle. Cheap: from any thread. The caller plays a jolt once per new number.
+/// The last jolt of the vehicle the wheel drives (or the one ridden as a passenger, [`crate::player::impact_vehicle`]):
+/// (jolt number, jolt, age in ms); None before any, or for another vehicle. Cheap: from any thread. The caller plays
+/// a jolt once per new number.
 pub fn latest_jolt() -> Option<(u64, Jolt, u64)> {
     let (n, a, b, at, veh) = read_words()?;
     if n == retracted_jolt() {
         return None;
     }
-    let cur = crate::player::wheel_vehicle();
+    let cur = crate::player::impact_vehicle();
     if cur == 0 || veh != cur {
         return None;
     }
@@ -364,11 +379,11 @@ fn publish(veh: u64, j: &Jolt, now_ms: u64) {
     JOLT_SEQ.store(odd.wrapping_add(1), Release);
 }
 
-/// From the speed thread, every [`IMPACT_POLL_MS`] while impacts are on and the wheel drives: one poll, behind the
-/// slow-motion gate.
+/// From the speed thread, every [`IMPACT_POLL_MS`] while impacts are on and the wheel drives (or the player rides): one
+/// poll, behind the slow-motion gate.
 #[cfg(windows)]
 pub(crate) fn sample(feed: &mut ImpactFeed, gate: &mut SlowGate) {
-    let veh = crate::player::wheel_vehicle();
+    let veh = crate::player::impact_vehicle();
     let read = if veh == 0 {
         Stable::Read(None)
     } else {

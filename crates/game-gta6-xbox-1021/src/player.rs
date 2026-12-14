@@ -148,6 +148,12 @@ impl PlayerVehicle {
     pub fn wheel(&self) -> bool {
         self.driver && self.kind.drivable()
     }
+
+    /// Whether the player rides it: seated, not its driver, in a car or a quad (the kinds the impact path follows
+    /// for the driver). Only the impact jolts are felt then (`passenger_impacts`).
+    pub fn riding(&self) -> bool {
+        !self.driver && self.kind.drivable()
+    }
 }
 
 /// A memory reader: `len` bytes at an address, `None` when they cannot be read.
@@ -216,11 +222,13 @@ pub(crate) fn walk(base: u64, read: Read) -> Sample {
     Sample::Seen(seated(&m, base))
 }
 
+/// The local player's ped, as the seat walk reads it: `None` when unreadable or not a pointer.
+pub(crate) fn local_player(m: &Mem, base: u64) -> Option<u64> {
+    m.u64(base + LOCAL_PLAYER).filter(|&p| ptr_ok(p))
+}
+
 fn seated(m: &Mem, base: u64) -> Option<PlayerVehicle> {
-    let player = m.u64(base + LOCAL_PLAYER)?;
-    if !ptr_ok(player) {
-        return None;
-    }
+    let player = local_player(m, base)?;
     let handle = m.u32(player + 0x9c)?;
     let veh = vehicle_ped_is_in(m, base, player, handle)?;
     let veh_handle = m.u32(veh + 0x9c)?;
@@ -536,6 +544,41 @@ pub fn game_in_play() -> bool {
     IN_PLAY.load(Acquire)
 }
 
+/// The vehicle whose matrix the impact poll follows: the one the wheel drives, else, while the runtime says the
+/// player rides as a passenger with impacts on ([`crate::impacts::riding`]), the car (or quad) the player sits in;
+/// or 0. One atomic load.
+pub(crate) fn impact_vehicle() -> u64 {
+    impact_ptr(PUBLISHED.load(Acquire), crate::impacts::riding())
+}
+
+/// [`impact_vehicle`] from the packed word and the runtime's riding flag.
+fn impact_ptr(a: u64, riding: bool) -> u64 {
+    let wheel = wheel_ptr(a);
+    if wheel != 0 || !riding {
+        return wheel;
+    }
+    let kind = VehicleKind::from_code((a >> 48) as u8, 0);
+    if a & PRESENT != 0 && a & DRIVER == 0 && kind.drivable() {
+        a & PTR_MASK
+    } else {
+        0
+    }
+}
+
+/// What the speed thread does this turn: `driving` (the speed track samples the wheel vehicle, its speed published
+/// for the pedals) and `impacts` (the impact vehicle's matrix polled every 4 ms). From one packed word, whether
+/// the game is in play, the runtime's riding flag and whether it wants impacts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpeedPlan {
+    pub(crate) driving: bool,
+    pub(crate) impacts: bool,
+}
+
+pub(crate) fn speed_plan(a: u64, in_play: bool, riding: bool, impacts_on: bool) -> SpeedPlan {
+    let driving = in_play && wheel_ptr(a) != 0;
+    SpeedPlan { driving, impacts: in_play && impacts_on && impact_ptr(a, riding) != 0 }
+}
+
 /// [`wheel_vehicle`] from the packed word.
 fn wheel_ptr(a: u64) -> u64 {
     let kind = VehicleKind::from_code((a >> 48) as u8, 0);
@@ -609,6 +652,8 @@ pub(crate) fn start(base: usize) {
         let mut lock = crate::vehicle::LockTrack::default();
         let mut mass = crate::vehicle::MassTrack::default();
         let mut research = crate::research::Research::default();
+        let mut direct = crate::steering::News::default();
+        let mut autodrive = crate::autodrive::Detect::default();
         let mut next = Instant::now();
         loop {
             let started = Instant::now();
@@ -619,6 +664,13 @@ pub(crate) fn start(base: usize) {
                         // The link goes first: the hook loads the vehicle, then the link, so it never pairs the
                         // new vehicle with the old one's gearbox.
                         PLAYER_GEARBOX.store(0, SeqCst);
+                        // Direct steering stops at once on any seat change (republished below for a new O).
+                        crate::steering::seat_changed();
+                        // The game's auto-drive too: off at once.
+                        if autodrive.seat_changed() {
+                            crate::steering::set_autodrive(false);
+                            wheel_core::log::line(crate::autodrive::line(false, 0));
+                        }
                         publish(v);
                     }
                 }
@@ -655,6 +707,20 @@ pub(crate) fn start(base: usize) {
                 wheel_core::log::line(line);
             }
             crate::gearbox::link_tick(gearbox, IN_PLAY.load(Acquire));
+            // The game's auto-drive (C0C+0x9c and +0xa8, reads only), before direct steering is published (it stands
+            // aside while auto-drive is on); while on, the game's steering for the wheel's follow.
+            let flags = if veh != 0 { crate::autodrive::read_flags(&mem, base as u64, handle) } else { None };
+            crate::autodrive::publish_flags(flags);
+            if let Some(on) = autodrive.feed(veh, handle, flags) {
+                crate::steering::set_autodrive(on);
+                wheel_core::log::line(crate::autodrive::line(on, veh));
+            }
+            let game_steer = if autodrive.on() { crate::autodrive::read_steer(&mem, link.sim) } else { None };
+            crate::autodrive::publish_steer(handle, game_steer);
+            // Direct steering (`steer_direct`): the O of the vehicle the wheel drives while the runtime wants it.
+            for line in crate::steering::poll(&mut direct, veh, link.comp, ms()) {
+                wheel_core::log::line(line);
+            }
             // How long a walk takes (run 4: the loop took 250 ms), told once after 120 walks while driving.
             if wheel_vehicle() != 0 {
                 if let Some((avg, max)) = walk_time.add(started.elapsed().as_micros() as u64) {
@@ -732,9 +798,14 @@ pub(crate) fn start(base: usize) {
             if let Some(line) = gate.long_line(now_ms, slots.lowest()) {
                 wheel_core::log::line(line);
             }
-            let driving = IN_PLAY.load(Acquire) && wheel_vehicle() != 0;
-            // Impacts (real wheel, impacts = 1): the matrix every 4 ms on top; off: exactly the old 16 ms loop.
-            let impacts = driving && crate::impacts::enabled();
+            // Driving: the speed track (for the pedals). Impacts (real wheel, impacts = 1), driving or riding as a
+            // passenger (passenger_impacts = 1): the matrix every 4 ms on top; off: exactly the old 16 ms loop.
+            let SpeedPlan { driving, impacts } = speed_plan(
+                PUBLISHED.load(Acquire),
+                IN_PLAY.load(Acquire),
+                crate::impacts::riding(),
+                crate::impacts::enabled(),
+            );
             if impacts {
                 crate::impacts::sample(&mut feed, &mut gate);
                 let now = Instant::now();
@@ -800,6 +871,7 @@ pub(crate) fn start(base: usize) {
     });
     // Discovery build only (idles unless `research = 1`): its own thread, reads only.
     crate::timescale::start(base);
+    crate::autodrive_scan::start(base);
     match speed {
         Ok(_) => wheel_core::log::line(
             "player vehicle: polling every 50 ms (memory reads, after VODKA); its speed every 16 ms while driving \
@@ -967,6 +1039,8 @@ pub(crate) struct LinkTrack {
     pub(crate) handling: u64,
     /// The drivetrain sim S walked by the last poll (0: the walk failed), for the per-vehicle reads.
     pub(crate) sim: u64,
+    /// The published gearbox's component 0x32 (O, as walked or kept; 0 with none), for direct steering.
+    pub(crate) comp: u64,
 }
 
 impl LinkTrack {
@@ -984,12 +1058,14 @@ impl LinkTrack {
             *self = LinkTrack { vehicle, handle, ..LinkTrack::default() };
         }
         self.sim = 0;
+        self.comp = 0;
         if vehicle == 0 {
             return (0, false, None);
         }
         match look() {
             Ok(d) => {
                 self.sim = d.sim;
+                self.comp = d.comp;
                 let switched = self.kept.filter(|k| k.0 != d.gearbox).map(|k| k.0);
                 let line = if let Some(was) = switched {
                     self.told = d.gearbox;
@@ -1029,7 +1105,7 @@ impl LinkTrack {
                 if self.kept.is_some_and(|k| !s_hop(k.3)) {
                     self.kept = None;
                 }
-                if let Some((gearbox, handling, electric, _)) = self.kept {
+                if let Some((gearbox, handling, electric, comp)) = self.kept {
                     let now = handling_of(gearbox);
                     if now == Some(handling) {
                         // Kept: the same gearbox, its handling unchanged (told once per gearbox).
@@ -1047,6 +1123,7 @@ impl LinkTrack {
                             }
                         });
                         self.handling = handling;
+                        self.comp = comp;
                         return (gearbox, electric, line);
                     }
                     // The handling changed or is unreadable: the gearbox is not the vehicle's any more.
@@ -1807,6 +1884,57 @@ mod tests {
         }
         assert_eq!(unpack(0, 0), None);
         assert_eq!(wheel_ptr(0), 0);
+    }
+
+    #[test]
+    fn a_passenger_rides_a_car_or_a_quad_and_nothing_else() {
+        let v = |kind, driver| PlayerVehicle { ptr: 0x7ff6_1234_5670, handle: 7, driver, kind };
+        assert!(v(VehicleKind::Car, false).riding());
+        assert!(v(VehicleKind::Quad, false).riding(), "a quad: the impact path follows it for the driver too");
+        for kind in [VehicleKind::Bike, VehicleKind::Bicycle, VehicleKind::Boat, VehicleKind::Heli, VehicleKind::Train, VehicleKind::Other(42)] {
+            assert!(!v(kind, false).riding(), "{kind:?}");
+        }
+        assert!(!v(VehicleKind::Car, true).riding(), "the driver drives, never rides");
+        assert!(v(VehicleKind::Car, true).wheel() && !v(VehicleKind::Car, false).wheel());
+    }
+
+    #[test]
+    fn the_impact_poll_follows_the_driven_car_or_the_ridden_one() {
+        const P: u64 = 0x7ff6_1234_5670;
+        let word = |kind, driver| pack(Some(PlayerVehicle { ptr: P as usize, handle: 7, driver, kind })).0;
+        // The driver: the wheel vehicle, whatever the riding flag (exactly as before).
+        for riding in [false, true] {
+            assert_eq!(impact_ptr(word(VehicleKind::Car, true), riding), P);
+            assert_eq!(impact_ptr(word(VehicleKind::Quad, true), riding), P);
+            assert_eq!(impact_ptr(word(VehicleKind::Bike, true), riding), 0);
+            assert_eq!(impact_ptr(0, riding), 0, "on foot");
+        }
+        // A passenger: only while the runtime says it rides (passenger_impacts = 1, impacts wanted).
+        assert_eq!(impact_ptr(word(VehicleKind::Car, false), true), P);
+        assert_eq!(impact_ptr(word(VehicleKind::Quad, false), true), P);
+        assert_eq!(impact_ptr(word(VehicleKind::Car, false), false), 0, "passenger_impacts = 0: as before");
+        for kind in [VehicleKind::Bike, VehicleKind::Boat, VehicleKind::Heli, VehicleKind::Other(42)] {
+            assert_eq!(impact_ptr(word(kind, false), true), 0, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_speed_thread_tracks_the_speed_only_for_the_driver_and_polls_impacts_for_both() {
+        let word = |driver| pack(Some(PlayerVehicle { ptr: 0x7ff6_1234_5670, handle: 7, driver, kind: VehicleKind::Car })).0;
+        let plan = |driving, impacts| SpeedPlan { driving, impacts };
+        // The driver: as before (the riding flag changes nothing).
+        for riding in [false, true] {
+            assert_eq!(speed_plan(word(true), true, riding, true), plan(true, true));
+            assert_eq!(speed_plan(word(true), true, riding, false), plan(true, false));
+            assert_eq!(speed_plan(word(true), false, riding, true), plan(false, false), "paused");
+        }
+        // Riding: the impact poll only; the speed track never runs for it (no speed for the pedals).
+        assert_eq!(speed_plan(word(false), true, true, true), plan(false, true));
+        assert_eq!(speed_plan(word(false), true, true, false), plan(false, false), "impacts not wanted");
+        assert_eq!(speed_plan(word(false), false, true, true), plan(false, false), "paused");
+        assert_eq!(speed_plan(word(false), true, false, true), plan(false, false), "passenger_impacts = 0");
+        // On foot: nothing.
+        assert_eq!(speed_plan(0, true, true, true), plan(false, false));
     }
 
     /// A matrix heading along `fwd` (unit, in the ground plane), up +z, at `pos`.
@@ -2581,8 +2709,10 @@ mod tests {
         };
         let mut t = LinkTrack::default();
         assert_eq!(t.feed(VEH, VEH_HANDLE, || dt(GB, false), |_| None).0, GB);
+        assert_eq!(t.comp, DT_COMP, "the walked link's component 0x32 (O)");
         let (g, e, line) = t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), same);
         assert_eq!((g, e, t.handling), (GB, false, GB_HANDLING_PTR), "kept");
+        assert_eq!(t.comp, DT_COMP, "the kept link's component 0x32 (O) too");
         assert_eq!(
             line.as_deref(),
             Some(format!("link: drivetrain pointer cleared, keeping gearbox {GB:#x} (handling still matches)").as_str())
@@ -2602,7 +2732,7 @@ mod tests {
         assert_eq!(g, g2, "the new one is the one kept");
         // The handling no longer matches (the gearbox freed and reused): dropped at once, told, never kept again.
         let (g, _, line) = t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), |_| Some(GB_HANDLING_PTR + 0x40));
-        assert_eq!((g, t.handling), (0, 0));
+        assert_eq!((g, t.handling, t.comp), (0, 0, 0), "no O for direct steering either");
         assert!(line.as_deref().is_some_and(|l| l.contains("handling")), "{line:?}");
         assert_eq!(t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), |_| panic!("nothing kept")), (0, false, None));
         // Unreadable handling: dropped too.

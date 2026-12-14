@@ -1,6 +1,7 @@
 // Manual-6 (https://github.com/jackonick/Manual-6) `src/manual_gearbox/hook.rs`, upstream commit
 // b81bb192aa336523c74605e4d77ef92b6b6534c8, by its authors, GPL-3.0-or-later (derived from VIctory's
-// `callhook.rs`). Copied verbatim: the only change is this header comment.
+// `callhook.rs`). Copied verbatim, with two gta6-wheel additions (marked below): `set_saved_xmm_f32` (the
+// direct-steering hook writes a float argument) and the test-only `test_code_page`.
 //
 // This program is free software: you can redistribute it and/or modify it under the terms of the GNU
 // General Public License as published by the Free Software Foundation, either version 3 of the License,
@@ -68,6 +69,35 @@ pub unsafe fn saved_xmm_f32(regs: *const Regs, n: usize) -> f32 {
     assert!(n < 6, "the thunk saves xmm0-5 only");
     // SAFETY: the caller's promise: the thunk's save area below `regs`.
     unsafe { ((regs as *const u8).sub(0x68).add(0x10 * n) as *const f32).read_unaligned() }
+}
+
+/// gta6-wheel addition: writes the low 32-bit float of xmm`n` (0 to 5) in
+/// the [`before_thunk`]'s save area (see [`saved_xmm_f32`]); the thunk
+/// restores xmm`n` from there, so the hooked code sees `v` (the upper bits
+/// of the register are kept). Any other `n` is ignored (never panics: it runs
+/// on the title's threads).
+///
+/// # Safety
+/// `regs` is the pointer a [`Before`] routine was given, during that call.
+pub unsafe fn set_saved_xmm_f32(regs: *mut Regs, n: usize, v: f32) {
+    if n >= 6 {
+        return;
+    }
+    // SAFETY: the caller's promise: the thunk's save area below `regs`.
+    unsafe { ((regs as *mut u8).sub(0x68).add(0x10 * n) as *mut f32).write_unaligned(v) }
+}
+
+/// gta6-wheel addition, tests only: executable code of ours (`bytes` at its
+/// start) on a fresh page near `to`, for an entry hook to patch.
+#[cfg(test)]
+pub(crate) fn test_code_page(to: usize, bytes: &[u8]) -> usize {
+    let page = near(to).unwrap();
+    // SAFETY: our fresh page.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), page, bytes.len()) };
+    let mut old = 0;
+    // SAFETY: our page.
+    unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
+    page as usize
 }
 
 /// Whether `code` (5 bytes at address `site`) is `call target`.

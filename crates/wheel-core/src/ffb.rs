@@ -74,6 +74,167 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
     }
 }
 
+/// The effects while riding as a passenger (`passenger_impacts = 1`): the damper (as parked, weight 1) so the rim does
+/// not swing freely under the jolts, plus the jolt being played, if any (`jolt_force`, the same strength settings).
+/// No spring, no end stop, no weight, no rumble: the wheel does not follow the road.
+pub fn compute_riding(jolt: Option<(crate::impact::Jolt, u64)>, s: &Settings) -> Effects {
+    if !s.ffb {
+        return Effects::default();
+    }
+    let constant = match jolt {
+        Some((j, elapsed)) if s.impacts => jolt_force(&j, elapsed, s),
+        _ => 0,
+    };
+    let damper_coeff = compute(Some(&CarState::default()), (0, 0), s).damper_coeff;
+    // No spring: the whole device range is free for the jolt.
+    Effects { constant, damper_coeff, ..Effects::default() }
+}
+
+/// The effects while the wheel follows the game's auto-drive (`autodrive_follow = 1`, real wheel): `follow` (the
+/// servo's force, [`Follow::tick`]) in place of the centring spring (a spring toward the centre would fight it), the
+/// damper and the game's rumble as when driving, and the jolt being played, if any, on top of the servo's force.
+pub fn compute_follow(car: Option<&CarState>, rumble: (u16, u16), follow: i32, s: &Settings) -> Effects {
+    let base = compute(car, rumble, s);
+    if !s.ffb {
+        return base;
+    }
+    let jolt = match car.and_then(|c| c.jolt) {
+        Some((j, elapsed)) if s.impacts => jolt_force(&j, elapsed, s),
+        _ => 0,
+    };
+    let constant = follow.saturating_add(jolt).clamp(-10_000, 10_000);
+    Effects { spring_coeff: 0, constant, ..base }
+}
+
+/// The auto-drive follow: the target is slewed at most this fast (wheel degrees per second).
+pub const FOLLOW_SLEW_DEG_S: f32 = 360.0;
+/// The servo's full force comes at this error (wheel degrees)...
+pub const FOLLOW_FULL_ERR_DEG: f32 = 30.0;
+/// ...and its damping takes the full force away at this speed (wheel degrees per second).
+pub const FOLLOW_DAMP_DEG_S: f32 = 600.0;
+/// The wheel's speed is smoothed (exponential, this share of each new reading).
+pub const FOLLOW_VEL_SMOOTH: f32 = 0.3;
+/// Further than this from the target (wheel degrees) for [`FOLLOW_STALL_MS`]: the wheel is not following (held by the
+/// driver, or a device that turns the other way), the follow stops for the rest of this auto-drive.
+pub const FOLLOW_STALL_DEG: f32 = 90.0;
+pub const FOLLOW_STALL_MS: u64 = 1000;
+/// Runaway: further than this from the target (wheel degrees), moving away from it with the error growing, for
+/// [`FOLLOW_RUNAWAY_MS`]: the force pushes the wrong way (a device whose direction is the other way round, not fixed
+/// by a negative `impact_strength`): the follow stops for the rest of this auto-drive.
+pub const FOLLOW_RUNAWAY_DEG: f32 = 20.0;
+pub const FOLLOW_RUNAWAY_MS: u64 = 300;
+
+/// What one tick of [`Follow`] gives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FollowOut {
+    /// The constant force (device units, + pushes the wheel toward the axis's higher values as [`jolt_force`]).
+    pub force: i32,
+    /// The slewed target (wheel degrees, right positive).
+    pub target_deg: f32,
+    /// The wheel stalled away from the target this tick (once per auto-drive): the follow stops.
+    pub stalled_now: bool,
+    /// The wheel ran away from the target this tick (once per auto-drive): the follow stops.
+    pub runaway_now: bool,
+}
+
+/// The auto-drive follow: a position servo pulling the wheel toward a target angle, force = kp·error − kd·speed,
+/// at most `autodrive_follow_strength` of the wheel's full force (the effects' gain is the device's full 10000), in
+/// the direction the impacts use (a negative `impact_strength` turns it round, as it does the kicks).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Follow {
+    /// The slewed target (None: starts from where the wheel is).
+    target: Option<f32>,
+    /// The wheel's last angle and when (ms).
+    last: Option<(f32, u64)>,
+    /// The wheel's smoothed speed (degrees per second).
+    vel: f32,
+    /// Since when (ms) the wheel is far from the target.
+    far_since: Option<u64>,
+    /// Since when (ms) the wheel moves away from the target past [`FOLLOW_RUNAWAY_DEG`], and the error then.
+    away_since: Option<(u64, f32)>,
+    /// Stopped (stall or runaway) for the rest of this auto-drive.
+    stopped: bool,
+}
+
+impl Follow {
+    /// Starts over (auto-drive off, or another spell).
+    pub fn reset(&mut self) {
+        *self = Follow::default();
+    }
+
+    /// A tick without the servo (a gap, or the normal effects): the stall and runaway windows start over, so time
+    /// spent outside the servo never counts toward them. A stop already decided stays.
+    pub fn clear_windows(&mut self) {
+        self.far_since = None;
+        self.away_since = None;
+    }
+
+    /// Whether the follow stopped (a stall or a runaway) for the rest of this auto-drive: the normal effects then.
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// One tick at `now_ms`: the wanted angle `want_deg` and the wheel's angle `pos_deg` (wheel degrees from the
+    /// centre, right positive, as [`crate::shaping::wheel_deg`]).
+    pub fn tick(&mut self, want_deg: f32, pos_deg: f32, now_ms: u64, s: &Settings) -> FollowOut {
+        let idle = |t: f32| FollowOut { force: 0, target_deg: t, stalled_now: false, runaway_now: false };
+        if !pos_deg.is_finite() {
+            return idle(self.target.unwrap_or(0.0));
+        }
+        let dt_ms = self.last.map_or(0, |(_, t)| now_ms.saturating_sub(t));
+        let target = match self.target {
+            None => pos_deg,
+            Some(t) if want_deg.is_finite() => {
+                let step = FOLLOW_SLEW_DEG_S * dt_ms as f32 / 1000.0;
+                t + (want_deg - t).clamp(-step, step)
+            }
+            Some(t) => t,
+        };
+        self.target = Some(target);
+        if let Some((p, _)) = self.last.filter(|_| dt_ms > 0) {
+            let raw = (pos_deg - p) * 1000.0 / dt_ms as f32;
+            self.vel += FOLLOW_VEL_SMOOTH * (raw - self.vel);
+        }
+        if self.last.is_none() || dt_ms > 0 {
+            self.last = Some((pos_deg, now_ms));
+        }
+        let err = target - pos_deg;
+        let mut out = idle(target);
+        if err.abs() > FOLLOW_STALL_DEG {
+            let since = *self.far_since.get_or_insert(now_ms);
+            if !self.stopped && now_ms.saturating_sub(since) >= FOLLOW_STALL_MS {
+                self.stopped = true;
+                out.stalled_now = true;
+            }
+        } else {
+            self.far_since = None;
+        }
+        // Moving away from the target (the speed's sign against the error's) past FOLLOW_RUNAWAY_DEG.
+        if err.abs() > FOLLOW_RUNAWAY_DEG && self.vel * err < 0.0 {
+            let (since, at_start) = *self.away_since.get_or_insert((now_ms, err.abs()));
+            if !self.stopped && now_ms.saturating_sub(since) >= FOLLOW_RUNAWAY_MS && err.abs() > at_start {
+                self.stopped = true;
+                out.runaway_now = true;
+            }
+        } else {
+            self.away_since = None;
+        }
+        if self.stopped || !self.vel.is_finite() {
+            return out;
+        }
+        let frac = (err / FOLLOW_FULL_ERR_DEG - self.vel / FOLLOW_DAMP_DEG_S).clamp(-1.0, 1.0);
+        let strength = if s.autodrive_follow_strength.is_finite() { s.autodrive_follow_strength.clamp(0.0, 1.0) } else { 0.0 };
+        // The impacts' direction knob: a negative impact_strength turns the device's direction round (0: as is).
+        let dir = if s.impact_strength < 0.0 { -1.0 } else { 1.0 };
+        let push = frac * strength * dir;
+        // An inverted steering axis turns the device's axis round (as for the jolts).
+        let push = if s.axis_steer.invert { -push } else { push };
+        // In steps of 100, within the device's range.
+        out.force = ((push * 100.0).round() as i32).saturating_mul(100).clamp(-10_000, 10_000);
+        out
+    }
+}
+
 /// The mass weight never takes the spring (before the end stop) over this share (%): the end stop and the impacts
 /// stay felt on heavy vehicles. A spring set over it by the user (weight 1) stays as set.
 pub const SPRING_WEIGHT_CAP_PCT: f32 = 80.0;
@@ -558,6 +719,316 @@ mod tests {
     }
 
     const KERB_MS_FOR_TEST: u32 = crate::impact::KERB_MS;
+
+    #[test]
+    fn riding_plays_the_jolt_over_the_damper_alone() {
+        let mut s = d();
+        s.ffb = true;
+        s.spring = 30;
+        s.spring_speed = 40;
+        s.damper = 15;
+        s.rumble = 100;
+        // No jolt: the damper alone (as parked: damper x 100, weight 1), so the rim does not swing freely; no spring,
+        // end stop or shake.
+        let idle = Effects { damper_coeff: 1500, ..Effects::default() };
+        assert_eq!(compute_riding(None, &s), idle);
+        assert_eq!(compute_riding(None, &s).damper_coeff, compute(Some(&car(0.0)), (0, 0), &s).damper_coeff);
+        // A side kick: the same force as for the driver, over the damper.
+        let side = jolt(1.0, 1.0, 100, false);
+        let e = compute_riding(Some((side, 10)), &s);
+        assert_eq!(e, Effects { constant: jolt_force(&side, 10, &s), ..idle });
+        assert_eq!(e.constant, 7000);
+        // The whole device range is free (no spring): never cut, whatever the strength.
+        let mut full = s.clone();
+        full.impact_strength = 1.0;
+        assert_eq!(compute_riding(Some((side, 0)), &full).constant, 10_000);
+        // A back-and-forth flips as for the driver.
+        let thud = jolt(0.0, 0.5, 80, false);
+        assert_eq!(compute_riding(Some((thud, 0)), &s).constant, 2100);
+        assert_eq!(compute_riding(Some((thud, 40)), &s).constant, -2100);
+        // Over, or impacts = 0: the damper alone; ffb = 0: nothing at all.
+        assert_eq!(compute_riding(Some((side, 100)), &s), idle);
+        let mut off = s.clone();
+        off.impacts = false;
+        assert_eq!(compute_riding(Some((side, 10)), &off), idle);
+        off.impacts = true;
+        off.ffb = false;
+        assert_eq!(compute_riding(Some((side, 10)), &off), Effects::default());
+        // damper = 0: no damper.
+        let mut loose = s.clone();
+        loose.damper = 0;
+        assert_eq!(compute_riding(None, &loose), Effects::default());
+        // An inverted steering axis turns it round, as for the driver.
+        let mut inv = s.clone();
+        inv.axis_steer.invert = true;
+        assert_eq!(compute_riding(Some((side, 10)), &inv).constant, -7000);
+    }
+
+    /// The follow tests' settings: the defaults with the follow strength they were written for (0.5).
+    fn fd() -> Settings {
+        Settings { autodrive_follow_strength: 0.5, ..d() }
+    }
+
+    /// A follow that already holds `target` (the wheel at rest there).
+    fn settled_at(target: f32, s: &Settings) -> (Follow, u64) {
+        let mut f = Follow::default();
+        let out = f.tick(target, target, 0, s);
+        assert_eq!(out.target_deg, target);
+        (f, 0)
+    }
+
+    #[test]
+    fn the_follow_pushes_toward_the_target_and_is_zero_there() {
+        let s = fd();
+        // At the target, at rest: no force.
+        let (mut f, _) = settled_at(10.0, &s);
+        for t in [4, 8, 12, 100] {
+            assert_eq!(f.tick(10.0, 10.0, t, &s).force, 0, "at the target, {t} ms");
+        }
+        // Target right of the wheel: pushes right (+); left of it: pushes left (-).
+        let (mut f, _) = settled_at(0.0, &s);
+        let mut out = f.tick(0.0, 0.0, 4, &s);
+        for t in (8..=1000).step_by(4) {
+            out = f.tick(20.0, 0.0, t, &s);
+        }
+        assert!(out.force > 0, "{out:?}");
+        assert_eq!(out.target_deg, 20.0);
+        let (mut f, _) = settled_at(0.0, &s);
+        for t in (4..=1000).step_by(4) {
+            out = f.tick(-20.0, 0.0, t, &s);
+        }
+        assert!(out.force < 0, "{out:?}");
+        // 20 of the 30 degrees of full force, at strength 0.5: 0.5 x 2/3 = 3300 in steps of 100.
+        assert_eq!(out.force, -3300);
+        // An inverted steering axis turns the device's axis round.
+        let mut inv = fd();
+        inv.axis_steer.invert = true;
+        let (mut f, _) = settled_at(0.0, &inv);
+        for t in (4..=1000).step_by(4) {
+            out = f.tick(-20.0, 0.0, t, &inv);
+        }
+        assert_eq!(out.force, 3300);
+    }
+
+    #[test]
+    fn the_follow_force_is_capped_by_the_strength() {
+        let mut s = fd();
+        let far = |s: &Settings| {
+            let (mut f, _) = settled_at(0.0, s);
+            let mut out = f.tick(0.0, 0.0, 4, s);
+            for t in (8..=400).step_by(4) {
+                out = f.tick(80.0, 0.0, t, s);
+            }
+            out.force
+        };
+        assert_eq!(far(&s), 5000, "autodrive_follow_strength 0.5: half the full force");
+        s.autodrive_follow_strength = 1.0;
+        assert_eq!(far(&s), 10_000);
+        s.autodrive_follow_strength = 0.0;
+        assert_eq!(far(&s), 0);
+        s.autodrive_follow_strength = f32::NAN;
+        assert_eq!(far(&s), 0);
+        s.autodrive_follow_strength = 7.0;
+        assert_eq!(far(&s), 10_000, "never over the device's range");
+    }
+
+    #[test]
+    fn the_follow_target_is_slewed_at_360_deg_per_second() {
+        let s = fd();
+        let mut f = Follow::default();
+        // The first tick starts from where the wheel is, whatever is wanted.
+        assert_eq!(f.tick(200.0, -5.0, 1000, &s).target_deg, -5.0);
+        // 100 ms later: 36 degrees closer, no more.
+        let t = f.tick(200.0, -5.0, 1100, &s).target_deg;
+        assert!((t - 31.0).abs() < 1e-3, "{t}");
+        // Every 4 ms: 1.44 degrees.
+        let t2 = f.tick(200.0, -5.0, 1104, &s).target_deg;
+        assert!((t2 - t - 1.44).abs() < 1e-3, "{t2}");
+        // Back the other way, also slewed; a close target is reached at once.
+        let t3 = f.tick(t2 - 1.0, -5.0, 1108, &s).target_deg;
+        assert!((t3 - (t2 - 1.0)).abs() < 1e-4, "{t3}");
+        // Not a number: the target stays.
+        assert_eq!(f.tick(f32::NAN, -5.0, 1200, &s).target_deg, t3);
+        // Reset: starts from the wheel again.
+        f.reset();
+        assert_eq!(f.tick(90.0, 12.0, 1300, &s).target_deg, 12.0);
+    }
+
+    #[test]
+    fn the_follow_damps_the_wheels_speed() {
+        let s = fd();
+        // On the target (it moves at 250 deg/s, under the slew limit) while the wheel turns right with it: a force to
+        // the left, the damping alone (250 / 600 of the full force at strength 0.5, once the speed is smoothed).
+        let (mut f, _) = settled_at(0.0, &s);
+        let mut out = f.tick(0.0, 0.0, 4, &s);
+        for (k, t) in (8..=200).step_by(4).enumerate() {
+            let pos = k as f32 + 1.0;
+            out = f.tick(pos, pos, t, &s);
+            assert_eq!(out.target_deg, pos, "on the target");
+        }
+        assert_eq!(out.force, -2100, "braked: {out:?}");
+    }
+
+    #[test]
+    fn a_wheel_held_away_from_the_target_stops_the_follow_once() {
+        let s = fd();
+        let (mut f, _) = settled_at(0.0, &s);
+        let _ = f.tick(0.0, 0.0, 4, &s);
+        let mut stalls = 0;
+        let mut last = f.tick(0.0, 0.0, 8, &s);
+        // The target slews to 300 while the wheel stays at 0 (held, or a device that turns the other way).
+        for t in (12..=3000).step_by(4) {
+            last = f.tick(300.0, 0.0, t, &s);
+            stalls += u32::from(last.stalled_now);
+        }
+        assert_eq!(stalls, 1, "told once");
+        assert_eq!(last.force, 0, "stopped");
+        assert!(f.stopped(), "for the rest of the spell");
+        // Until reset (the next auto-drive).
+        f.reset();
+        let _ = f.tick(0.0, 0.0, 4000, &s);
+        let out = f.tick(10.0, 0.0, 4100, &s);
+        assert!(out.force > 0, "{out:?}");
+        // Far only briefly: not stalled.
+        let (mut f, _) = settled_at(0.0, &s);
+        let _ = f.tick(0.0, 0.0, 4, &s);
+        for t in (8..=500).step_by(4) {
+            assert!(!f.tick(300.0, 0.0, t, &s).stalled_now);
+        }
+        for t in (504..=2000).step_by(4) {
+            assert!(!f.tick(0.0, 0.0, t, &s).stalled_now, "back near the target");
+        }
+    }
+
+    /// The force after a second of wanting `want` with the wheel held at 0.
+    fn held_force(want: f32, s: &Settings) -> i32 {
+        let (mut f, _) = settled_at(0.0, s);
+        let mut out = f.tick(0.0, 0.0, 4, s);
+        for t in (8..=1000).step_by(4) {
+            out = f.tick(want, 0.0, t, s);
+        }
+        out.force
+    }
+
+    #[test]
+    fn the_follow_honours_the_impacts_direction_knob() {
+        let s = fd();
+        assert_eq!(held_force(20.0, &s), 3300, "impact_strength 0.7: as is");
+        let mut neg = fd();
+        neg.impact_strength = -0.7;
+        assert_eq!(held_force(20.0, &neg), -3300, "negative impact_strength: turned round");
+        assert_eq!(held_force(-20.0, &neg), 3300);
+        neg.impact_strength = -0.1;
+        assert_eq!(held_force(20.0, &neg), -3300, "only the sign counts, not the strength");
+        let mut zero = fd();
+        zero.impact_strength = 0.0;
+        assert_eq!(held_force(20.0, &zero), 3300, "0: as is (+1)");
+        // With an inverted axis too: both turn it round.
+        neg.axis_steer.invert = true;
+        assert_eq!(held_force(20.0, &neg), 3300);
+    }
+
+    #[test]
+    fn a_wheel_running_away_from_the_target_stops_the_follow_once() {
+        let s = fd();
+        // The target holds 0 while the wheel turns right at 200 deg/s (the force pushing the wrong way).
+        let (mut f, _) = settled_at(0.0, &s);
+        let _ = f.tick(0.0, 0.0, 4, &s);
+        let mut runaways = 0;
+        let mut first = None;
+        for (k, t) in (8..=1000u64).step_by(4).enumerate() {
+            let out = f.tick(0.0, (k as f32 + 1.0) * 0.8, t, &s);
+            if out.runaway_now {
+                runaways += 1;
+                first = Some(t);
+            }
+            if f.stopped() {
+                assert_eq!(out.force, 0, "stopped at {t}");
+            }
+        }
+        assert_eq!(runaways, 1, "told once");
+        // Past 20 deg at 100 ms, then 300 ms more.
+        let at = first.unwrap_or(0);
+        assert!((400..=420).contains(&at), "{at}");
+        assert!(f.stopped() && !f.tick(0.0, 0.0, 2000, &s).runaway_now);
+        f.reset();
+        assert!(!f.stopped(), "the next auto-drive starts over");
+        // Moving away for under 300 ms, then back: not a runaway.
+        let (mut f, _) = settled_at(0.0, &s);
+        let _ = f.tick(0.0, 0.0, 4, &s);
+        let mut pos = 0.0f32;
+        for t in (8..=1000u64).step_by(4) {
+            pos = if t <= 300 { pos + 0.8 } else { (pos - 0.8).max(0.0) };
+            assert!(!f.tick(0.0, pos, t, &s).runaway_now, "{t}");
+        }
+        assert!(!f.stopped());
+        // Coming back toward a far target: never a runaway.
+        let (mut f, _) = settled_at(100.0, &s);
+        let _ = f.tick(0.0, 100.0, 4, &s);
+        for (k, t) in (8..=400u64).step_by(4).enumerate() {
+            let pos = 100.0 - (k as f32 + 1.0) * 0.8;
+            assert!(!f.tick(0.0, pos, t, &s).runaway_now);
+        }
+        assert!(!f.stopped());
+    }
+
+    #[test]
+    fn clearing_the_windows_restarts_the_stall_and_runaway_counts_but_keeps_a_stop() {
+        let s = fd();
+        // Stall: far from the target for 800 ms, a tick outside the servo, then 800 ms more: not a stall.
+        let (mut f, _) = settled_at(0.0, &s);
+        let _ = f.tick(0.0, 0.0, 4, &s);
+        for t in (8..=1000u64).step_by(4) {
+            assert!(!f.tick(300.0, 0.0, t, &s).stalled_now, "{t}");
+        }
+        f.clear_windows();
+        for t in (1004..=1900u64).step_by(4) {
+            assert!(!f.tick(300.0, 0.0, t, &s).stalled_now, "{t}: the window started over");
+        }
+        assert!(!f.stopped());
+        let stalled = (1904..=3000u64).step_by(4).filter(|&t| f.tick(300.0, 0.0, t, &s).stalled_now).count();
+        assert_eq!(stalled, 1, "1 s after the restart");
+        // A stop stays through a clear.
+        f.clear_windows();
+        assert!(f.stopped());
+        // Runaway: moving away for 250 ms, cleared, 250 ms more: not a runaway.
+        let (mut f, _) = settled_at(0.0, &s);
+        let _ = f.tick(0.0, 0.0, 4, &s);
+        let mut pos = 0.0f32;
+        for t in (8..=360u64).step_by(4) {
+            pos += 0.8;
+            assert!(!f.tick(0.0, pos, t, &s).runaway_now, "{t}");
+        }
+        f.clear_windows();
+        for t in (364..=600u64).step_by(4) {
+            pos += 0.8;
+            assert!(!f.tick(0.0, pos, t, &s).runaway_now, "{t}: the window started over");
+        }
+        assert!(!f.stopped());
+    }
+
+    #[test]
+    fn following_replaces_the_spring_keeps_the_damper_and_layers_the_jolt() {
+        let mut s = d();
+        s.ffb = true;
+        s.spring = 30;
+        s.spring_speed = 40;
+        s.damper = 15;
+        let plain = compute(Some(&car(0.2)), (0, 0), &s);
+        let e = compute_follow(Some(&car(0.2)), (0, 0), 2500, &s);
+        assert_eq!(e, Effects { spring_coeff: 0, constant: 2500, ..plain }, "no spring, the damper kept");
+        // A jolt on top of the servo's force, within the device's range.
+        let hit = CarState { jolt: Some((jolt(1.0, 1.0, 100, false), 10)), ..car(0.2) };
+        assert_eq!(compute_follow(Some(&hit), (0, 0), 2500, &s).constant, 9500);
+        assert_eq!(compute_follow(Some(&hit), (0, 0), 5000, &s).constant, 10_000);
+        assert_eq!(compute_follow(Some(&hit), (0, 0), -2500, &s).constant, 4500);
+        let mut off = s.clone();
+        off.impacts = false;
+        assert_eq!(compute_follow(Some(&hit), (0, 0), 2500, &off).constant, 2500, "impacts = 0: the servo alone");
+        // No force feedback: nothing.
+        off.ffb = false;
+        assert_eq!(compute_follow(Some(&car(0.2)), (0, 0), 2500, &off), Effects::default());
+    }
 
     #[test]
     fn ffb_off_setting() {

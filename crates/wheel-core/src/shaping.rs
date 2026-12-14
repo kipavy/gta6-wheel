@@ -161,6 +161,16 @@ pub fn steer_from_wheel(wheel_deg: f32, lock_deg: f32, ratio: f32, wheel_range: 
     }
 }
 
+/// The wheel angle (degrees from the centre) for the steering `s` (-1..1, the wheel's sign): the inverse of
+/// [`steer_from_wheel`] inside the full lock, `s` clamped to -1..1, so the angle stays within the full lock and the
+/// wheel's range. Not a number: the centre.
+pub fn wheel_from_steer(s: f32, lock_deg: f32, ratio: f32, wheel_range: f32) -> f32 {
+    if !s.is_finite() {
+        return 0.0;
+    }
+    s.clamp(-1.0, 1.0) * full_lock_wheel_deg(lock_deg, ratio, wheel_range)
+}
+
 /// How far (degrees, >= 0) the wheel at `wheel_deg` is past the game's full lock.
 pub fn past_lock_deg(wheel_deg: f32, steer: VehicleSteer, wheel_range: f32) -> f32 {
     let half = full_lock_wheel_deg(steer.lock_deg, steer.ratio, wheel_range);
@@ -487,5 +497,22 @@ mod tests {
         // Full lock at the wheel's stop: never past.
         assert_eq!(past_lock_deg(450.0, VehicleSteer { lock_deg: 40.0, ratio: 15.0 }, 900.0), 0.0);
         assert_eq!(past_lock_deg(f32::NAN, v, 900.0), 0.0);
+    }
+
+    #[test]
+    fn wheel_from_steer_is_the_inverse_of_steer_from_wheel_and_clamped() {
+        // 25 deg x 15: 375 wheel deg each side.
+        for deg in [-375.0, -187.5, -10.0, 0.0, 3.0, 187.5, 375.0] {
+            let s = steer_from_wheel(deg, 25.0, 15.0, 900.0);
+            assert!(close(wheel_from_steer(s, 25.0, 15.0, 900.0), deg), "{deg}");
+        }
+        assert!(close(wheel_from_steer(0.5, 25.0, 15.0, 900.0), 187.5));
+        assert!(close(wheel_from_steer(-1.0, 25.0, 15.0, 900.0), -375.0), "left: negative");
+        assert!(close(wheel_from_steer(1.7, 25.0, 15.0, 900.0), 375.0), "past the lock: the lock");
+        // A lock x ratio over the wheel's half range: the wheel's own stop.
+        assert!(close(wheel_from_steer(1.0, 40.0, 15.0, 900.0), 450.0));
+        assert!(close(wheel_from_steer(-3.0, 40.0, 15.0, 270.0), -135.0), "a 270-deg wheel");
+        assert_eq!(wheel_from_steer(f32::NAN, 25.0, 15.0, 900.0), 0.0);
+        assert_eq!(wheel_from_steer(f32::INFINITY, 25.0, 15.0, 900.0), 0.0);
     }
 }

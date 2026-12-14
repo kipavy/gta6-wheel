@@ -164,6 +164,8 @@ pub struct FakeWheel {
     in_car: bool,
     /// The real pad as last read.
     real: PadOut,
+    /// The last read had a pad: the XInput state read OK on the slot, or the SDL path's real pad given.
+    pad_read: bool,
 }
 
 impl FakeWheel {
@@ -206,15 +208,25 @@ impl FakeWheel {
     /// Reads the pad in `slot` and, while `focused`, the keyboard (`mode_key`: the gear-mode key's
     /// virtual-key code).
     pub fn read(&mut self, slot: u32, focused: bool, mode_key: u8) -> RawWheel {
-        let pad = xinput_hook::real_state(slot)
+        let state = xinput_hook::real_state(slot);
+        let pad = state
             .map(|st| PadOut { buttons: st.buttons, lt: st.lt, rt: st.rt, lx: st.lx, ly: st.ly, rx: st.rx, ry: st.ry })
             .unwrap_or_default();
-        self.read_pad(pad, focused, mode_key)
+        let raw = self.read_pad(pad, focused, mode_key);
+        self.pad_read = state.is_some();
+        raw
+    }
+
+    /// Whether the last [`read`](Self::read) found a pad on the slot (or [`read_pad`](Self::read_pad) was given one):
+    /// with no pad the wheel reads centred, which is not the player's input.
+    pub fn pad_read(&self) -> bool {
+        self.pad_read
     }
 
     /// As [`read`](Self::read) with the pad already read (on VODKA's SDL path: the first real SDL pad's raw values,
     /// before masking).
     pub fn read_pad(&mut self, pad: PadOut, focused: bool, mode_key: u8) -> RawWheel {
+        self.pad_read = true;
         let key_down = |vk: i32| {
             // SAFETY: plain key-state query, no pointers.
             focused && unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0

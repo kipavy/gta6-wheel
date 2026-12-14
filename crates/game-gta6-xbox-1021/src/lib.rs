@@ -4,12 +4,15 @@
 //! GPL-3.0-or-later; see `gearbox/mod.rs` and `gearbox/hook.rs`. The player-vehicle detection is ported from
 //! VODKA (https://github.com/skuza-oss/vodka), GPL-3.0; see `player.rs`.
 
+mod autodrive;
+mod autodrive_scan;
 pub mod gearbox;
 pub mod image;
 mod impacts;
 pub mod player;
 mod research;
 mod slowmo;
+mod steering;
 mod timescale;
 mod vehicle;
 
@@ -19,7 +22,9 @@ pub use gearbox::{
     drain_log, finder_diagnostic, forward_gears, gearbox_identity, gearbox_waiting, player_car, set_driver,
 };
 pub use player::{game_in_play, player_vehicle, vehicle_motion, PlayerVehicle, VehicleKind};
-pub use impacts::{latest_jolt, retracted_jolt, set_impacts};
+pub use impacts::{latest_jolt, retracted_jolt, set_impacts, set_impacts_riding};
 pub use slowmo::slow_motion_within;
-pub use research::set_research;
+pub use autodrive::{autodrive_on, autodrive_steer};
+pub use steering::{direct_installed, set_steer_direct};
+pub use research::{set_commanded, set_research};
 pub use vehicle::{player_linked, player_mass, player_steer_lock};

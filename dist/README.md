@@ -16,7 +16,7 @@ trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul f
 - Retour de force : rappel au centre selon la vitesse, amortissement, vibrations sur les chocs et les bordures.
 - Le volant n'est actif que lorsque vous êtes assis **au volant** d'une voiture, camionnette, camion, bus ou quad. À
   pied, en passager, en moto, en bateau ou en avion, il n'envoie rien et la manette / le clavier fonctionnent comme
-  d'habitude.
+  d'habitude (en passager, seuls les chocs se ressentent : `passenger_impacts`).
 - Les voitures électriques sont gérées (direction, pédales, retour de force) mais n'ont pas de boîte.
 
 ## Installation
@@ -61,6 +61,7 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `heavy_kg` | 3500 | 500 à 100000 : masse (kg) à partir de laquelle `steer_ratio_heavy` s'applique (un bus de 10 t en relève, une voiture de 1,5 à 2,2 t non) |
 | `steer_lock_default_deg` | 40 | 10 à 80 : braquage (degrés) utilisé dans une voiture liée quand la valeur lue dans le jeu est illisible ou hors plage |
 | `speed_steer_reduction` | 1 | 1 : la réduction de direction du jeu avec la vitesse reste d'origine. 0 : supprimée pour votre voiture seulement (pas encore active dans cette version : acceptée, journalisée, sans effet) |
+| `steer_direct` | 1 | steer_direct = 1 (par défaut) : les roues suivent exactement le volant (sans le lissage ni la réduction de direction du jeu avec la vitesse). Demande le braquage par véhicule (`steer_ratio` > 0). Mettre 0 pour la direction d'origine du jeu (plus douce à haute vitesse). Lu au démarrage : relancer le jeu après l'avoir modifié |
 | `steer` | X | Axe de direction : X Y Z Rx Ry Rz Slider0 Slider1 None ; un `-` final inverse (ex. `Rz-`) |
 | `gas` | Y | Axe de l'accélérateur |
 | `brake` | Rz | Axe du frein |
@@ -84,16 +85,20 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `weight_by_mass` | 1 | 1 : volant plus lourd selon la masse du véhicule (vrai volant) : rappel et amortissement × (masse / 1400 kg)^0,5, au moins 0,6 et au plus `weight_max`, toujours plus forts à l'arrêt ; tant que la masse n'est pas lue : × 1. 0 = désactivé |
 | `weight_max` | 2 | 1 à 4 : facteur maximal de masse (un bus de 10 t l'atteint ; une voiture de 1,6 t est à environ 1,06) ; le rappel ainsi alourdi plafonne à 80 % pour laisser sentir la butée et les chocs |
 | `impacts` | 1 | 1 : chocs directionnels (vrai volant) : quand la voiture est poussée (choc latéral, choc arrière, bordure), le volant donne un bref coup dans le sens où la voiture est poussée (choc sur son flanc gauche → coup vers la droite) ; un choc avant ou arrière et une bordure donnent un bref aller-retour. Détectés d'après le changement de vitesse de la voiture (position lue toutes les 4 ms environ). Pendant les ralentis du jeu (roue des armes, visée, caméra d'accident), les secousses sont jouées au ralenti ; les fausses secousses dues au changement de vitesse du temps sont filtrées. 0 = désactivé (retour de force exactement comme avant) |
-| `impact_strength` | 0.7 | -1 à 1 : force du coup (1 = force maximale du volant). Négatif : sens inversé, si le coup part vers le côté du choc au lieu de l'opposé |
+| `passenger_impacts` | 1 | les chocs se ressentent aussi en passager (le volant ne suit pas la route ; il reste amorti). 0 = conducteur seulement ; vrai volant seulement (faux volant : journalisés) |
+| `impact_strength` | 0.7 | -1 à 1 : force du coup (1 = force maximale du volant). Négatif : sens inversé, si le coup part vers le côté du choc au lieu de l'opposé ; inverse aussi le sens du volant qui suit la conduite automatique (`autodrive_follow`) |
 | `impact_threshold_g` | 2.5 | 1 à 20 : accélération (en g, dans le repère de la voiture) qui compte comme un choc ; un freinage fort (environ 1 g) et les virages (jusqu'à environ 1,2 g) restent en dessous. Chaque coup est écrit dans `gta6_wheel.log` avec ses g (au plus 2 par seconde) pour régler ce seuil |
 | `impact_threshold_long_g` | 4 | 1 à 30 : seuil (en g) d'un choc avant ou arrière, plus haut (environ 1,6 × `impact_threshold_g`) : une saccade ou un ralenti du jeu ressemble à un choc avant/arrière ; quand les images arrivent à un autre rythme alors que chacune fait avancer la voiture d'autant, le changement de vitesse avant/arrière est ignoré (c'est l'horloge du jeu, pas un choc), alors qu'un vrai choc avant (arrêt net, ralentissement brutal) change la distance parcourue par image et compte. Les chocs latéraux n'en dépendent pas |
+| `autodrive` | 1 | 1 : la conduite automatique du jeu (caméra cinématique puis maintien de Carré (PS) / X (Xbox), qui l'arrête aussi) est prise en charge : pendant qu'elle conduit, le mod n'envoie pas la direction (les pédales règlent sa vitesse, les boutons passent) et le jeu choisit les rapports. 0 : la conduite automatique est entièrement ignorée (le volant envoie tout comme d'habitude, pas de suivi). Rapports : à la fin de la conduite automatique, si le rapport du levier en H ferait sur-régimer le moteur, la voiture reste au point mort jusqu'à ce que le levier bouge |
+| `autodrive_follow` | 1 | autodrive_follow = 1 : pendant la conduite automatique (caméra cinématique puis maintien de Carré (PS) / X (Xbox)), le volant tourne tout seul pour suivre la voiture ; reprendre la main redonne le contrôle. Vrai volant ; 0 = le volant est laissé tel quel. Pendant la conduite automatique, le mod n'envoie pas la direction au jeu ; les pédales (ou gâchettes) et les boutons passent : les pédales règlent la vitesse de la conduite automatique. Si le volant vibre ou part dans le mauvais sens, mettre autodrive_follow = 0 (un `impact_strength` négatif inverse aussi son sens). Pour reprendre la main, Carré/X doit être assigné sur le volant (buttons=). |
+| `autodrive_follow_strength` | 0.3 | 0 à 1 : force maximale du volant qui suit la voiture (1 = force maximale du volant) |
 | `probe` | 0 | 1 : journalise chaque axe et bouton (mode sonde) |
 | `probe_env` | 0 | 1 : sonde d'environnement (développement) |
 | `fake_wheel` | 0 | 1 : faux volant pour tester sans volant (manette + clavier). Les chocs (`impacts`) y sont détectés et journalisés (lignes « impact: »), jamais ressentis |
 | `fake_mode_key` | Insert | Faux volant : touche qui change le mode de boîte (Insert Home End Delete Pause F1 à F12) |
 | `autotest` | 0 | 1 : pilote de test (développement) : `autotest_key` lance un court essai scripté (1re, 2e, freinage, point mort, marche arrière) et journalise PASS/FAIL ; toucher une commande l’arrête |
 | `autotest_key` | Delete | Touche du pilote de test (mêmes noms que `fake_mode_key`) |
-| `research` | 0 | 1 : build de découverte (développement) : journalise des données du jeu par véhicule (verrou de direction, direction et angle des roues toutes les 250 ms, vitesse, recherche de la masse à chaque entrée) en conduisant une voiture dont la boîte est liée. Recherche aussi l'échelle de temps du jeu dans ses données (ralentis), sur son propre thread et avec un budget limité. Lecture seule |
+| `research` | 0 | 1 : build de découverte (développement) : journalise des données du jeu par véhicule (verrou de direction, direction et angle des roues toutes les 250 ms, vitesse, recherche de la masse à chaque entrée) en conduisant une voiture dont la boîte est liée. Recherche aussi l'échelle de temps du jeu dans ses données (ralentis), sur son propre thread et avec un budget limité. La ligne de direction donne aussi ce que le mod envoie au jeu (`cmd_steer`, `cmd_gas`, `cmd_brake`). Recherche enfin l'état de la conduite automatique (lignes « autodrive-scan: », toutes les 100 ms au volant d'une voiture ; chaque changement et les commandes du mod toutes les 250 ms vont aussi dans `gta6_wheel-autodrive.csv` à côté du journal, plafonné à 20 Mio) ; protocole : conduire 20 s, caméra cinématique 10 s sans conduite auto, maintenir Carré (PS) / X (Xbox) après la caméra cinématique pour la conduite auto 15 s (la même pression longue l'arrête), reprendre la main au stick ou à l'accélérateur, refaire deux fois, couper la caméra, quitter le jeu. Lecture seule |
 
 Faux volant : la manette est transmise au jeu (stick gauche X = direction, gâchettes = pédales, LB = embrayage) ; les
 vitesses se passent au clavier, touches du haut ou pavé numérique (verrouillage numérique actif) : 1 à 6, 0 point mort,
@@ -139,7 +144,8 @@ with clutch, paddles, force feedback. One file to copy.
   release the brake or press the throttle.
 - Force feedback: centring spring that grows with speed, damping, shakes on impacts and kerbs.
 - The wheel is active only while you are the **seated driver** of a car, van, truck, bus or quad. On foot, as a
-  passenger, on a bike, boat or aircraft it sends nothing and your pad / keyboard work as usual.
+  passenger, on a bike, boat or aircraft it sends nothing and your pad / keyboard work as usual (as a passenger only
+  the jolts are felt: `passenger_impacts`).
 - Electric cars are supported (steering, pedals, force feedback) but have no gearbox.
 
 ## Install
@@ -183,6 +189,7 @@ To start, only touch `probe`; everything else has defaults.
 | `heavy_kg` | 3500 | 500 to 100000: the mass (kg) from which `steer_ratio_heavy` applies (a 10 t bus does, a 1.5 to 2.2 t car does not) |
 | `steer_lock_default_deg` | 40 | 10 to 80: the lock (degrees) used in a linked car when the game's reading is unreadable or out of range |
 | `speed_steer_reduction` | 1 | 1: the game's own speed-sensitive steering reduction stays. 0: removed for your car only (not active yet in this build: accepted, logged, no effect) |
+| `steer_direct` | 1 | steer_direct = 1 (default): the road wheels follow the wheel exactly (no game smoothing or speed-sensitive steering reduction). Needs the per-vehicle lock (`steer_ratio` > 0). Set 0 for the game's own steering (softer at high speed). Read at start: restart the game after changing it |
 | `steer` | X | Steering axis: X Y Z Rx Ry Rz Slider0 Slider1 None; a trailing `-` inverts (e.g. `Rz-`) |
 | `gas` | Y | Throttle axis |
 | `brake` | Rz | Brake axis |
@@ -206,16 +213,20 @@ To start, only touch `probe`; everything else has defaults.
 | `weight_by_mass` | 1 | 1: heavier wheel by vehicle mass (real wheel): spring and damper × (mass / 1400 kg)^0.5, at least 0.6 and at most `weight_max`, still stronger when parked; while the mass is not read: × 1. 0 = off |
 | `weight_max` | 2 | 1 to 4: the largest mass factor (a 10 t bus reaches it; a 1.6 t car is about 1.06); the spring it makes heavier stops at 80% so the end stop and impacts are still felt |
 | `impacts` | 1 | 1: directional impacts (real wheel): when the car is shoved (side hit, rear-end, kerb) the wheel gives a short kick the way the car is shoved (hit on its left side → kick to the right); a front or rear hit and a kerb give a short back-and-forth. Found from the car's velocity change (its position read about every 4 ms). During the game's slow-motion (weapon wheel, aiming, crash camera) jolts play slowed; false jolts from the time-scale change are filtered. 0 = off (force feedback exactly as before) |
-| `impact_strength` | 0.7 | -1 to 1: the kick's strength (1 = the wheel's maximum force). Negative: the other way round, if the kick goes toward the hit instead of away |
+| `passenger_impacts` | 1 | jolts are also felt as a passenger (the wheel does not follow the road; it stays damped). 0 = driver only; real wheel only (fake wheel: logged) |
+| `impact_strength` | 0.7 | -1 to 1: the kick's strength (1 = the wheel's maximum force). Negative: the other way round, if the kick goes toward the hit instead of away; also reverses the direction of the wheel following auto-drive (`autodrive_follow`) |
 | `impact_threshold_g` | 2.5 | 1 to 20: the acceleration (g, in the car's frame) that counts as an impact; hard braking (about 1 g) and cornering (up to about 1.2 g) stay under it. Each kick is written to `gta6_wheel.log` with its g values (at most 2 a second) to tune this threshold |
 | `impact_threshold_long_g` | 4 | 1 to 30: the threshold (g) for a front or rear hit, higher (about 1.6 × `impact_threshold_g`): a stutter or slow motion in the game looks like a front/rear change; when frames come at another rate while each still moves the car as far, the front/rear speed change is ignored (that is the game's clock, not a hit), while a real front hit (a dead stop, a sharp slowdown) changes the distance per frame and counts. Side hits do not depend on it |
+| `autodrive` | 1 | 1: the game's auto-drive (cinematic camera, then hold Square (PS) / X (Xbox), which also stops it) is handled: while it drives, the mod sends no steering (the pedals set its speed, the buttons pass) and the game picks the gears. 0: auto-drive is ignored entirely (the wheel sends everything as usual, no follow). Gears: when auto-drive ends, if the H lever's gear would over-rev the engine, the car stays in neutral until the lever moves |
+| `autodrive_follow` | 1 | autodrive_follow = 1: during auto-drive (cinematic camera, then hold Square (PS) / X (Xbox)) the wheel turns by itself to follow the car; taking back control hands it back to you. Real wheel; 0 = the wheel is left alone. During auto-drive the mod sends no steering to the game; the pedals (or triggers) and the buttons pass: the pedals set the auto-drive's speed. If the wheel buzzes or turns the wrong way, set autodrive_follow = 0 (a negative `impact_strength` also reverses its direction). To take back control, Square/X must be mapped on the wheel (buttons=). |
+| `autodrive_follow_strength` | 0.3 | 0 to 1: the largest force of the wheel following the car (1 = the wheel's maximum force) |
 | `probe` | 0 | 1: log every axis and button (probe mode) |
 | `probe_env` | 0 | 1: environment probe (development) |
 | `fake_wheel` | 0 | 1: fake wheel to test without a wheel (pad + keyboard). Impacts (`impacts`) are detected and logged ("impact:" lines), never felt |
 | `fake_mode_key` | Insert | Fake wheel: key that cycles the gear mode (Insert Home End Delete Pause F1..F12) |
 | `autotest` | 0 | 1: test pilot (development): `autotest_key` runs a short scripted drive (1st, 2nd, braking, neutral, reverse) and logs PASS/FAIL; touching any control stops it |
 | `autotest_key` | Delete | The test pilot's key (same names as `fake_mode_key`) |
-| `research` | 0 | 1: discovery build (development): logs per-vehicle game data (steering lock, steering and wheel angles every 250 ms, velocity, a mass scan at each entry) while driving a car whose gearbox is linked. Also scans the game's data for its time scale (slow motion), on its own thread and within a budget. Reads only |
+| `research` | 0 | 1: discovery build (development): logs per-vehicle game data (steering lock, steering and wheel angles every 250 ms, velocity, a mass scan at each entry) while driving a car whose gearbox is linked. Also scans the game's data for its time scale (slow motion), on its own thread and within a budget. The steering line also gives what the mod sends the game (`cmd_steer`, `cmd_gas`, `cmd_brake`). It also looks for the auto-drive state ("autodrive-scan:" lines, every 100 ms while driving a car; every change, and the mod's commands every 250 ms, also go to `gta6_wheel-autodrive.csv` next to the log, capped at 20 MiB); protocol: drive 20 s, cinematic camera on for 10 s without auto-drive, hold Square (PS) / X (Xbox) after the cinematic camera for auto-drive 15 s (the same long press stops it), take over with the stick or throttle, twice more, camera off, quit the game. Reads only |
 
 Fake wheel: the pad is passed through to the game (left stick X steers, triggers are the pedals, LB is the clutch);
 gears are keyboard keys, top row or numpad (NumLock on): 1 to 6, 0 neutral, 9 reverse. The H-pattern mode drives as an
