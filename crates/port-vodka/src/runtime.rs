@@ -194,6 +194,11 @@ fn log_health(news: HealthNews, path: InputPath) {
              XInput, the XInput hooks carry the wheel",
             sdl_hook::bound_summary()
         )),
+        HealthNews::TooLate => log::line(format!(
+            "sdl: nothing through the SDL3 wrapper and no XInput call after 30 s ({loaded}; {}): the SDL wrapper was \
+             installed too late (VODKA bound SDL3 before our hook); set input_path = xinput",
+            sdl_hook::bound_summary()
+        )),
         HealthNews::NoSdl => log::line(format!(
             "sdl: input_path = {}: nothing through the SDL3 wrapper after 30 s ({loaded}; {}). If VODKA binds SDL3 \
              another way now, set input_path = xinput",
@@ -428,11 +433,13 @@ pub fn run(dir: &Path) {
 
         let user_input = raw.map(|r| to_input(&r, &s));
         // The vehicle's steering lock (real wheel only; read by the game crate's poller): None keeps the phase-1
-        // mapping (steer_lock_deg).
+        // mapping (steer_lock_deg), but only without a linked car or with steer_ratio = 0: in a linked car with no valid
+        // lock, steer_lock_default_deg applies.
         let raw_lock = if in_car && !user.fake_wheel { game::player_steer_lock() } else { None };
         // Its mass (real wheel only, in the sanity range): None keeps steer_ratio and an FFB weight of 1.0.
         let mass = if in_car && !user.fake_wheel { game::player_mass() } else { None };
-        let vehicle_steer = drive::vehicle_mapping(raw_lock, mass, &s);
+        let linked = in_car && !user.fake_wheel && game::player_linked();
+        let vehicle_steer = drive::vehicle_mapping(raw_lock, linked, mass, &s);
         for l in lock_news.update(vehicle_steer, s.wheel_range_deg) {
             log::line(l);
         }

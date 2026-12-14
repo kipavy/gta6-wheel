@@ -1012,6 +1012,9 @@ pub(crate) enum HealthNews {
     XinputOnly,
     /// No XInput hooks (`input_path = sdl`) and nothing through the SDL wrapper after 30 s of focused game window.
     NoSdl,
+    /// `input_path = auto`: 30 s of focused game window with nothing through the SDL wrapper and no XInput call: VODKA
+    /// bound SDL3 before our hook was in.
+    TooLate,
 }
 
 /// The SDL wrapper's health, from its call counter and the XInput hook's, watched by the runtime.
@@ -1022,6 +1025,7 @@ pub(crate) struct Health {
     sdl_told: bool,
     xi_start: Option<(Instant, u64)>,
     xi_told: bool,
+    late_told: bool,
     idle: Duration,
     last: Option<Instant>,
     none_told: bool,
@@ -1054,6 +1058,15 @@ impl Health {
             return None;
         }
         if xinput_hooked {
+            if xi == 0 {
+                if focused {
+                    self.idle += dt;
+                }
+                if !self.late_told && self.idle >= NO_SDL_AFTER {
+                    self.late_told = true;
+                    return Some(HealthNews::TooLate);
+                }
+            }
             if xi >= XI_POLLING {
                 let (t0, c0) = *self.xi_start.get_or_insert((now, xi));
                 if !self.xi_told && now.saturating_duration_since(t0) >= XI_WAIT && xi.saturating_sub(c0) >= XI_MIN_CALLS {

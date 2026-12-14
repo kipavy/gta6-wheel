@@ -53,13 +53,13 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 |---|---|---|
 | `device` | vide | Nom (ou morceau du nom) du volant ; vide = premier périphérique à retour de force qui n'est pas une manette Xbox |
 | `wheel_range_deg` | 900 | Rotation totale du volant, en degrés (90 à 2520) |
-| `steer_lock_deg` | 225 | Degrés de volant (de chaque côté) qui donnent le braquage maximal du jeu (10 à 1260) ; utilisé quand le braquage du véhicule n'est pas lu ou avec `steer_ratio = 0` |
+| `steer_lock_deg` | 225 | Degrés de volant (de chaque côté) qui donnent le braquage maximal du jeu (10 à 1260) ; utilisé seulement avec `steer_ratio = 0` ou sans voiture liée (dans une voiture liée sans braquage valide, `steer_lock_default_deg` s'applique) |
 | `anti_deadzone` | 0.20 | 0 à 0.6 : saute la zone morte de direction du jeu |
 | `center_deadband_deg` | 0.5 | 0 à 5 : degrés autour du centre sans direction (masque le bruit du codeur) |
 | `steer_ratio` | 15 | Braquage par véhicule (vrai volant) : le braquage maximal du jeu arrive à (braquage du véhicule × `steer_ratio`) degrés de volant de chaque côté, comme une vraie voiture, au moins 90 et au plus la moitié de `wheel_range_deg` (avec 900°, la plupart des voitures saturent à ±450°) ; au-delà le volant sature et le retour de force durcit (butée). 0 à 40 ; 0 = désactivé (`steer_lock_deg` pour tous) |
 | `steer_ratio_heavy` | 22 | 1 à 40 : rapport pour les véhicules de `heavy_kg` et plus (vrai volant, dès que la masse du véhicule est lue ; avant, `steer_ratio`) |
 | `heavy_kg` | 3500 | 500 à 100000 : masse (kg) à partir de laquelle `steer_ratio_heavy` s'applique (un bus de 10 t en relève, une voiture de 1,5 à 2,2 t non) |
-| `steer_lock_default_deg` | 40 | 10 à 80 : braquage (degrés) utilisé quand la valeur lue dans le jeu est hors plage |
+| `steer_lock_default_deg` | 40 | 10 à 80 : braquage (degrés) utilisé dans une voiture liée quand la valeur lue dans le jeu est illisible ou hors plage |
 | `speed_steer_reduction` | 1 | 1 : la réduction de direction du jeu avec la vitesse reste d'origine. 0 : supprimée pour votre voiture seulement (pas encore active dans cette version : acceptée, journalisée, sans effet) |
 | `steer` | X | Axe de direction : X Y Z Rx Ry Rz Slider0 Slider1 None ; un `-` final inverse (ex. `Rz-`) |
 | `gas` | Y | Axe de l'accélérateur |
@@ -74,7 +74,7 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `default_mode` | hpattern | Mode au démarrage : `automatic`, `sequential` ou `hpattern` |
 | `require_clutch` | 0 | 1 : pas d'embrayage, pas de vitesse |
 | `buttons` | vide | Bouton du volant vers bouton de manette, ex. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
-| `input_path` | auto | Comment le volant arrive au jeu. `auto` : VODKA garde SDL3 (toutes les manettes marchent, DualSense compris) ; le volant devient une manette SDL de plus pendant la conduite, et le stick gauche X et les gâchettes de vos manettes sont coupés pendant ce temps (sauf une manette PlayStation lue par VODKA lui-même, qui ne peut pas être coupée : n'y touchez pas en conduisant) ; si VODKA passe par XInput, les crochets XInput prennent le relais. `sdl` : la voie SDL3 seule. `xinput` : comme en phase 1, VODKA forcé sur XInput. Lu au démarrage seulement |
+| `input_path` | auto | Comment le volant arrive au jeu. `auto` : VODKA garde SDL3 (toutes les manettes marchent, DualSense compris) ; le volant devient une manette SDL de plus pendant la conduite, et le stick gauche X, les gâchettes et l'axe vertical du stick gauche avec un vrai volant de vos manettes sont coupés pendant ce temps (sauf une manette PlayStation lue par VODKA lui-même, qui ne peut pas être coupée : n'y touchez pas en conduisant) ; si VODKA passe par XInput, les crochets XInput prennent le relais. `sdl` : la voie SDL3 seule. `xinput` : comme en phase 1, VODKA forcé sur XInput. Lu au démarrage seulement |
 | `keep_sdl` | — | Obsolète (phase 1) : `keep_sdl = 1` équivaut à `input_path = auto` ; `keep_sdl = 0` ne fait plus rien |
 | `ffb` | 1 | 1 : retour de force activé |
 | `spring` | 30 | 0 à 100 : force de rappel au centre |
@@ -175,13 +175,13 @@ To start, only touch `probe`; everything else has defaults.
 |---|---|---|
 | `device` | empty | Wheel name (or part of it); empty = first force-feedback device that is not an Xbox pad |
 | `wheel_range_deg` | 900 | Total wheel rotation, in degrees (90 to 2520) |
-| `steer_lock_deg` | 225 | Wheel degrees (each side) that give the game's full lock (10 to 1260); used while the vehicle's lock is not read, or with `steer_ratio = 0` |
+| `steer_lock_deg` | 225 | Wheel degrees (each side) that give the game's full lock (10 to 1260); used only with `steer_ratio = 0` or with no linked car (in a linked car with no valid lock, `steer_lock_default_deg` applies) |
 | `anti_deadzone` | 0.20 | 0 to 0.6: skips the game's steering dead zone |
 | `center_deadband_deg` | 0.5 | 0 to 5: wheel degrees around the centre that send no steering (hides encoder noise) |
 | `steer_ratio` | 15 | Per-vehicle steering lock (real wheel): the game's full lock comes at (vehicle lock × `steer_ratio`) wheel degrees each side, as in real cars, at least 90 and at most half of `wheel_range_deg` (on a 900° wheel most cars reach it at ±450°); past it the wheel saturates and the force feedback stiffens (end stop). 0 to 40; 0 = off (`steer_lock_deg` for every vehicle) |
 | `steer_ratio_heavy` | 22 | 1 to 40: the ratio for vehicles of `heavy_kg` and more (real wheel, once the vehicle's mass is read; until then `steer_ratio`) |
 | `heavy_kg` | 3500 | 500 to 100000: the mass (kg) from which `steer_ratio_heavy` applies (a 10 t bus does, a 1.5 to 2.2 t car does not) |
-| `steer_lock_default_deg` | 40 | 10 to 80: the lock (degrees) used when the game's reading is out of range |
+| `steer_lock_default_deg` | 40 | 10 to 80: the lock (degrees) used in a linked car when the game's reading is unreadable or out of range |
 | `speed_steer_reduction` | 1 | 1: the game's own speed-sensitive steering reduction stays. 0: removed for your car only (not active yet in this build: accepted, logged, no effect) |
 | `steer` | X | Steering axis: X Y Z Rx Ry Rz Slider0 Slider1 None; a trailing `-` inverts (e.g. `Rz-`) |
 | `gas` | Y | Throttle axis |
@@ -196,7 +196,7 @@ To start, only touch `probe`; everything else has defaults.
 | `default_mode` | hpattern | Mode at start: `automatic`, `sequential` or `hpattern` |
 | `require_clutch` | 0 | 1: no clutch, no gear |
 | `buttons` | empty | Wheel button to pad button, e.g. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
-| `input_path` | auto | How the wheel reaches the game. `auto`: VODKA keeps SDL3 (every pad works, DualSense too); the wheel is one more SDL gamepad while you drive, and your pads' left stick X and triggers are muted then (except a PlayStation pad read by VODKA itself, which cannot be muted: leave it alone while driving); if VODKA ends up on XInput, the XInput hooks take over. `sdl`: the SDL3 way only. `xinput`: as in phase 1, VODKA forced onto XInput. Read at start only |
+| `input_path` | auto | How the wheel reaches the game. `auto`: VODKA keeps SDL3 (every pad works, DualSense too); the wheel is one more SDL gamepad while you drive, and your pads' left stick X and triggers (and left stick Y with a real wheel) are muted then (except a PlayStation pad read by VODKA itself, which cannot be muted: leave it alone while driving); if VODKA ends up on XInput, the XInput hooks take over. `sdl`: the SDL3 way only. `xinput`: as in phase 1, VODKA forced onto XInput. Read at start only |
 | `keep_sdl` | — | Deprecated (phase 1): `keep_sdl = 1` is `input_path = auto`; `keep_sdl = 0` does nothing any more |
 | `ffb` | 1 | 1: force feedback on |
 | `spring` | 30 | 0 to 100: centring spring strength |

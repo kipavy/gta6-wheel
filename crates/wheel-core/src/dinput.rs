@@ -404,8 +404,10 @@ mod win {
         unsafe { fx.SetParameters(&mut eff, DIEP_TYPESPECIFICPARAMS) }
     }
 
+    /// The constant-force "created" line is logged once per session, not on every device reopen.
+    static CONSTANT_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     /// The force-feedback effects (each one optional: a device may refuse one).
-    struct Fx {
         spring: Option<IDirectInputEffect>,
         damper: Option<IDirectInputEffect>,
         shake: Option<IDirectInputEffect>,
@@ -444,10 +446,12 @@ mod win {
                         let _ = unsafe { e.Start(1, 0) };
                         self.constant_sent.reset();
                         self.constant = Some(e);
-                        log::line(
-                            "ffb: constant force effect created (impacts): a hit on the car's left should kick the wheel \
-                             right; if it kicks toward the hit, set impact_strength negative",
-                        );
+                        if !CONSTANT_TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            log::line(
+                                "ffb: constant force effect created (impacts): a hit on the car's left should kick the wheel \
+                                 right; if it kicks toward the hit, set impact_strength negative",
+                            );
+                        }
                     }
                     Err(e) => log::line(format!("ffb: constant force effect not created ({e}): no impact jolts")),
                 }

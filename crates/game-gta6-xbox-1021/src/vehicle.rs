@@ -82,7 +82,7 @@ impl LockTrack {
                 Err(why) => {
                     if !std::mem::replace(&mut self.told_miss, true) {
                         line = Some(format!(
-                            "steering lock: not read for vehicle {veh:#x} ({why}); steer_lock_deg applies until it is"
+                            "steering lock: not read for vehicle {veh:#x} ({why}); steer_lock_default_deg applies until it is"
                         ));
                     }
                 }
@@ -107,6 +107,12 @@ pub fn player_steer_lock() -> Option<f32> {
         return None;
     }
     unpack_lock(PLAYER_LOCK.load(SeqCst), handle)
+}
+
+/// Whether the wheel drives a vehicle with a link (a published vehicle): then a missing or out-of-range lock means
+/// `steer_lock_default_deg`, not the phase-1 `steer_lock_deg`. Cheap: callable from any thread.
+pub fn player_linked() -> bool {
+    crate::player::wheel_vehicle_and_handle().0 != 0
 }
 
 /// The vehicle's mass: `f32` (kg) at phys+0x22c, phys = `*(V+0x38)` the physics instance (Task 1's scan, three

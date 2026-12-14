@@ -159,14 +159,18 @@ impl LockNews {
     }
 }
 
-/// The vehicle's steering mapping (real wheel): the raw lock reading (None: not read, the phase-1 mapping) and the
-/// vehicle's mass (None: not read, `steer_ratio`), with the reading kept for the log.
+/// The vehicle's steering mapping (real wheel): the raw lock reading (None: not read), whether the player is in a
+/// car with a link, and the vehicle's mass (None: not read, `steer_ratio`), with the reading kept for the log. In a
+/// linked car without a valid lock (unreadable, or out of range) `steer_lock_default_deg` applies; the phase-1
+/// mapping (None) stays only with `steer_ratio = 0` or without a linked car.
 pub(crate) fn vehicle_mapping(
     raw_lock: Option<f32>,
+    linked: bool,
     mass_kg: Option<f32>,
     s: &Settings,
 ) -> Option<(f32, VehicleSteer, LockUnit)> {
-    raw_lock.and_then(|r| shaping::vehicle_steer(Some(r), mass_kg, s).map(|(v, u)| (r, v, u)))
+    let r = raw_lock.or(if linked { Some(f32::NAN) } else { None })?;
+    shaping::vehicle_steer(Some(r), mass_kg, s).map(|(v, u)| (r, v, u))
 }
 
 /// The FFB mass weight as the log tells it: once per vehicle mass (and setting).

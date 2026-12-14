@@ -389,8 +389,8 @@ anti_deadzone = 0.20
 center_deadband_deg = 0.5
 # Per-vehicle steering lock (real wheel): the game's full lock comes at (vehicle lock x steer_ratio) wheel degrees
 # each side, as in real cars, at least 90 and at most half of wheel_range_deg; past it the wheel saturates and the force feedback
-# stiffens (end stop). 0..40, 0 = off (steer_lock_deg for every vehicle, as before). Until the vehicle's lock is
-# read, steer_lock_deg applies.
+# stiffens (end stop). 0..40, 0 = off (steer_lock_deg for every vehicle, as before). In a car with a link and no valid lock (unreadable or out of range)
+# steer_lock_default_deg applies; steer_lock_deg stays for steer_ratio = 0 and for no linked car.
 steer_ratio = 15
 # 1..40 and 500..100000 kg: the ratio for vehicles of heavy_kg and more (real wheel, once the vehicle's mass is
 # read; until then steer_ratio)
@@ -431,7 +431,7 @@ buttons =
 [input]
 # How the wheel reaches the game's pad (read at start only):
 # auto   = VODKA keeps SDL3 (every pad works, DualSense too); the wheel is an extra SDL gamepad while you drive and
-#          your pads' left stick X and triggers are muted then. If VODKA ends up on XInput, the XInput hooks take over.
+#          your pads' left stick X and triggers (and left stick Y with a real wheel) are muted then. If VODKA ends up on XInput, the XInput hooks take over.
 # sdl    = the SDL3 way only.
 # xinput = as phase 1: VODKA forced onto XInput (pads only SDL3 sees, e.g. Switch Pro, are then not seen).
 # (keep_sdl, from phase 1, is deprecated: keep_sdl = 1 means input_path = auto.)
