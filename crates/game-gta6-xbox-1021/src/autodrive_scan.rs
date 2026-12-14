@@ -280,8 +280,24 @@ impl<W: Write> Csv<W> {
     /// Appends `row` and a newline. The row that would pass the cap is not written: the file is closed for rows
     /// and the line to log is returned, once. A write error closes it too.
     pub fn row(&mut self, row: &str) -> Option<String> {
-        let _ = (row, self.written, self.cap, self.full);
-        todo!()
+        if self.full {
+            return None;
+        }
+        let n = row.len() as u64 + 1;
+        if self.written + n > self.cap {
+            self.full = true;
+            let _ = self.w.flush();
+            return Some(format!(
+                "autodrive-scan: {CSV_NAME} reached its {} MiB cap: no more rows this session",
+                self.cap >> 20
+            ));
+        }
+        if let Err(e) = writeln!(self.w, "{row}") {
+            self.full = true;
+            return Some(format!("autodrive-scan: writing {CSV_NAME} failed ({e}): no more rows this session"));
+        }
+        self.written += n;
+        None
     }
 
     /// Flushes when [`FLUSH_MS`] passed since the last flush.
@@ -530,8 +546,36 @@ impl AutoScan {
 /// unreadable ones left as zeros and listed as `[start, end)` holes (adjacent ones merged). `None` when nothing
 /// could be read.
 pub(crate) fn read_paged(read: Read, at: u64, len: usize) -> (Option<Vec<u8>>, Vec<(usize, usize)>) {
-    let _ = (read, at, len, PAGE);
-    todo!()
+    if let Some(b) = read(at, len).filter(|b| b.len() == len) {
+        return (Some(b), Vec::new());
+    }
+    let mut buf = vec![0u8; len];
+    let mut holes: Vec<(usize, usize)> = Vec::new();
+    let mut any = false;
+    let mut off = 0usize;
+    while off < len {
+        let Some(addr) = at.checked_add(off as u64) else { break };
+        let end = len.min(off + (PAGE - addr % PAGE) as usize);
+        match read(addr, end - off).filter(|b| b.len() == end - off) {
+            Some(b) => {
+                buf[off..end].copy_from_slice(&b);
+                any = true;
+            }
+            None => match holes.last_mut() {
+                Some(h) if h.1 == off => h.1 = end,
+                _ => holes.push((off, end)),
+            },
+        }
+        off = end;
+    }
+    if off < len {
+        holes.push((off, len));
+    }
+    if any {
+        (Some(buf), holes)
+    } else {
+        (None, Vec::new())
+    }
 }
 
 /// The regions of the car `veh` (ECS `handle`) and of the player ped `player`, each read by [`read_paged`]: V, P,

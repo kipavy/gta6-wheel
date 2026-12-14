@@ -62,7 +62,12 @@ pub(crate) fn cmd_text(word: u64) -> String {
 /// of a packed word (empty when nothing was sent) and the game's desired steering Y+0x1bc and steering Y+0x1b8
 /// (empty when unread).
 pub(crate) fn cmd_row(t_ms: u64, word: u64, desired: Option<f32>, steer: Option<f32>) -> String {
-    todo!()
+    let f = |v: Option<f32>, prec: usize| v.map_or(String::new(), |v| format!("{v:.prec$}"));
+    let sent = word >> 63 != 0;
+    let steer_cmd = sent.then(|| (f32::from((word >> 16) as u16 as i16) / 32767.0).clamp(-1.0, 1.0));
+    let gas = sent.then(|| f32::from(word as u8) / 255.0);
+    let brake = sent.then(|| f32::from((word >> 8) as u8) / 255.0);
+    format!("#cmd,{t_ms},{},{},{},{},{}", f(steer_cmd, 4), f(gas, 3), f(brake, 3), f(desired, 4), f(steer, 4))
 }
 
 /// In S: D (the per-model steering/handling block), the wheel count (i32) and list, steering and desired steering.
