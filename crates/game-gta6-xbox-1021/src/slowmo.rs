@@ -1,9 +1,9 @@
 //! The game's time scale: GTA VI's slow motion (weapon wheel, aiming from the car, crash camera) moves the vehicle
 //! matrix about 10x less per real second at an unchanged frame rate. Read here (four f32 globals in the title
 //! image's data, reads only), it mutes the impacts while the game is slowed (the matrix's slowdown at the start and
-//! its speed-up at the end read as front/rear hits) and corrects the matrix-derived speed the pedals use.
+//! its speed-up at the end read as front/rear hits) and lets the speed track measure in game time.
 //!
-//! The core ([`scale_of`], [`SlowGate`], [`scaled_kmh`]) has no Windows calls so it is tested on the host.
+//! The core ([`ScaleSlots`], [`SlowGate`], [`slots_from`]) has no Windows calls so it is tested on the host.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -20,8 +20,14 @@ pub(crate) const SCALE_WHEEL_RVA: usize = 0x06dd_88f4;
 /// Run 12: a request slot that dipped while aiming a weapon from the car ("concentration", 0.155-0.413 ramps over
 /// 2.7-4.1 s; the matrix speed fell by about 0.16-0.18 then). (0x68a94ac, 0.050 while aiming, is not the scale.)
 pub(crate) const SCALE_AIM_RVA: usize = 0x06dd_88fc;
-/// Every place read; the scale is the smallest valid value.
+/// Every place read, in this order; the scale is the smallest valid value.
 pub(crate) const SCALE_RVAS: [usize; 4] = [SCALE_RVA, SCALE_CRASH_RVA, SCALE_WHEEL_RVA, SCALE_AIM_RVA];
+/// The three request slots are read as one 16-byte block from here (the f32 at +8 is not used).
+pub(crate) const SLOTS_RVA: usize = SCALE_CRASH_RVA;
+const SLOTS_LEN: usize = 16;
+/// Each request slot's offset in the block.
+const SLOT_OFFSETS: [usize; 3] = [SCALE_CRASH_RVA - SLOTS_RVA, SCALE_WHEEL_RVA - SLOTS_RVA, SCALE_AIM_RVA - SLOTS_RVA];
+const _: () = assert!(SCALE_AIM_RVA + 4 - SLOTS_RVA <= SLOTS_LEN);
 /// A value counts only in this range (finite); any other is ignored, as if it were 1.0.
 pub(crate) const SCALE_MIN: f32 = 0.01;
 pub(crate) const SCALE_MAX: f32 = 1.0;
@@ -32,23 +38,63 @@ pub(crate) const HOLD_MS: u64 = 400;
 /// A jolt this recent (ms) when the scale drops was the slowdown itself: cancelled (run 12: the dip is seen 2-40
 /// ms after the matrix slowed).
 pub(crate) const CANCEL_MS: u64 = 150;
-/// The scaled speed is clamped to this (km/h, either way).
+/// In slow motion, a speed reading past this (km/h, either way) is an outlier.
 pub(crate) const MAX_KMH: f32 = 400.0;
 /// An entry line at least this long (ms) after the last line told; an exit line only follows an entry line told.
 const LINE_GAP_MS: u64 = 1000;
+/// A slow motion this long (ms) is told once (a slot stuck low would keep the impacts muted).
+pub(crate) const LONG_MS: u64 = 20_000;
 
-/// The scale from the values read (None: a read failed): the smallest valid one, an out-of-range value counting as
-/// 1.0; None if every read failed.
-pub(crate) fn scale_of(reads: &[Option<f32>]) -> Option<f32> {
-    let mut any = false;
-    let mut min = SCALE_MAX;
-    for v in reads.iter().flatten() {
-        any = true;
-        if v.is_finite() && (SCALE_MIN..=SCALE_MAX).contains(v) && *v < min {
-            min = *v;
+fn in_range(v: f32) -> bool {
+    v.is_finite() && (SCALE_MIN..=SCALE_MAX).contains(&v)
+}
+
+/// The four values from the main read and the 16-byte block (None: that read failed), in [`SCALE_RVAS`] order.
+pub(crate) fn slots_from(main: Option<[u8; 4]>, block: Option<[u8; SLOTS_LEN]>) -> [Option<f32>; 4] {
+    let mut out = [None; 4];
+    out[0] = main.map(f32::from_le_bytes);
+    if let Some(b) = block {
+        for (o, off) in out[1..].iter_mut().zip(SLOT_OFFSETS) {
+            *o = Some(f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]));
         }
     }
-    any.then_some(min)
+    out
+}
+
+/// The slots read so far: each counts toward the scale only once it has been seen at exactly 1.0 (since the image
+/// was found), so a slot not initialised yet, or that is not a scale, never mutes the impacts.
+#[derive(Debug, Default)]
+pub(crate) struct ScaleSlots {
+    armed: [bool; 4],
+    /// The slot giving the scale on the last read (RVA, value), if below 1.0.
+    lowest: Option<(usize, f32)>,
+}
+
+impl ScaleSlots {
+    /// The scale from the values read (in [`SCALE_RVAS`] order; None: a read failed): the smallest valid value of
+    /// an armed slot, an out-of-range value counting as 1.0; None if every read failed.
+    pub(crate) fn scale(&mut self, reads: &[Option<f32>; 4]) -> Option<f32> {
+        let mut any = false;
+        let mut min = SCALE_MAX;
+        self.lowest = None;
+        for (i, r) in reads.iter().enumerate() {
+            let Some(v) = *r else { continue };
+            any = true;
+            if v == 1.0 {
+                self.armed[i] = true;
+            }
+            if self.armed[i] && in_range(v) && v < min {
+                min = v;
+                self.lowest = Some((SCALE_RVAS[i], v));
+            }
+        }
+        any.then_some(min)
+    }
+
+    /// The slot giving the scale on the last read (RVA, value); None when the scale is 1.0.
+    pub(crate) fn lowest(&self) -> Option<(usize, f32)> {
+        self.lowest
+    }
 }
 
 /// What divides the matrix speed: the scale while valid and below [`SLOW_BELOW`], else 1.0 (never divided).
@@ -59,13 +105,9 @@ pub(crate) fn speed_factor(scale: Option<f32>) -> f32 {
     }
 }
 
-/// A matrix speed (km/h) in game time: divided by `factor` (from [`speed_factor`]) and clamped to ±[`MAX_KMH`];
-/// untouched when the factor is not a slow motion.
-pub(crate) fn scaled_kmh(raw: f32, factor: f32) -> f32 {
-    if !(factor.is_finite() && factor >= SCALE_MIN && factor < SLOW_BELOW) {
-        return raw;
-    }
-    (raw / factor).clamp(-MAX_KMH, MAX_KMH)
+/// A speed reading (km/h along each axis) taken while slowed by `factor` that is past ±[`MAX_KMH`]: an outlier.
+pub(crate) fn past_clamp(raw: &[f32; 3], factor: f32) -> bool {
+    speed_factor(Some(factor)) < 1.0 && raw.iter().any(|v| !(v.abs() <= MAX_KMH))
 }
 
 /// A slow-motion edge.
@@ -73,8 +115,8 @@ pub(crate) fn scaled_kmh(raw: f32, factor: f32) -> f32 {
 pub(crate) enum Edge {
     /// The scale dropped below [`SLOW_BELOW`]; `cancel`: the last jolt was at most [`CANCEL_MS`] before, retract it.
     Entered { scale: f32, cancel: bool },
-    /// The scale is back (or no longer readable) after `after_ms` of slow motion.
-    Exited { scale: f32, after_ms: u64 },
+    /// The scale is back (or no longer readable) after `after_ms` of slow motion, having gone down to `min`.
+    Exited { scale: f32, after_ms: u64, min: f32 },
 }
 
 /// The slow-motion state on the speed thread: which jolts pass, the speed factor, the edges.
@@ -83,8 +125,9 @@ pub(crate) struct SlowGate {
     slow: bool,
     /// When the slow motion began.
     since: u64,
-    /// The scale while slow (1.0 otherwise).
+    /// The scale while slow, and the lowest in this slow motion.
     scale: Option<f32>,
+    min: f32,
     /// Muted until then after the slow motion.
     hold_until: Option<u64>,
     /// The last jolt let through.
@@ -92,12 +135,15 @@ pub(crate) struct SlowGate {
     /// When the last line was told, and whether this slow motion's entry was told.
     line_at: Option<u64>,
     told: bool,
+    /// This slow motion's [`LONG_MS`] line was told.
+    long_told: bool,
 }
 
 impl SlowGate {
     /// The scale read at `now_ms` (None: not readable, as 1.0). Returns the edge crossed, if any.
     pub(crate) fn update(&mut self, scale: Option<f32>, now_ms: u64) -> Option<Edge> {
         let slow_now = speed_factor(scale) < 1.0;
+        let s = scale.unwrap_or(1.0);
         if slow_now {
             self.scale = scale;
         }
@@ -105,20 +151,26 @@ impl SlowGate {
             (false, true) => {
                 self.slow = true;
                 self.since = now_ms;
+                self.min = s;
+                self.long_told = false;
                 self.hold_until = None;
                 let cancel = self.last_jolt.is_some_and(|t| t <= now_ms && now_ms - t <= CANCEL_MS);
                 if cancel {
                     self.last_jolt = None;
                 }
-                Some(Edge::Entered { scale: scale.unwrap_or(1.0), cancel })
+                Some(Edge::Entered { scale: s, cancel })
             }
             (true, false) => {
                 self.slow = false;
                 self.scale = None;
                 self.hold_until = Some(now_ms.saturating_add(HOLD_MS));
-                Some(Edge::Exited { scale: scale.unwrap_or(1.0), after_ms: now_ms.saturating_sub(self.since) })
+                Some(Edge::Exited { scale: s, after_ms: now_ms.saturating_sub(self.since), min: self.min })
             }
-            _ => None,
+            (true, true) => {
+                self.min = self.min.min(s);
+                None
+            }
+            (false, false) => None,
         }
     }
 
@@ -161,47 +213,59 @@ impl SlowGate {
                 }
                 Some(line)
             }
-            Edge::Exited { scale, after_ms } => {
+            Edge::Exited { scale, after_ms, min } => {
                 if !std::mem::take(&mut self.told) {
                     return None;
                 }
                 self.line_at = Some(now_ms);
-                Some(format!("time scale: back to {scale:.2} after {after_ms} ms"))
+                Some(format!("time scale: back to {scale:.2} after {after_ms} ms (min {min:.2})"))
             }
         }
     }
-}
 
-/// The startup line, once: whether the scale can be read.
-pub(crate) fn startup_line(scale: Option<f32>) -> String {
-    if scale.is_some() {
-        format!("time scale: read at base+{SCALE_RVA:#x} (+{} request slots)", SCALE_RVAS.len() - 1)
-    } else {
-        "time scale: not readable (impacts not muted in slow motion)".to_owned()
+    /// Once per slow motion lasting [`LONG_MS`]: the line naming the slot that holds it (`lowest`, from
+    /// [`ScaleSlots::lowest`]).
+    pub(crate) fn long_line(&mut self, now_ms: u64, lowest: Option<(usize, f32)>) -> Option<String> {
+        if !self.slow || self.long_told || now_ms.saturating_sub(self.since) < LONG_MS {
+            return None;
+        }
+        self.long_told = true;
+        let slot = lowest.map_or_else(|| "unknown slot".to_owned(), |(rva, v)| format!("slot base+{rva:#x}={v:.2}"));
+        Some(format!("time scale: slow motion for {} s ({slot}): impacts stay muted", LONG_MS / 1000))
     }
 }
 
-/// The scale last read (f32 bits; 0: not readable) and when it changed (ms since start).
-static SCALE_BITS: AtomicU64 = AtomicU64::new(0);
-static SCALE_CHANGED_AT: AtomicU64 = AtomicU64::new(0);
+/// The startup line, once, from the first values read (in [`SCALE_RVAS`] order).
+pub(crate) fn startup_line(reads: &[Option<f32>; 4]) -> String {
+    if reads.iter().all(Option::is_none) {
+        "time scale: not readable (impacts not muted in slow motion)".to_owned()
+    } else if reads.iter().flatten().all(|&v| !in_range(v)) {
+        "time scale: slots not initialised yet (will count once seen at 1.0)".to_owned()
+    } else {
+        format!("time scale: read at base+{SCALE_RVA:#x} (+{} request slots)", SCALE_RVAS.len() - 1)
+    }
+}
+
+/// The scale last read and when it changed, in one word: f32 bits (0: not readable) above, the time (ms since
+/// start, low 32 bits) below.
+static SCALE_STATE: AtomicU64 = AtomicU64::new(0);
 /// The title image's base (0: not known yet).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
 /// From the speed thread at each poll: the scale read at `now_ms`.
 pub(crate) fn publish(scale: Option<f32>, now_ms: u64) {
     let bits = scale.map_or(0, |s| u64::from(s.to_bits()));
-    if SCALE_BITS.load(Acquire) != bits {
-        SCALE_CHANGED_AT.store(now_ms, Release);
-        SCALE_BITS.store(bits, Release);
+    if SCALE_STATE.load(Acquire) >> 32 != bits {
+        SCALE_STATE.store((bits << 32) | (now_ms & 0xffff_ffff), Release);
     }
 }
 
 /// The game's time scale as last read on the speed thread (1.0 in normal play, about 0.1 in slow motion) and when
-/// it last changed (ms since the mod started); None when not readable. Cheap: from any thread.
+/// it last changed (ms since the mod started, modulo 2^32); None when not readable. Cheap: from any thread.
 pub fn game_time_scale() -> Option<(f32, u64)> {
-    let bits = SCALE_BITS.load(Acquire);
-    let at = SCALE_CHANGED_AT.load(Acquire);
-    (bits != 0).then(|| (f32::from_bits(bits as u32), at))
+    let w = SCALE_STATE.load(Acquire);
+    let bits = (w >> 32) as u32;
+    (bits != 0).then(|| (f32::from_bits(bits), w & 0xffff_ffff))
 }
 
 /// The image base the scale is read from (from the poller's start).
@@ -209,57 +273,99 @@ pub(crate) fn set_base(base: usize) {
     BASE.store(base, Release);
 }
 
-/// The time scale now (guarded reads of [`SCALE_RVAS`], see [`scale_of`]): None if the image is not found or
-/// every read fails.
+/// The four values now, in [`SCALE_RVAS`] order (guarded reads: the main scale, then the request slots as one
+/// 16-byte block); all None if the image is not known or the reads fail.
 #[cfg(windows)]
-pub(crate) fn time_scale() -> Option<f32> {
+pub(crate) fn read_slots() -> [Option<f32>; 4] {
     let base = BASE.load(Acquire);
     if base == 0 {
-        return None;
+        return [None; 4];
     }
-    let mut reads = [None; SCALE_RVAS.len()];
-    for (r, rva) in reads.iter_mut().zip(SCALE_RVAS) {
-        let mut b = [0u8; 4];
-        if crate::image::read_into(base + rva, &mut b) {
-            *r = Some(f32::from_le_bytes(b));
-        }
-    }
-    scale_of(&reads)
+    let mut main = [0u8; 4];
+    let mut block = [0u8; SLOTS_LEN];
+    let main = crate::image::read_into(base + SCALE_RVA, &mut main).then_some(main);
+    let block = crate::image::read_into(base + SLOTS_RVA, &mut block).then_some(block);
+    slots_from(main, block)
+}
+
+/// The time scale now: [`read_slots`] through `slots` (see [`ScaleSlots::scale`]), with the values read.
+#[cfg(windows)]
+pub(crate) fn time_scale(slots: &mut ScaleSlots) -> (Option<f32>, [Option<f32>; 4]) {
+    let reads = read_slots();
+    (slots.scale(&reads), reads)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_scale_is_the_smallest_valid_value() {
-        assert_eq!(scale_of(&[Some(1.0), Some(1.0), Some(1.0), Some(1.0)]), Some(1.0));
-        assert_eq!(scale_of(&[Some(0.1), Some(1.0), Some(0.1), Some(1.0)]), Some(0.1));
-        assert_eq!(scale_of(&[Some(1.0), None, Some(0.4), Some(0.155)]), Some(0.155));
-        // Out of range or not finite: ignored, as 1.0.
-        assert_eq!(scale_of(&[Some(0.0), Some(1.0), Some(1.0), Some(1.0)]), Some(1.0), "a pause's 0 is not a scale");
-        assert_eq!(scale_of(&[Some(0.005), Some(-0.5), Some(2.0), Some(f32::NAN)]), Some(1.0));
-        assert_eq!(scale_of(&[Some(f32::INFINITY), Some(0.01), None, None]), Some(0.01), "0.01 is in range");
-        assert_eq!(scale_of(&[None, None, None, None]), None, "every read failed");
-        assert_eq!(scale_of(&[]), None);
+    /// Slots all seen at 1.0 first.
+    fn armed() -> ScaleSlots {
+        let mut s = ScaleSlots::default();
+        s.scale(&[Some(1.0); 4]);
+        s
     }
 
     #[test]
-    fn the_speed_is_divided_only_in_slow_motion_and_clamped() {
+    fn the_scale_is_the_smallest_valid_value() {
+        let mut s = armed();
+        assert_eq!(s.scale(&[Some(1.0), Some(1.0), Some(1.0), Some(1.0)]), Some(1.0));
+        assert_eq!(s.lowest(), None);
+        assert_eq!(s.scale(&[Some(0.1), Some(1.0), Some(0.1), Some(1.0)]), Some(0.1));
+        assert_eq!(s.lowest(), Some((SCALE_RVA, 0.1)), "the first slot at the minimum");
+        assert_eq!(s.scale(&[Some(1.0), None, Some(0.4), Some(0.155)]), Some(0.155));
+        assert_eq!(s.lowest(), Some((SCALE_AIM_RVA, 0.155)));
+        // Out of range or not finite: ignored, as 1.0.
+        assert_eq!(s.scale(&[Some(0.0), Some(1.0), Some(1.0), Some(1.0)]), Some(1.0), "a pause's 0 is not a scale");
+        assert_eq!(s.scale(&[Some(0.005), Some(-0.5), Some(2.0), Some(f32::NAN)]), Some(1.0));
+        assert_eq!(s.scale(&[Some(f32::INFINITY), Some(0.01), None, None]), Some(0.01), "0.01 is in range");
+        assert_eq!(s.scale(&[None, None, None, None]), None, "every read failed");
+    }
+
+    #[test]
+    fn a_slot_counts_only_once_seen_at_one() {
+        let mut s = ScaleSlots::default();
+        // Not initialised (0.0) or at a value never seen at 1.0: not counted.
+        assert_eq!(s.scale(&[Some(0.0), Some(0.5), Some(0.0), Some(0.3)]), Some(1.0));
+        assert_eq!(s.scale(&[Some(1.0), Some(0.5), Some(0.0), Some(0.3)]), Some(1.0), "slot 0 armed now");
+        assert_eq!(s.scale(&[Some(0.1), Some(0.5), Some(0.1), Some(0.3)]), Some(0.1), "slot 0 counts");
+        assert_eq!(s.scale(&[Some(1.0), Some(0.5), Some(0.1), Some(0.3)]), Some(1.0), "slot 2 not armed");
+        assert_eq!(s.scale(&[Some(1.0), Some(1.0), Some(1.0), Some(0.3)]), Some(1.0), "slot 3 never seen at 1.0");
+        assert_eq!(s.scale(&[Some(1.0), Some(1.0), Some(1.0), Some(1.0)]), Some(1.0));
+        assert_eq!(s.scale(&[Some(1.0), Some(1.0), Some(1.0), Some(0.3)]), Some(0.3), "slot 3 armed now");
+        assert_eq!(s.lowest(), Some((SCALE_AIM_RVA, 0.3)));
+        // A failed read keeps a slot armed.
+        assert_eq!(s.scale(&[Some(1.0), Some(1.0), Some(1.0), None]), Some(1.0));
+        assert_eq!(s.scale(&[Some(1.0), Some(1.0), Some(1.0), Some(0.2)]), Some(0.2));
+    }
+
+    #[test]
+    fn the_slots_come_from_two_reads() {
+        let mut block = [0u8; 16];
+        block[0..4].copy_from_slice(&0.1f32.to_le_bytes());
+        block[4..8].copy_from_slice(&0.2f32.to_le_bytes());
+        block[8..12].copy_from_slice(&0.9f32.to_le_bytes());
+        block[12..16].copy_from_slice(&0.3f32.to_le_bytes());
+        let main = Some(1.0f32.to_le_bytes());
+        assert_eq!(slots_from(main, Some(block)), [Some(1.0), Some(0.1), Some(0.2), Some(0.3)], "+8 skipped");
+        assert_eq!(slots_from(None, Some(block))[0], None);
+        assert_eq!(slots_from(main, None), [Some(1.0), None, None, None]);
+    }
+
+    #[test]
+    fn the_speed_is_divided_only_in_slow_motion_and_past_400_is_an_outlier() {
         assert_eq!(speed_factor(None), 1.0);
         assert_eq!(speed_factor(Some(1.0)), 1.0);
         assert_eq!(speed_factor(Some(0.98)), 1.0, "0.98 is not slow");
         assert_eq!(speed_factor(Some(0.1)), 0.1);
         assert_eq!(speed_factor(Some(0.0)), 1.0);
         assert_eq!(speed_factor(Some(f32::NAN)), 1.0);
-        assert!((scaled_kmh(13.0, 0.1) - 130.0).abs() < 1e-3, "130 km/h in slow motion still reads 130");
-        assert!((scaled_kmh(-1.5, 0.1) + 15.0).abs() < 1e-4, "backward too");
-        assert_eq!(scaled_kmh(60.0, 0.1), 400.0, "clamped");
-        assert_eq!(scaled_kmh(-60.0, 0.1), -400.0);
-        assert_eq!(scaled_kmh(500.0, 1.0), 500.0, "never divided (nor clamped) outside slow motion");
-        assert_eq!(scaled_kmh(50.0, 0.98), 50.0);
-        assert_eq!(scaled_kmh(50.0, 0.0), 50.0);
-        assert_eq!(scaled_kmh(50.0, f32::NAN), 50.0);
+        assert!(past_clamp(&[0.0, 401.0, 0.0], 0.1));
+        assert!(past_clamp(&[-401.0, 0.0, 0.0], 0.1));
+        assert!(past_clamp(&[0.0, f32::NAN, 0.0], 0.1));
+        assert!(!past_clamp(&[0.0, 400.0, 0.0], 0.1));
+        assert!(!past_clamp(&[0.0, 500.0, 0.0], 1.0), "never outside slow motion");
+        assert!(!past_clamp(&[0.0, 500.0, 0.0], 0.98));
     }
 
     #[test]
@@ -276,14 +382,14 @@ mod tests {
         assert_eq!(g.factor(), 0.1);
         assert_eq!(g.update(Some(0.97), 1200), None);
         assert!(g.muted(4000));
-        assert_eq!(g.update(Some(0.98), 4900), Some(Edge::Exited { scale: 0.98, after_ms: 3900 }));
+        assert_eq!(g.update(Some(0.98), 4900), Some(Edge::Exited { scale: 0.98, after_ms: 3900, min: 0.1 }));
         assert!(!g.slow());
         assert_eq!(g.factor(), 1.0, "never divided once back");
         assert!(g.muted(4900) && g.muted(5299), "held 400 ms");
         assert!(!g.muted(5300));
         // Unreadable counts as normal play: an exit.
         g.update(Some(0.1), 6000);
-        assert!(matches!(g.update(None, 6500), Some(Edge::Exited { scale, after_ms: 500 }) if scale == 1.0));
+        assert!(matches!(g.update(None, 6500), Some(Edge::Exited { scale, after_ms: 500, .. }) if scale == 1.0));
         assert_eq!(g.update(None, 6600), None);
         // Back to slow inside the hold: muted, a new entry.
         assert!(matches!(g.update(Some(0.2), 6700), Some(Edge::Entered { .. })));
@@ -313,7 +419,7 @@ mod tests {
         let e = g.update(Some(0.1), 1000).expect("entry");
         assert_eq!(g.line(&e, 1000).as_deref(), Some("time scale: 0.10 (slow motion): impacts muted, speeds scaled"));
         let x = g.update(Some(1.0), 4900).expect("exit");
-        assert_eq!(g.line(&x, 4900).as_deref(), Some("time scale: back to 1.00 after 3900 ms"));
+        assert_eq!(g.line(&x, 4900).as_deref(), Some("time scale: back to 1.00 after 3900 ms (min 0.10)"));
         // A flicker within a second: neither line.
         let e = g.update(Some(0.5), 5100).expect("entry");
         assert_eq!(g.line(&e, 5100), None);
@@ -328,9 +434,30 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_motion_of_20_s_is_told_once_with_its_slot() {
+        let mut g = SlowGate::default();
+        let low = Some((SCALE_WHEEL_RVA, 0.1));
+        g.update(Some(0.1), 1000);
+        assert_eq!(g.long_line(20_999, low), None);
+        assert_eq!(
+            g.long_line(21_000, low).as_deref(),
+            Some("time scale: slow motion for 20 s (slot base+0x6dd88f4=0.10): impacts stay muted")
+        );
+        assert_eq!(g.long_line(30_000, low), None, "once");
+        g.update(Some(1.0), 31_000);
+        assert_eq!(g.long_line(60_000, low), None, "not slow");
+        g.update(Some(0.2), 61_000);
+        assert!(g.long_line(81_000, low).is_some(), "again for a new slow motion");
+    }
+
+    #[test]
     fn the_startup_line_says_where_or_that_it_cannot() {
-        assert_eq!(startup_line(Some(1.0)), "time scale: read at base+0x6df5b80 (+3 request slots)");
-        assert_eq!(startup_line(None), "time scale: not readable (impacts not muted in slow motion)");
+        assert_eq!(startup_line(&[Some(1.0); 4]), "time scale: read at base+0x6df5b80 (+3 request slots)");
+        assert_eq!(startup_line(&[None; 4]), "time scale: not readable (impacts not muted in slow motion)");
+        let not_yet = "time scale: slots not initialised yet (will count once seen at 1.0)";
+        assert_eq!(startup_line(&[Some(0.0), Some(0.0), Some(0.0), Some(0.0)]), not_yet);
+        assert_eq!(startup_line(&[Some(0.0), Some(5.0), None, Some(f32::NAN)]), not_yet);
+        assert!(startup_line(&[Some(0.0), Some(0.5), Some(0.0), Some(0.0)]).contains("read at"));
     }
 
     #[test]

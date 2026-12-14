@@ -701,14 +701,15 @@ pub(crate) fn start(base: usize) {
         // The game's time scale, read at each poll (with the matrix): slow motion mutes the impacts and scales the
         // speed.
         let mut gate = crate::slowmo::SlowGate::default();
+        let mut slots = crate::slowmo::ScaleSlots::default();
         let mut scale_told = false;
         loop {
-            let scale = crate::slowmo::time_scale();
+            let (scale, reads) = crate::slowmo::time_scale(&mut slots);
             let now_ms = ms();
             crate::slowmo::publish(scale, now_ms);
             if !scale_told {
                 scale_told = true;
-                wheel_core::log::line(crate::slowmo::startup_line(scale));
+                wheel_core::log::line(crate::slowmo::startup_line(&reads));
             }
             if let Some(edge) = gate.update(scale, now_ms) {
                 // Both edges: the impact and speed histories start over (no window across two clocks).
@@ -720,6 +721,9 @@ pub(crate) fn start(base: usize) {
                 if let Some(line) = gate.line(&edge, now_ms) {
                     wheel_core::log::line(line);
                 }
+            }
+            if let Some(line) = gate.long_line(now_ms, slots.lowest()) {
+                wheel_core::log::line(line);
             }
             let driving = IN_PLAY.load(Acquire) && wheel_vehicle() != 0;
             // Impacts (real wheel, impacts = 1): the matrix every 4 ms on top; off: exactly the old 16 ms loop.
@@ -1244,8 +1248,8 @@ impl<T: Copy + Default> Ring<T> {
 #[derive(Debug, Default)]
 pub(crate) struct SpeedTrack {
     veh: u64,
-    /// Frames: positions, timed when first seen.
-    pos: Ring<[f32; 3]>,
+    /// Frames: positions with the game clock when first seen, timed (real ms) when first seen.
+    pos: Ring<([f32; 3], f64)>,
     /// Smoothed forward speeds given.
     fwd: Ring<f32>,
     /// The smoothed speeds (km/h) along rows 0, 1, 2, and when.
@@ -1267,6 +1271,11 @@ pub(crate) struct SpeedTrack {
     pub(crate) dropped: u32,
     /// The smoothed forward acceleration (km/h per s).
     accel: f32,
+    /// The game clock (game ms: real ms times the time scale, integrated over the samples), the real time it was
+    /// last advanced and the factor then (kept across starts over: the frames are stamped with it).
+    clock: f64,
+    clock_at: Option<u64>,
+    clock_factor: f32,
 }
 
 /// The largest difference (any axis, km/h) between a reading over `dt_ms` and the expected speed `speed_kmh` (any
@@ -1303,12 +1312,20 @@ impl SpeedTrack {
     /// A slow-motion edge: the history starts over (a window across the edge mixes two clocks), keeping the
     /// vehicle and its outlier count.
     pub(crate) fn edge_reset(&mut self) {
-        *self = SpeedTrack { veh: self.veh, dropped: self.dropped, ..SpeedTrack::default() };
+        *self = SpeedTrack {
+            veh: self.veh,
+            dropped: self.dropped,
+            clock: self.clock,
+            clock_at: self.clock_at,
+            clock_factor: self.clock_factor,
+            ..SpeedTrack::default()
+        };
     }
 
-    /// [`SpeedTrack::sample`] in game time: each reading divided by `factor` (the slow motion's time scale, from
-    /// [`crate::slowmo::speed_factor`]; 1.0 in normal play) and clamped to ±400 km/h, so the smoothing, the
-    /// outliers and the acceleration all work on the game's speed.
+    /// [`SpeedTrack::sample`] in game time: each frame is stamped with the game clock (advanced by the time scale
+    /// `factor`, from [`crate::slowmo::speed_factor`]; 1.0 in normal play), and a reading is the displacement over
+    /// the game time between its frames, so the smoothing, the outliers and the acceleration all work on the game's
+    /// speed, ramps included. In slow motion a reading past ±400 km/h is an outlier.
     pub(crate) fn sample_scaled(&mut self, veh: u64, m: Option<Matrix>, now_ms: u64, factor: f32) -> Option<[f32; 3]> {
         self.fresh = false;
         let m = match m {
@@ -1318,14 +1335,23 @@ impl SpeedTrack {
                 return None;
             }
         };
+        // The game clock: the factor at both ends of the interval averaged (a ramp is linear between samples).
+        let factor = crate::slowmo::speed_factor(Some(factor));
+        if let Some(at) = self.clock_at {
+            let dt = now_ms.saturating_sub(at) as f64;
+            self.clock += 0.5 * f64::from(self.clock_factor + factor) * dt;
+        }
+        self.clock_at = Some(now_ms);
+        self.clock_factor = factor;
         let pos = m.rows[3];
         let restart = |t: &mut SpeedTrack| {
             let dropped = if t.veh == veh { t.dropped } else { 0 };
-            *t = SpeedTrack { veh, dropped, ..SpeedTrack::default() };
-            t.pos.push(pos, now_ms);
+            let (clock, clock_at, clock_factor) = (t.clock, t.clock_at, t.clock_factor);
+            *t = SpeedTrack { veh, dropped, clock, clock_at, clock_factor, ..SpeedTrack::default() };
+            t.pos.push((pos, t.clock), now_ms);
             None
         };
-        let (last_pos, last) = match self.pos.last() {
+        let ((last_pos, _), last) = match self.pos.last() {
             Some(l) if self.veh == veh => l,
             _ => return restart(self),
         };
@@ -1339,18 +1365,30 @@ impl SpeedTrack {
         if (same_place(&pos, &last_pos) && dt_last < STILL_MS) || dt_last < SPEED_MIN_DT_MS || held_again {
             return self.smoothed;
         }
-        let Some((old, at)) = self.pos.at_least(now_ms, SPEED_WINDOW_MS) else {
-            self.pos.push(pos, now_ms);
+        let Some(((old, g_old), at)) = self.pos.at_least(now_ms, SPEED_WINDOW_MS) else {
+            self.pos.push((pos, self.clock), now_ms);
             return self.smoothed;
         };
         let dt = now_ms.saturating_sub(at).max(1);
         let d = [pos[0] - old[0], pos[1] - old[1], pos[2] - old[2]];
         let per_s = 1000.0 / dt as f32;
-        // The jump check below stays on the matrix's own speed (a teleport, whatever the clock).
-        let kmh = |r: usize| crate::slowmo::scaled_kmh(dot(&d, &m.rows[r]) * per_s * 3.6, factor);
+        // Over the game time between the frames (equal to `dt` in normal play).
+        let per_game_s = (1000.0 / (self.clock - g_old).max(0.01)) as f32;
+        let kmh = |r: usize| dot(&d, &m.rows[r]) * per_game_s * 3.6;
         let raw = [kmh(0), kmh(1), kmh(2)];
+        // The jump check stays on the matrix's own speed (a teleport, whatever the clock).
         if norm(&d) * per_s * 3.6 > SPEED_JUMP_KMH || raw.iter().any(|v| !v.is_finite()) {
             return restart(self);
+        }
+        if crate::slowmo::past_clamp(&raw, factor) {
+            // Past 400 km/h in slow motion: the scale was misread for this window (never a fresh speed).
+            self.rejects += 1;
+            self.held = Some(pos);
+            self.dropped = self.dropped.saturating_add(1);
+            if self.rejects >= OUTLIER_MAX {
+                return restart(self);
+            }
+            return self.smoothed;
         }
         let s = match (self.smoothed, self.first) {
             (Some(o), _) => {
@@ -1380,7 +1418,7 @@ impl SpeedTrack {
             }
             (None, None) => {
                 self.first = Some(raw);
-                self.pos.push(pos, now_ms);
+                self.pos.push((pos, self.clock), now_ms);
                 return None;
             }
             (None, Some(f)) => {
@@ -1396,7 +1434,7 @@ impl SpeedTrack {
         self.flip_pending = false;
         self.held = None;
         self.fresh = true;
-        self.pos.push(pos, now_ms);
+        self.pos.push((pos, self.clock), now_ms);
         if let Some((v0, t0)) = self.fwd.at_least(now_ms, ACCEL_WINDOW_MS) {
             let a = (s[1] - v0) * 1000.0 / now_ms.saturating_sub(t0).max(1) as f32;
             if a.is_finite() {
@@ -1427,7 +1465,7 @@ pub(crate) fn ms() -> u64 {
 
 /// The longitudinal speed (km/h, + forward, - backward) and acceleration (km/h per s) of the vehicle the wheel
 /// drives, from its entity matrix (sampled every 16 ms while driving, lightly smoothed; in the game's slow motion
-/// divided by its time scale, so in game time, clamped to ±400 km/h): `None` when not driving,
+/// measured over game time, a reading past ±400 km/h dropped): `None` when not driving,
 /// the matrix is not plausible, or the sample is stale. Cheap: from any thread.
 pub fn vehicle_motion() -> Option<(f32, f32)> {
     let veh = wheel_vehicle();
@@ -1843,18 +1881,71 @@ mod tests {
         }
         let v = out.expect("speed");
         assert!((v[1] - 36.0).abs() < 0.05, "{v:?}");
-        // Clamped to 400 km/h.
+        // Past 400 km/h in slow motion (540 here): an outlier, never fresh.
+        let mut t = SpeedTrack::default();
+        for k in 0..10u64 {
+            out = t.sample_scaled(VEH, Some(heading([0.0, 1.0], [0.0, 1.5 * k as f32, 0.0])), k * 100, 0.1);
+            assert!(!t.fresh && out.is_none(), "{k}: {out:?}");
+        }
+        assert!(t.dropped > 0);
+        // Once a speed is known, such a reading keeps the previous speed (not fresh).
         let mut t = SpeedTrack::default();
         for k in 0..4u64 {
-            out = t.sample_scaled(VEH, Some(heading([0.0, 1.0], [0.0, 1.5 * k as f32, 0.0])), k * 100, 0.1);
+            out = t.sample_scaled(VEH, Some(heading([0.0, 1.0], [0.0, 0.1 * k as f32, 0.0])), k * 100, 0.1);
         }
-        assert_eq!(out.expect("speed")[1], 400.0);
+        let before = out.expect("speed");
+        // 0.3 + 1.2 m in 100 ms at 0.1: 432 km/h.
+        out = t.sample_scaled(VEH, Some(heading([0.0, 1.0], [0.0, 1.5, 0.0])), 400, 0.1);
+        assert_eq!(out, Some(before));
+        assert!(!t.fresh);
         // Factor 1: as before.
         let mut t = SpeedTrack::default();
         for k in 0..4u64 {
             out = t.sample_scaled(VEH, Some(heading([0.0, 1.0], [0.0, 0.1 * k as f32, 0.0])), k * 100, 1.0);
         }
         assert!((out.expect("speed")[1] - 3.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_time_scale_ramp_reads_the_true_speed() {
+        use crate::slowmo::SlowGate;
+        // 100 km/h of game speed throughout; the scale 0.17 until 2000 ms, then a ramp to 1.0 over 600 ms (an aim
+        // ending). The matrix moves by the game clock; a frame every 16 ms, sampled as it comes.
+        let scale = |t: u64| {
+            if t < 2000 {
+                0.17
+            } else if t < 2600 {
+                0.17 + 0.83 * (t - 2000) as f64 / 600.0
+            } else {
+                1.0
+            }
+        };
+        // The game clock (ms), integrated exactly.
+        let game = |t: u64| {
+            let t = t as f64;
+            let a = t.min(2000.0);
+            let r = (t - 2000.0).clamp(0.0, 600.0);
+            let after = (t - 2600.0).max(0.0);
+            0.17 * a + 0.17 * r + 0.83 * r * r / 1200.0 + after
+        };
+        let v = 100.0 / 3.6;
+        let mut t = SpeedTrack::default();
+        let mut gate = SlowGate::default();
+        let mut seen = Vec::new();
+        for now in (0..4000u64).step_by(4) {
+            if gate.update(Some(scale(now) as f32), now).is_some() {
+                t.edge_reset();
+            }
+            if now % 16 == 0 {
+                let y = (v * game(now) / 1000.0) as f32;
+                let out = t.sample_scaled(VEH, Some(heading([0.0, 1.0], [0.0, y, 0.0])), now, gate.factor());
+                if let (Some(s), true) = (out, t.fresh) {
+                    seen.push((now, s[1]));
+                }
+            }
+        }
+        assert!(seen.iter().all(|&(_, s)| (95.0..105.0).contains(&s)), "within 5%: {seen:?}");
+        assert!(seen.iter().filter(|&&(at, _)| (2000..2600).contains(&at)).count() > 20, "fresh during the ramp");
     }
 
     #[test]

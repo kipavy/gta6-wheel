@@ -257,6 +257,12 @@ mod tests {
     const VEH: u64 = 0x4000_0000;
     const THR: f32 = 2.5;
 
+    /// Every test touching the jolt statics (`JOLT_*`, `RETRACTED`) holds this, so they never interleave.
+    fn jolt_statics() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// A matrix heading north (+y), up +z, at `pos`.
     fn north(pos: [f32; 3]) -> Stable {
         Stable::Read(Some(Matrix { rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], pos] }))
@@ -349,6 +355,7 @@ mod tests {
 
     #[test]
     fn the_jolt_is_read_only_when_written_whole() {
+        let _statics = jolt_statics();
         use std::sync::atomic::Ordering::SeqCst;
         let j = Jolt { dir: 0.5, magnitude: 0.4, ms: 80, ..Jolt::default() };
         publish(VEH, &j, 1234);
@@ -438,6 +445,7 @@ mod tests {
 
     #[test]
     fn a_retracted_jolt_is_no_longer_given_and_the_player_stops_it() {
+        let _statics = jolt_statics();
         let j = Jolt { dir: 0.5, magnitude: 0.4, ms: 80, ..Jolt::default() };
         publish(VEH, &j, 1234);
         let n = read_words().expect("whole").0;
