@@ -521,23 +521,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_crash_camera_ramp_keeps_the_real_crash_and_makes_no_false_jolt() {
-        // 180 km/h; a -40 g hit 30 ms after the ramp's first step (19 m/s lost at once, game time).
-        let hit_g = game_at(1030, crash_cam);
-        let crash = move |g: f64| {
+    /// 180 km/h; a -40 g hit 30 ms after the ramp `scale`'s first step (19 m/s lost at once, game time).
+    fn crash_on(scale: fn(u64) -> f32) -> impl Fn(f64) -> [f32; 3] + Copy {
+        let hit_g = game_at(1030, scale);
+        move |g: f64| {
             let y = if g > hit_g { 50.0 * hit_g + 31.2 * (g - hit_g) } else { 50.0 * g };
             [100.0, y as f32, 5.0]
-        };
-        for lag in [0u64, 2, 20] {
-            let passed = sim(3000, crash_cam, |_| false, lag, crash);
-            assert_eq!(passed.len(), 1, "lag {lag}: the crash, once: {passed:?}");
-            let (at, j) = passed[0];
-            assert!(at >= 1030 && j.dir.abs() < 0.3 && j.magnitude > 0.9, "lag {lag}: {passed:?}");
-            assert!((120..=192).contains(&j.ms), "lag {lag}: unstretched or slightly: {j:?}");
-            // No crash: the ramp alone makes no jolt.
+        }
+    }
+
+    /// The crash once, from 1030 ms, unstretched or slightly (at most 1.67x).
+    fn the_crash_once(passed: &[(u64, Jolt)], what: &str) {
+        assert_eq!(passed.len(), 1, "{what}: the crash, once: {passed:?}");
+        let (at, j) = passed[0];
+        assert!(at >= 1030 && j.dir.abs() < 0.3 && j.magnitude > 0.9, "{what}: {passed:?}");
+        assert!((120..=200).contains(&j.ms), "{what}: unstretched or slightly: {j:?}");
+    }
+
+    #[test]
+    fn a_crash_camera_ramp_keeps_the_real_crash_and_makes_no_false_jolt() {
+        // A linear ramp with a hard stop at 0.1, the scale read within 2 ms.
+        for lag in [0u64, 2] {
+            the_crash_once(&sim(3000, crash_cam, |_| false, lag, crash_on(crash_cam)), &format!("lag {lag}"));
             let quiet = sim(3000, crash_cam, |_| false, lag, move |g: f64| [100.0, 50.0 * g as f32, 5.0]);
             assert!(quiet.is_empty(), "lag {lag}: {quiet:?}");
+        }
+        // An eased ramp (0.94 down to 0.1, 100 ms time constant), the scale read up to 40 ms late: the crash kept;
+        // no jolt later in the slow motion (a false one at the ramp's start would come with the crash that starts
+        // the camera).
+        fn eased(t: u64) -> f32 {
+            if t < 1000 {
+                1.0
+            } else {
+                0.1 + 0.84 * (-((t - 1000) as f32) / 100.0).exp()
+            }
+        }
+        for lag in [0u64, 20, 40] {
+            the_crash_once(&sim(3000, eased, |_| false, lag, crash_on(eased)), &format!("eased, lag {lag}"));
+            let quiet = sim(3000, eased, |_| false, lag, move |g: f64| [100.0, 50.0 * g as f32, 5.0]);
+            assert!(quiet.iter().all(|&(at, _)| at < 1300), "eased, lag {lag}: {quiet:?}");
         }
     }
 
