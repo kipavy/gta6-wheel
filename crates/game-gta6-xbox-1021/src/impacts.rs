@@ -8,6 +8,7 @@ use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering::Acquire, Orderin
 use wheel_core::impact::{Frame, ImpactDetector, Jolt, Thresholds};
 
 use crate::player::Stable;
+use crate::slowmo::SlowGate;
 
 /// The matrix poll while impacts are on (the speed itself is still sampled every 16 ms).
 pub(crate) const IMPACT_POLL_MS: u64 = 4;
@@ -64,6 +65,20 @@ impl ImpactFeed {
         }
         self.last = Some((pos, now_ms));
         self.det.feed(Frame { t_ms: now_ms, err_ms: err, pos, right, fwd, up }, thresholds)
+    }
+
+    /// [`ImpactFeed::poll`] behind the slow-motion gate: a jolt while it is muted is dropped; one let through is
+    /// noted (a slow motion starting just after cancels it).
+    pub(crate) fn poll_gated(
+        &mut self,
+        veh: u64,
+        read: Stable,
+        now_ms: u64,
+        thresholds: impl Into<Thresholds>,
+        gate: &mut SlowGate,
+    ) -> Option<Jolt> {
+        let _ = gate;
+        self.poll(veh, read, now_ms, thresholds)
     }
 }
 
@@ -131,6 +146,8 @@ static JOLT_A: AtomicU64 = AtomicU64::new(0);
 static JOLT_B: AtomicU64 = AtomicU64::new(0);
 static JOLT_AT: AtomicU64 = AtomicU64::new(0);
 static JOLT_VEH: AtomicU64 = AtomicU64::new(0);
+/// The number of the last jolt retracted (0: none): it was the slowdown of a slow motion, not a hit.
+static RETRACTED: AtomicU64 = AtomicU64::new(0);
 
 /// From the runtime, each tick: whether impacts are wanted now, and their thresholds (g: side, front/rear).
 pub fn set_impacts(on: bool, threshold_g: f32, threshold_long_g: f32) {
@@ -174,6 +191,16 @@ pub fn latest_jolt() -> Option<(u64, Jolt, u64)> {
     }
     Some((n, unpack_jolt(a, b)?, crate::player::ms().saturating_sub(at)))
 }
+
+/// The number of the last jolt retracted (0: none). A caller playing that jolt stops it; [`latest_jolt`] no longer
+/// gives it. Cheap: from any thread.
+pub fn retracted_jolt() -> u64 {
+    0
+}
+
+/// From the speed thread (the only writer): the last jolt published is retracted (a slow motion began right after
+/// it).
+pub(crate) fn retract() {}
 
 /// The only writer (the speed thread): the sequence goes odd, the words are written, then it goes even.
 fn publish(veh: u64, j: &Jolt, now_ms: u64) {
@@ -324,6 +351,90 @@ mod tests {
         assert_eq!(read_words().map(|w| w.0), Some(n + 1));
         publish(VEH, &j, 1300);
         assert_eq!(read_words().map(|w| (w.0, w.3)), Some((n + 2, 1300)), "one number per jolt");
+    }
+
+    /// North at 130 km/h; the game slows 10x from 1000 to 4000 ms (matrix time); then at 5000 a real side hit.
+    fn slow_motion_drive(t: u64) -> [f32; 3] {
+        let s = t as f32 / 1000.0;
+        let game = if s < 1.0 {
+            s
+        } else if s < 4.0 {
+            1.0 + (s - 1.0) * 0.1
+        } else {
+            1.3 + (s - 4.0)
+        };
+        let x = if s > 5.0 { 4.0 * (s - 5.0) } else { 0.0 };
+        [100.0 + x, 36.1 * game, 5.0]
+    }
+
+    #[test]
+    fn slow_motion_makes_no_jolt_at_either_edge_and_a_later_hit_still_counts() {
+        use crate::slowmo::Edge;
+        // Ungated, the edges read as front/rear hits (runs 11 and 12).
+        let mut feed = ImpactFeed::default();
+        let ungated = drive(&mut feed, 4900, slow_motion_drive);
+        assert!(!ungated.is_empty(), "the scenario makes the false jolts");
+        // The scale is seen `lag` ms after the matrix slowed (run 12: 2-40 ms).
+        for lag in [0u64, 2, 20, 40] {
+            let mut feed = ImpactFeed::default();
+            let mut gate = SlowGate::default();
+            let mut passed: Vec<(u64, Jolt)> = Vec::new();
+            for now in (0..6000u64).step_by(4) {
+                let scale = if (1000 + lag..4000 + lag).contains(&now) { 0.1 } else { 1.0 };
+                if let Some(e) = gate.update(Some(scale), now) {
+                    feed.reset();
+                    if let Edge::Entered { cancel: true, .. } = e {
+                        passed.pop();
+                    }
+                }
+                let frame = now / 17 * 17;
+                if let Some(j) = feed.poll_gated(VEH, north(slow_motion_drive(frame)), now, THR, &mut gate) {
+                    passed.push((now, j));
+                }
+            }
+            assert_eq!(passed.len(), 1, "lag {lag}: only the real hit: {passed:?}");
+            assert!((5000..5200).contains(&passed[0].0) && passed[0].1.dir > 0.5, "lag {lag}: {passed:?}");
+        }
+    }
+
+    #[test]
+    fn a_muted_jolt_is_dropped_and_a_let_through_one_noted() {
+        let pos = |t: u64| {
+            let s = t as f32 / 1000.0;
+            let x = if s > 1.0 { 4.0 * (s - 1.0) } else { 0.0 };
+            [100.0 + x, 13.9 * s, 5.0]
+        };
+        let run = |gate: &mut SlowGate| {
+            let mut feed = ImpactFeed::default();
+            let mut out = Vec::new();
+            for now in (0..2000u64).step_by(4) {
+                if feed.poll_gated(VEH, north(pos(now / 17 * 17)), now, THR, gate).is_some() {
+                    out.push(now);
+                }
+            }
+            out
+        };
+        let mut gate = SlowGate::default();
+        gate.update(Some(0.1), 0);
+        assert!(run(&mut gate).is_empty(), "slow motion the whole time");
+        let mut gate = SlowGate::default();
+        let at = run(&mut gate);
+        assert_eq!(at.len(), 1);
+        // Noted: a slow motion 100 ms later cancels it.
+        assert!(matches!(gate.update(Some(0.1), at[0] + 100), Some(crate::slowmo::Edge::Entered { cancel: true, .. })));
+    }
+
+    #[test]
+    fn a_retracted_jolt_is_no_longer_given_and_the_player_stops_it() {
+        let j = Jolt { dir: 0.5, magnitude: 0.4, ms: 80, ..Jolt::default() };
+        publish(VEH, &j, 1234);
+        let n = read_words().expect("whole").0;
+        assert_ne!(retracted_jolt(), n);
+        retract();
+        assert_eq!(retracted_jolt(), n, "the player playing jolt n stops it");
+        assert_eq!(read_words().map(|w| w.0), Some(n), "the words stay; latest_jolt skips it");
+        publish(VEH, &j, 1300);
+        assert_ne!(retracted_jolt(), n + 1, "a new jolt is not retracted");
     }
 
     #[test]

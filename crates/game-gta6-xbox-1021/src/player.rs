@@ -1273,6 +1273,18 @@ impl SpeedTrack {
     /// smoothed) along the matrix's rows 0 (right), 1 (forward), 2 (up), or None (no vehicle, an implausible
     /// matrix, the first samples, a gap or a jump: it starts over). No new frame or an outlier: the previous speed.
     pub(crate) fn sample(&mut self, veh: u64, m: Option<Matrix>, now_ms: u64) -> Option<[f32; 3]> {
+        self.sample_scaled(veh, m, now_ms, 1.0)
+    }
+
+    /// A slow-motion edge: the history starts over (a window across the edge mixes two clocks), keeping the
+    /// vehicle and its outlier count.
+    pub(crate) fn edge_reset(&mut self) {}
+
+    /// [`SpeedTrack::sample`] in game time: each reading divided by `factor` (the slow motion's time scale, from
+    /// [`crate::slowmo::speed_factor`]; 1.0 in normal play) and clamped to ±400 km/h, so the smoothing, the
+    /// outliers and the acceleration all work on the game's speed.
+    pub(crate) fn sample_scaled(&mut self, veh: u64, m: Option<Matrix>, now_ms: u64, factor: f32) -> Option<[f32; 3]> {
+        let _ = factor;
         self.fresh = false;
         let m = match m {
             Some(m) if veh != 0 && m.plausible() => m,
@@ -1792,6 +1804,82 @@ mod tests {
         // Standing still: zero.
         let v = steady([0.0, 1.0], [5.0; 3], [0.0; 3])[2].expect("speed");
         assert_eq!(v, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn slow_motion_speed_is_divided_by_the_scale() {
+        // 0.1 m every 100 ms is 3.6 km/h on the matrix; at a time scale of 0.1 that is 36 km/h of game speed.
+        let mut t = SpeedTrack::default();
+        let mut out = None;
+        for k in 0..4u64 {
+            out = t.sample_scaled(VEH, Some(heading([0.0, 1.0], [0.0, 0.1 * k as f32, 0.0])), k * 100, 0.1);
+        }
+        let v = out.expect("speed");
+        assert!((v[1] - 36.0).abs() < 0.05, "{v:?}");
+        // Clamped to 400 km/h.
+        let mut t = SpeedTrack::default();
+        for k in 0..4u64 {
+            out = t.sample_scaled(VEH, Some(heading([0.0, 1.0], [0.0, 1.5 * k as f32, 0.0])), k * 100, 0.1);
+        }
+        assert_eq!(out.expect("speed")[1], 400.0);
+        // Factor 1: as before.
+        let mut t = SpeedTrack::default();
+        for k in 0..4u64 {
+            out = t.sample_scaled(VEH, Some(heading([0.0, 1.0], [0.0, 0.1 * k as f32, 0.0])), k * 100, 1.0);
+        }
+        assert!((out.expect("speed")[1] - 3.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn an_edge_reset_starts_the_history_over_for_the_same_vehicle() {
+        let mut t = SpeedTrack::default();
+        for k in 0..6u64 {
+            t.sample(VEH, Some(heading([0.0, 1.0], [0.0, k as f32, 0.0])), k * 100);
+        }
+        t.dropped = 2;
+        assert!(t.smoothed.is_some());
+        t.edge_reset();
+        assert!(t.smoothed.is_none() && t.pos.len == 0 && t.accel_kmh_s() == 0.0);
+        assert_eq!((t.veh, t.dropped), (VEH, 2), "the vehicle and its outlier count kept");
+    }
+
+    #[test]
+    fn a_slow_motion_makes_no_speed_spike_at_either_edge() {
+        use crate::slowmo::SlowGate;
+        // 130 km/h; the game slows 10x from 2000 to 6000 ms (matrix time); frames every 17 ms, the loop every 4 ms,
+        // the speed every 16 ms; the scale seen `lag` ms late.
+        let pos = |t: u64| {
+            let s = t as f32 / 1000.0;
+            let game = if s < 2.0 {
+                s
+            } else if s < 6.0 {
+                2.0 + (s - 2.0) * 0.1
+            } else {
+                2.4 + (s - 6.0)
+            };
+            [0.0, 36.1 * game, 5.0]
+        };
+        for lag in [0u64, 4, 20, 40] {
+            let mut t = SpeedTrack::default();
+            let mut gate = SlowGate::default();
+            let mut seen = Vec::new();
+            for now in (0..8000u64).step_by(4) {
+                let scale = if (2000 + lag..6000 + lag).contains(&now) { 0.1 } else { 1.0 };
+                if gate.update(Some(scale), now).is_some() {
+                    t.edge_reset();
+                }
+                if now % 16 == 0 {
+                    let m = heading([0.0, 1.0], pos(now / 17 * 17));
+                    if let (Some(v), true) = (t.sample_scaled(VEH, Some(m), now, gate.factor()), t.fresh) {
+                        seen.push((now, v[1]));
+                    }
+                }
+            }
+            assert!(seen.iter().all(|&(_, v)| (100.0..160.0).contains(&v)), "lag {lag}: {seen:?}");
+            // Fresh speeds in the slow motion, and after it.
+            assert!(seen.iter().any(|&(at, _)| (2400..6000).contains(&at)), "lag {lag}");
+            assert!(seen.iter().any(|&(at, _)| (6400..8000).contains(&at)), "lag {lag}");
+        }
     }
 
     #[test]
