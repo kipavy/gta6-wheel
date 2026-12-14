@@ -598,8 +598,10 @@ mod tests {
         // A tail shorter than a word: its bytes as they are.
         assert_eq!(raw_line(0, "T", 0, 6, Some(&[1, 0, 0, 0, 0xab, 0xcd])), "raw w0 T W+0x0000..0x0006: 00000001 abcd");
         // The blocks of §D: 0x80 + 0xc0 + 0x110 + 0x1c0 bytes, words only.
-        let total: u64 = BLOCKS.iter().map(|&(_, a, b)| b - a).sum();
-        assert_eq!(total, 0x450);
+        let sizes: Vec<u64> = BLOCKS.iter().map(|&(_, a, b)| b - a).collect();
+        assert_eq!(sizes, [0x80, 0xc0, 0x110, 0x1c0]);
+        let total: u64 = sizes.iter().sum();
+        assert_eq!(total, 0x410);
         assert!(BLOCKS.iter().all(|&(_, a, b)| a < b && (b - a) % 4 == 0));
     }
 
