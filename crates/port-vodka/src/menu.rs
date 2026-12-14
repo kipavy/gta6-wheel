@@ -1,0 +1,188 @@
+//! The in-game menu on the runtime thread: reads the keyboard (game window focused only), the real pads (XInput and
+//! SDL, raw) and the wheel's hat and buttons, runs the menu ([`wheel_core::menu`]), writes the ini 300 ms after the
+//! last change, says what to hide from the game this tick, and hands the overlay what to draw.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use wheel_core::log;
+use wheel_core::menu::{self, Event, Lang, Mask, Menu, Nav, Pending, ITEMS};
+use wheel_core::settings::{self, Settings};
+use wheel_core::types::RawWheel;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+
+use crate::overlay::{self, Frame};
+use crate::{sdl_hook, xinput_hook};
+
+const VK_RETURN: i32 = 0x0D;
+const VK_ESCAPE: i32 = 0x1B;
+const VK_LEFT: i32 = 0x25;
+const VK_UP: i32 = 0x26;
+const VK_RIGHT: i32 = 0x27;
+const VK_DOWN: i32 = 0x28;
+/// How often the XInput slots with a pad are looked for again (a disconnected slot is slow to read).
+const SLOT_SCAN: Duration = Duration::from_secs(2);
+
+fn key_down(vk: i32) -> bool {
+    // SAFETY: plain key-state query, no pointers.
+    unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0
+}
+
+fn keyboard(menu_key: u8) -> Nav {
+    Nav {
+        up: key_down(VK_UP),
+        down: key_down(VK_DOWN),
+        left: key_down(VK_LEFT),
+        right: key_down(VK_RIGHT),
+        accept: key_down(VK_RETURN),
+        back: key_down(VK_ESCAPE),
+        key: key_down(i32::from(menu_key)),
+        ..Nav::default()
+    }
+}
+
+/// What the menu sees this tick.
+pub struct Tick<'a> {
+    pub focused: bool,
+    pub game: Option<HWND>,
+    /// The user's settings (keys, the real wheel's button mapping, `menu_combo`).
+    pub user: &'a Settings,
+    /// The settings the wheel code runs with (the fake wheel's overlay in fake-wheel mode): for the mask.
+    pub active: &'a Settings,
+    /// The real wheel's raw read (`None` in fake-wheel mode: its pad is read as a pad).
+    pub wheel: Option<&'a RawWheel>,
+    pub sdl_on: bool,
+    pub xinput_hooked: bool,
+    pub now_ms: u64,
+    pub direct_installed: bool,
+}
+
+pub struct MenuRt {
+    menu: Menu,
+    /// The menu's copy of the settings: the user's, with its changes not yet written and reloaded.
+    working: Settings,
+    pending: Pending,
+    path: PathBuf,
+    ui_langid: u16,
+    lang: Lang,
+    xi_slots: [bool; 4],
+    next_scan: Instant,
+    /// What the overlay was last given.
+    sent: Option<(usize, Option<Frame>)>,
+}
+
+impl MenuRt {
+    pub fn new(path: PathBuf, user: &Settings) -> MenuRt {
+        // SAFETY: plain query.
+        let ui_langid = unsafe { GetUserDefaultUILanguage() };
+        MenuRt {
+            menu: Menu::default(),
+            working: user.clone(),
+            pending: Pending::default(),
+            path,
+            ui_langid,
+            lang: menu::resolve_language(user.language, ui_langid),
+            xi_slots: [false; 4],
+            next_scan: Instant::now(),
+            sent: None,
+        }
+    }
+
+    /// The ini was reloaded: the menu shows it, unless changes of its own are still to be written (the menu stays
+    /// open, on the same item).
+    pub fn reloaded(&mut self, user: &Settings) {
+        if self.pending.is_empty() {
+            self.working = user.clone();
+        }
+        self.lang = menu::resolve_language(user.language, self.ui_langid);
+    }
+
+    /// The buttons held on every real pad (raw, before any masking), as XInput bits.
+    fn pads(&mut self, sdl_on: bool, hooked: bool) -> u16 {
+        let mut b = if sdl_on { sdl_hook::real_buttons() } else { 0 };
+        if hooked {
+            let now = Instant::now();
+            if now >= self.next_scan {
+                self.next_scan = now + SLOT_SCAN;
+                let virt = xinput_hook::virtual_slot();
+                for (i, on) in self.xi_slots.iter_mut().enumerate() {
+                    *on = Some(i as u32) != virt && xinput_hook::real_state(i as u32).is_some();
+                }
+            }
+            for (i, &on) in self.xi_slots.iter().enumerate() {
+                if on {
+                    if let Some(st) = xinput_hook::real_state(i as u32) {
+                        b |= st.buttons;
+                    }
+                }
+            }
+        }
+        b
+    }
+
+    /// One tick: the mask to apply to what reaches the game.
+    pub fn tick(&mut self, t: &Tick) -> Mask {
+        if overlay::failed() {
+            if self.menu.close() {
+                log::line("menu: closed");
+            }
+            self.flush(t.now_ms);
+            return Mask::default();
+        }
+        let pads = if t.focused { self.pads(t.sdl_on, t.xinput_hooked) } else { 0 };
+        let mut nav = Nav::default();
+        if t.focused {
+            nav = keyboard(t.user.menu_key).or(menu::pad_nav(pads));
+            if let Some(w) = t.wheel {
+                nav = nav.or(menu::wheel_nav(w.buttons, w.pov, t.user));
+            }
+        }
+        for e in self.menu.update(&nav, t.now_ms, &mut self.working) {
+            match e {
+                Event::Opened => {
+                    overlay::start();
+                    log::line("menu: opened");
+                }
+                Event::Closed => log::line("menu: closed"),
+                Event::Changed(i) => {
+                    if let Some(it) = ITEMS.get(i) {
+                        self.pending.touch(it.key, t.now_ms);
+                    }
+                }
+            }
+        }
+        self.flush(t.now_ms);
+
+        let frame = self.menu.is_open().then(|| Frame {
+            lang: self.lang,
+            selected: self.menu.selected(),
+            rows: menu::rows(&self.working, self.lang, t.direct_installed),
+        });
+        let game = t.game.map_or(0, |h| h as usize);
+        let now = (game, frame);
+        if self.sent.as_ref() != Some(&now) {
+            overlay::set(now.0, now.1.clone());
+            self.sent = Some(now);
+        }
+        menu::input_mask(self.menu.is_open(), menu::pad_nav(pads).pad_combo, t.active)
+    }
+
+    /// Writes the changes whose delay has passed.
+    fn flush(&mut self, now_ms: u64) {
+        let Some(keys) = self.pending.take_due(now_ms) else { return };
+        let edits = menu::edits(&self.working, &keys);
+        if edits.is_empty() {
+            return;
+        }
+        match settings::write_keys(&self.path, &edits) {
+            Ok(()) => {
+                for (k, v) in &edits {
+                    log::line(format!("menu: {k} = {v}"));
+                }
+            }
+            Err(e) => log::line(format!("menu: cannot write {}: {e}", self.path.display())),
+        }
+    }
+}
