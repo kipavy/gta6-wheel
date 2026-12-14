@@ -692,6 +692,9 @@ pub(crate) fn start(base: usize) {
         let mut period = Timing::default();
         let mut last: Option<Instant> = None;
         let mut feed = crate::impacts::ImpactFeed::default();
+        // The real impact poll period while driving, measured once over 120 polls (like the speed sampling).
+        let mut impact_period = Timing::default();
+        let mut impact_last: Option<Instant> = None;
         let mut impacts_were_on = false;
         loop {
             let driving = IN_PLAY.load(Acquire) && wheel_vehicle() != 0;
@@ -699,8 +702,21 @@ pub(crate) fn start(base: usize) {
             let impacts = driving && crate::impacts::enabled();
             if impacts {
                 crate::impacts::sample(&mut feed);
-            } else if impacts_were_on {
-                feed.reset();
+                let now = Instant::now();
+                if let Some(at) = impact_last {
+                    if let Some((avg, max)) = impact_period.add(now.duration_since(at).as_micros() as u64) {
+                        wheel_core::log::line(format!(
+                            "impacts: matrix polled every {avg:.1} ms while driving (max {max:.1} ms, measured)"
+                        ));
+                    }
+                }
+                impact_last = Some(now);
+            } else {
+                impact_last = None;
+                impact_period.restart();
+                if impacts_were_on {
+                    feed.reset();
+                }
             }
             if impacts != impacts_were_on {
                 impacts_were_on = impacts;

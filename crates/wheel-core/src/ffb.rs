@@ -56,6 +56,13 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
         Some((j, elapsed)) if s.impacts => jolt_force(&j, elapsed, s),
         _ => 0,
     };
+    // While a jolt plays: the game's shake is silenced (the kick is felt clean), and the kick fits in what the
+    // spring leaves of the device's 10000 (the spring is never weakened: the end stop stays).
+    let room = (10_000 - spring_coeff).max(0);
+    let constant = constant.clamp(-room, room);
+    if constant != 0 {
+        shake_magnitude = 0;
+    }
 
     Effects {
         spring_coeff,

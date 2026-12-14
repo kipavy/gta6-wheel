@@ -16,6 +16,11 @@
 //! spike that comes back (dropped, and the history starts over). Then a [`Jolt`], and none for [`REFRACTORY_MS`].
 //! A frame more than [`GAP_MS`] after the last, a poll late by more than [`MAX_ERR_MS`], a frame faster than
 //! [`TELEPORT_MPS`] or a turn over 45° between frames starts the history over (none of them ever jolts).
+//!
+//! Front and rear hits are held to a higher threshold ([`Thresholds::long_g`]), and a change along the travel under
+//! [`SCALE_SHARE`] of the speed is never one: when the game's clock runs slower or faster than the wall clock (a
+//! stutter with a clamped game step, slow motion), every position moves k times as far and the apparent velocity
+//! steps to k x v, which would otherwise confirm as a front/rear hit. Side hits are unchanged.
 
 /// A vector (x, y, z).
 pub type V3 = [f32; 3];
@@ -161,8 +166,9 @@ impl ImpactDetector {
             return None;
         }
         // A threshold that is not a number never jolts.
-        let thr = thresholds.into().side_g;
-        let thr = if thr.is_finite() && thr > 0.0 { thr.max(0.5) } else { f32::INFINITY };
+        let sane = |g: f32| if g.is_finite() && g > 0.0 { g.max(0.5) } else { f32::INFINITY };
+        let given = thresholds.into();
+        let thr = Thresholds { side_g: sane(given.side_g), long_g: sane(given.long_g) };
         if let Some(last) = self.back(0).copied() {
             let Some(dt) = f.t_ms.checked_sub(last.t_ms) else { return self.restart(f) };
             if dt < MIN_DT_MS {
@@ -191,7 +197,7 @@ impl ImpactDetector {
                 return self.restart(f);
             }
             // Waiting: the strongest reading meanwhile sets the jolt (a side or front/rear one before a kerb).
-            if let Some(j) = reading.and_then(|(r, _)| jolt_of(&r, thr)) {
+            if let Some(j) = reading.and_then(|(r, wb)| candidate(&r, &wb, thr)) {
                 if (!j.kerb && p.best.kerb) || (j.kerb == p.best.kerb && j.g_net > p.best.g_net) {
                     p.best = j;
                 }
@@ -203,7 +209,7 @@ impl ImpactDetector {
             return None;
         }
         if let Some((r, wb)) = reading {
-            if let Some(best) = jolt_of(&r, thr) {
+            if let Some(best) = candidate(&r, &wb, thr) {
                 self.pending = Some(Pending { c: f, vb: wb.v, frac_b: wb.frac, dv: r.dv, best });
             }
         }
@@ -260,8 +266,9 @@ impl ImpactDetector {
         // The part of the change over the noise (world, m/s): the confirmation follows it, not the noise (a fast
         // car's forward timing noise would tilt the raw change away from a side hit).
         let part = |ax: V3, g: f32, n: f32| scale(ax, n.copysign(g) * mid * G);
+        let raw = dv;
         let dv = plus(plus(part(c.right, gl, nl), part(c.fwd, gf, nf)), part(c.up, gu, nu));
-        let r = Reading { g: [gl, gf, gu], net: [nl, nf, nu], dv };
+        let r = Reading { g: [gl, gf, gu], net: [nl, nf, nu], dv, raw };
         r.g.iter().chain(r.net.iter()).all(|v| v.is_finite()).then_some((r, wb))
     }
 }
@@ -273,6 +280,8 @@ struct Reading {
     g: V3,
     net: V3,
     dv: V3,
+    /// The raw velocity change (world, m/s).
+    raw: V3,
 }
 
 /// A window's velocity (world, m/s) and how far off it can be, as a share of itself (its ends' times are each only
@@ -291,18 +300,40 @@ fn window(a: &Frame, b: &Frame) -> Option<Window> {
     Some(Window { v, frac })
 }
 
-/// The jolt for a reading over the threshold `thr` (side or front/rear first, else a kerb), None under it.
-fn jolt_of(r: &Reading, thr: f32) -> Option<Jolt> {
+/// A velocity change along the travel (cosine with the velocity before at least this) and under [`SCALE_SHARE`] of
+/// it reads like the game's clock changing against the wall clock (a stutter with a clamped game step, slow
+/// motion): every position then moves k times as far, the apparent velocity steps to k x v. Never a candidate.
+pub const SCALE_COS: f32 = 0.95;
+pub const SCALE_SHARE: f32 = 0.9;
+/// Under this speed (m/s) a clock change cannot be told: no such guard.
+const SCALE_MIN_MPS: f32 = 1.0;
+
+/// The candidate jolt for a reading (`wb` the window before), None if it is under the thresholds or looks like a
+/// change of the game's clock.
+fn candidate(r: &Reading, wb: &Window, thr: Thresholds) -> Option<Jolt> {
+    let (vb, raw) = (norm(wb.v), norm(r.raw));
+    let along = vb >= SCALE_MIN_MPS && raw > 0.0 && dot(r.raw, wb.v).abs() >= SCALE_COS * raw * vb;
+    if along && raw <= SCALE_SHARE * vb {
+        return None;
+    }
+    jolt_of(r, thr)
+}
+
+/// The jolt for a reading over the thresholds (side or front/rear first, else a kerb), None under them. The
+/// horizontal test is an ellipse: lateral against the side threshold, longitudinal against the front/rear one.
+fn jolt_of(r: &Reading, thr: Thresholds) -> Option<Jolt> {
     let ([gl, _, _], [nl, nf, nu]) = (r.g, r.net);
     let h = (nl * nl + nf * nf).sqrt();
-    if h >= thr {
+    // In side thresholds (a pure side hit as before).
+    let e = ((nl / thr.side_g).powi(2) + (nf / thr.long_g).powi(2)).sqrt();
+    if e >= 1.0 {
         let dir = if h > 0.0 { (nl / h).copysign(gl).clamp(-1.0, 1.0) } else { 0.0 };
-        let magnitude = (h / (FULL_SCALE * thr)).clamp(MIN_MAGNITUDE, 1.0);
+        let magnitude = (e / FULL_SCALE).clamp(MIN_MAGNITUDE, 1.0);
         let ms = JOLT_MS + (JOLT_MS_SPAN as f32 * magnitude).round() as u32;
         return Some(Jolt { dir, magnitude, ms, kerb: false, g: r.g, g_net: h });
     }
-    if nu >= thr {
-        let magnitude = (nu / (FULL_SCALE * thr)).clamp(KERB_MIN, KERB_MAX);
+    if nu >= thr.side_g {
+        let magnitude = (nu / (FULL_SCALE * thr.side_g)).clamp(KERB_MIN, KERB_MAX);
         return Some(Jolt { dir: 0.0, magnitude, ms: KERB_MS, kerb: true, g: r.g, g_net: nu });
     }
     None

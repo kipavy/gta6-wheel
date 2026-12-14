@@ -3,7 +3,7 @@
 //! smaller the timing noise), its physics frames are fed to wheel-core's detector, and the jolts are published for
 //! the runtime thread and logged (at most 2 a second). Reads only.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Release};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
 use wheel_core::impact::{Frame, ImpactDetector, Jolt, Thresholds};
 
@@ -151,14 +151,16 @@ fn thresholds() -> Thresholds {
 }
 
 /// The last jolt's words, read whole: (jolt number from 1, word a, word b, when, vehicle); None before any or while
-/// it is being written (the next call has it).
+/// it is being written (odd sequence, or changed during the read: the next call has it).
 fn read_words() -> Option<(u64, u64, u64, u64, u64)> {
     let s1 = JOLT_SEQ.load(Acquire);
-    if s1 == 0 {
+    if s1 == 0 || s1 & 1 == 1 {
         return None;
     }
-    let words = (JOLT_A.load(Acquire), JOLT_B.load(Acquire), JOLT_AT.load(Acquire), JOLT_VEH.load(Acquire));
-    let s2 = JOLT_SEQ.load(Acquire);
+    let words = (JOLT_A.load(Relaxed), JOLT_B.load(Relaxed), JOLT_AT.load(Relaxed), JOLT_VEH.load(Relaxed));
+    // The words are read before the sequence is read again.
+    fence(Acquire);
+    let s2 = JOLT_SEQ.load(Relaxed);
     (s1 == s2).then_some((s1 / 2, words.0, words.1, words.2, words.3))
 }
 
@@ -173,14 +175,20 @@ pub fn latest_jolt() -> Option<(u64, Jolt, u64)> {
     Some((n, unpack_jolt(a, b)?, crate::player::ms().saturating_sub(at)))
 }
 
-/// The only writer (the speed thread).
+/// The only writer (the speed thread): the sequence goes odd, the words are written, then it goes even.
 fn publish(veh: u64, j: &Jolt, now_ms: u64) {
     let (a, b) = pack_jolt(j);
-    JOLT_A.store(a, Release);
-    JOLT_B.store(b, Release);
-    JOLT_AT.store(now_ms, Release);
-    JOLT_VEH.store(veh, Release);
-    JOLT_SEQ.fetch_add(2, Release);
+    let s = JOLT_SEQ.load(Relaxed);
+    // Even before (one writer); odd while writing (never 0 again: 0 means no jolt yet).
+    let odd = s.wrapping_add(1) | 1;
+    JOLT_SEQ.store(odd, Relaxed);
+    // The odd sequence is seen before any word.
+    fence(Release);
+    JOLT_A.store(a, Relaxed);
+    JOLT_B.store(b, Relaxed);
+    JOLT_AT.store(now_ms, Relaxed);
+    JOLT_VEH.store(veh, Relaxed);
+    JOLT_SEQ.store(odd.wrapping_add(1), Release);
 }
 
 /// From the speed thread, every [`IMPACT_POLL_MS`] while impacts are on and the wheel drives: one poll.
