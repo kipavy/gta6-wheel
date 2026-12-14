@@ -20,7 +20,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst};
 
 /// The steering function (RVA from the preferred base).
 pub(crate) const STEER_SET: usize = 0x0513_5ca0;
@@ -59,8 +59,9 @@ pub fn set_steer_direct(target: Option<(f32, f32)>) {
         Some((s, lock_deg)) => {
             TARGET.store(s.to_bits(), Relaxed);
             LOCK_DEG.store(lock_deg.to_bits(), Relaxed);
-            // The time last: a hook that sees it fresh sees this target (or a newer one).
-            TARGET_AT.store(crate::player::ms().max(1), SeqCst);
+            // The time last, a Release store: a hook that loads it first (Acquire), then the target, sees this target
+            // (or a newer one) whenever it sees this time.
+            TARGET_AT.store(crate::player::ms().max(1), Release);
         }
         None => {
             TARGET_AT.store(0, SeqCst);
@@ -225,7 +226,7 @@ pub(crate) fn poll(news: &mut News, wheel_vehicle: u64, comp: u64, now: u64) -> 
 /// lock in radians), else `direct=off`.
 pub(crate) fn research_text(lock_rad: Option<f32>) -> String {
     let o = PLAYER_O.load(Relaxed);
-    let at = TARGET_AT.load(Relaxed);
+    let at = TARGET_AT.load(Acquire);
     let fresh = o != 0 && at != 0 && crate::player::ms().saturating_sub(at) < FRESH_MS;
     if !fresh {
         return "direct=off".to_owned();
@@ -252,8 +253,10 @@ unsafe extern "C" fn steer_entered(regs: *mut crate::gearbox::hook::Regs) {
     }
     // SAFETY: entry rsp + 0x28, the caller's fifth argument slot (the stack above the return address).
     let mode = unsafe { ((regs as *const u8).add(MODE_FROM_REGS) as *const u32).read_unaligned() };
+    // The time first (Acquire), then the target: the writer's "time last" protocol, read in reverse.
+    let at = TARGET_AT.load(Acquire);
     let target = f32::from_bits(TARGET.load(Relaxed));
-    match decide(rcx, o, mode, crate::player::ms(), TARGET_AT.load(SeqCst), target) {
+    match decide(rcx, o, mode, crate::player::ms(), at, target) {
         Some(s) => {
             // SAFETY: the thunk's own save slots for xmm1 and xmm3, restored into the registers after this returns.
             unsafe {
