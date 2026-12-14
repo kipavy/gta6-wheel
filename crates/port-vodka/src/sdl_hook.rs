@@ -291,6 +291,8 @@ pub(crate) struct Wrap {
     pad: PadCell,
     packet: AtomicU32,
     mask: AtomicU8,
+    /// Buttons (XInput bits) every real pad reads as released: the in-game menu's navigation, while it is open.
+    menu: AtomicU32,
     pads: [Entry; PADS],
     virtual_rumble: Motors,
     /// `SDL_GetGamepads` calls (VODKA's SDL thread ticking).
@@ -309,6 +311,7 @@ impl Wrap {
             pad: PadCell::new(),
             packet: AtomicU32::new(0),
             mask: AtomicU8::new(0),
+            menu: AtomicU32::new(0),
             pads: [const { Entry::new() }; PADS],
             virtual_rumble: Motors::new(),
             calls: AtomicU64::new(0),
@@ -365,6 +368,16 @@ impl Wrap {
     pub(crate) fn set_mask(&self, drive: bool, lb: bool, ly: bool) {
         let m = if drive { MASK_DRIVE } else { 0 } | if lb { MASK_LB } else { 0 } | if ly { MASK_LY } else { 0 };
         self.mask.store(m, Relaxed);
+    }
+
+    /// The buttons (XInput bits) every real pad reads as released, whether the wheel is presented or not (0: none).
+    pub(crate) fn set_menu_mask(&self, buttons: u16) {
+        self.menu.store(u32::from(buttons), Relaxed);
+    }
+
+    /// The buttons held on any real pad VODKA has open, raw (before masking), as XInput bits.
+    pub(crate) fn real_buttons(&self) -> u16 {
+        self.pads.iter().filter(|e| e.handle.load(Relaxed) != 0).fold(0, |m, e| m | e.pad().buttons)
     }
 
     /// VODKA has our pad open and the runtime presents it: only then is the wheel in the game.
@@ -574,7 +587,7 @@ impl Wrap {
                 e.buttons.store(new, Relaxed);
             }
         }
-        raw && !masked_button(self.mask(), button)
+        raw && !masked_button(self.mask(), button) && (self.menu.load(Relaxed) as u16) & xi_bit(button) == 0
     }
 
     /// `SDL_GetGamepadAxis`.
@@ -909,6 +922,16 @@ pub fn set_virtual(pad: Option<PadOut>) {
 /// Masking of the real pads while our pad is open in VODKA (`drive`: LX and triggers; `lb`: LB; `ly`: LY).
 pub fn set_mask(drive: bool, lb: bool, ly: bool) {
     WRAP.set_mask(drive, lb, ly);
+}
+
+/// The buttons (XInput bits) every real SDL pad reads as released while the in-game menu is open (0: none).
+pub fn set_menu_mask(buttons: u16) {
+    WRAP.set_menu_mask(buttons);
+}
+
+/// The buttons held on any real SDL pad, raw (for the in-game menu).
+pub fn real_buttons() -> u16 {
+    WRAP.real_buttons()
 }
 
 /// VODKA has the wheel's SDL gamepad open (and it is presented).

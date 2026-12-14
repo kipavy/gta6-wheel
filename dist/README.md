@@ -19,6 +19,18 @@ trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul f
   d'habitude (en passager, seuls les chocs se ressentent : `passenger_impacts`).
 - Les voitures électriques sont gérées (direction, pédales, retour de force) mais n'ont pas de boîte.
 
+## Menu
+
+![Menu](menu.png)
+
+Appuyez sur **Origine** (`menu_key`, touche Home), maintenez **Affichage + Menu** une demi-seconde sur une manette
+Xbox, ou appuyez sur les boutons du volant de `menu_combo` pour ouvrir le menu en jeu ; la même chose ou **B** le ferme.
+Haut/bas (flèches, croix ou chapeau du volant) choisissent un réglage, gauche/droite le changent (maintenir pour
+répéter), **A** ou **Entrée** bascule. Chaque changement est écrit dans `gta6_wheel.ini` et appliqué en moins d'une
+seconde, comme si vous aviez modifié le fichier. Menu ouvert, la croix, A, B, Affichage et Menu (et le chapeau du
+volant et ses boutons associés à ceux-ci) n'arrivent pas au jeu ; direction et pédales continuent de marcher. Les
+touches du clavier arrivent quand même au jeu.
+
 ## Installation
 
 1. Copiez `gta6_wheel.dll` dans le dossier `VODKA\mods`.
@@ -89,7 +101,7 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `impact_strength` | 0.7 | -1 à 1 : force du coup (1 = force maximale du volant). Négatif : sens inversé, si le coup part vers le côté du choc au lieu de l'opposé ; inverse aussi le sens du volant qui suit la conduite automatique (`autodrive_follow`) |
 | `impact_threshold_g` | 2.5 | 1 à 20 : accélération (en g, dans le repère de la voiture) qui compte comme un choc ; un freinage fort (environ 1 g) et les virages (jusqu'à environ 1,2 g) restent en dessous. Chaque coup est écrit dans `gta6_wheel.log` avec ses g (au plus 2 par seconde) pour régler ce seuil |
 | `impact_threshold_long_g` | 4 | 1 à 30 : seuil (en g) d'un choc avant ou arrière, plus haut (environ 1,6 × `impact_threshold_g`) : une saccade ou un ralenti du jeu ressemble à un choc avant/arrière ; quand les images arrivent à un autre rythme alors que chacune fait avancer la voiture d'autant, le changement de vitesse avant/arrière est ignoré (c'est l'horloge du jeu, pas un choc), alors qu'un vrai choc avant (arrêt net, ralentissement brutal) change la distance parcourue par image et compte. Les chocs latéraux n'en dépendent pas |
-| `autodrive` | 1 | 1 : la conduite automatique du jeu (caméra cinématique puis maintien de Carré (PS) / X (Xbox), qui l'arrête aussi) est prise en charge : pendant qu'elle conduit, le mod n'envoie pas la direction (les pédales règlent sa vitesse, les boutons passent) et le jeu choisit les rapports. 0 : la conduite automatique est entièrement ignorée (le volant envoie tout comme d'habitude, pas de suivi). Rapports : à la fin de la conduite automatique, si le rapport du levier en H ferait sur-régimer le moteur, la voiture reste au point mort jusqu'à ce que le levier bouge |
+| `autodrive` | 1 | Détecter la conduite auto : quand le jeu conduit (caméra ciné puis maintien Carré/X), le mod lui laisse la direction ; le mod ne conduit jamais la voiture lui-même. 1 : la conduite automatique du jeu (caméra cinématique puis maintien de Carré (PS) / X (Xbox), qui l'arrête aussi) est détectée : pendant qu'elle conduit, le mod n'envoie pas la direction (les pédales règlent sa vitesse, les boutons passent) et le jeu choisit les rapports. 0 : la conduite automatique est entièrement ignorée (le volant envoie tout comme d'habitude, pas de suivi). Détection : seulement au passage de la conduite du joueur à celle du jeu, au moins 2 s après être monté ; dans une voiture où le jeu ne signale jamais la conduite du joueur (certaines voitures volées), la conduite auto n'est pas suivie et le volant reste entièrement au joueur. Rapports : à la fin de la conduite automatique, si le rapport du levier en H ferait sur-régimer le moteur, la voiture reste au point mort jusqu'à ce que le levier bouge |
 | `autodrive_follow` | 1 | autodrive_follow = 1 : pendant la conduite automatique (caméra cinématique puis maintien de Carré (PS) / X (Xbox)), le volant tourne tout seul pour suivre la voiture ; reprendre la main redonne le contrôle. Vrai volant ; 0 = le volant est laissé tel quel. Pendant la conduite automatique, le mod n'envoie pas la direction au jeu ; les pédales (ou gâchettes) et les boutons passent : les pédales règlent la vitesse de la conduite automatique. Si le volant vibre ou part dans le mauvais sens, mettre autodrive_follow = 0 (un `impact_strength` négatif inverse aussi son sens). Pour reprendre la main, Carré/X doit être assigné sur le volant (buttons=). |
 | `autodrive_follow_strength` | 0.3 | 0 à 1 : force maximale du volant qui suit la voiture (1 = force maximale du volant) |
 | `probe` | 0 | 1 : journalise chaque axe et bouton (mode sonde) |
@@ -98,7 +110,10 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `fake_mode_key` | Insert | Faux volant : touche qui change le mode de boîte (Insert Home End Delete Pause F1 à F12) |
 | `autotest` | 0 | 1 : pilote de test (développement) : `autotest_key` lance un court essai scripté (1re, 2e, freinage, point mort, marche arrière) et journalise PASS/FAIL ; toucher une commande l’arrête |
 | `autotest_key` | Delete | Touche du pilote de test (mêmes noms que `fake_mode_key`) |
-| `research` | 0 | 1 : build de découverte (développement) : journalise des données du jeu par véhicule (verrou de direction, direction et angle des roues toutes les 250 ms, vitesse, recherche de la masse à chaque entrée) en conduisant une voiture dont la boîte est liée. Recherche aussi l'échelle de temps du jeu dans ses données (ralentis), sur son propre thread et avec un budget limité. La ligne de direction donne aussi ce que le mod envoie au jeu (`cmd_steer`, `cmd_gas`, `cmd_brake`). Recherche enfin l'état de la conduite automatique (lignes « autodrive-scan: », toutes les 100 ms au volant d'une voiture ; chaque changement et les commandes du mod toutes les 250 ms vont aussi dans `gta6_wheel-autodrive.csv` à côté du journal, plafonné à 20 Mio) ; protocole : conduire 20 s, caméra cinématique 10 s sans conduite auto, maintenir Carré (PS) / X (Xbox) après la caméra cinématique pour la conduite auto 15 s (la même pression longue l'arrête), reprendre la main au stick ou à l'accélérateur, refaire deux fois, couper la caméra, quitter le jeu. Lecture seule |
+| `research` | 0 | 1 : build de découverte (développement) : journalise des données du jeu par véhicule (verrou de direction, direction et angle des roues toutes les 250 ms, vitesse, recherche de la masse à chaque entrée) en conduisant une voiture dont la boîte est liée. Recherche aussi l'échelle de temps du jeu dans ses données (ralentis), sur son propre thread et avec un budget limité. La ligne de direction donne aussi ce que le mod envoie au jeu (`cmd_steer`, `cmd_gas`, `cmd_brake`). Recherche enfin l'état de la conduite automatique (lignes « autodrive-scan: », toutes les 100 ms au volant d'une voiture ; chaque changement et les commandes du mod toutes les 250 ms vont aussi dans `gta6_wheel-autodrive.csv` à côté du journal, plafonné à 20 Mio) ; protocole : conduire 20 s, caméra cinématique 10 s sans conduite auto, maintenir Carré (PS) / X (Xbox) après la caméra cinématique pour la conduite auto 15 s (la même pression longue l'arrête), reprendre la main au stick ou à l'accélérateur, refaire deux fois, couper la caméra, quitter le jeu. Données des pneus par roue dans `gta6_wheel-tyres.log` (plafonné à 50 Mio) ; `mark_key` (End par défaut, mêmes noms de touches que `menu_key`) ou Affichage + croix haut maintenus 0,5 s sur une manette écrit un repère d’étape `mark: <n>` dans les deux journaux. Lecture seule |
+| `menu_key` | Home | Touche qui ouvre et ferme le menu en jeu (Origine ; mêmes noms que `fake_mode_key`). Évitez F7 : c'est la vue à la première personne de VODKA |
+| `menu_combo` | vide | Boutons du volant pressés ensemble pour ouvrir et fermer le menu, comme `mode_combo` (ex. `5,6` ; vide = aucun) |
+| `language` | auto | Langue du menu : `auto` (langue d'affichage de Windows : français si Windows est en français, sinon anglais), `fr` ou `en` |
 
 Faux volant : la manette est transmise au jeu (stick gauche X = direction, gâchettes = pédales, LB = embrayage) ; les
 vitesses se passent au clavier, touches du haut ou pavé numérique (verrouillage numérique actif) : 1 à 6, 0 point mort,
@@ -147,6 +162,17 @@ with clutch, paddles, force feedback. One file to copy.
   passenger, on a bike, boat or aircraft it sends nothing and your pad / keyboard work as usual (as a passenger only
   the jolts are felt: `passenger_impacts`).
 - Electric cars are supported (steering, pedals, force feedback) but have no gearbox.
+
+## Menu
+
+![Menu](menu.png)
+
+Press **Home** (`menu_key`), hold **View + Menu** for half a second on an Xbox pad, or press the wheel buttons of
+`menu_combo` to open the in-game menu; the same again or **B** closes it. Up/down (arrows, D-pad or the
+wheel's hat) choose a setting, left/right change it (hold to repeat), **A** or **Enter** toggles. Each change is
+written to `gta6_wheel.ini` and applied within a second, as if you had edited the file. While the menu is open the
+D-pad, A, B, View and Menu (and the wheel's hat and its buttons mapped to them) do not reach the game; steering and
+pedals keep working. The keyboard keys still reach the game.
 
 ## Install
 
@@ -217,7 +243,7 @@ To start, only touch `probe`; everything else has defaults.
 | `impact_strength` | 0.7 | -1 to 1: the kick's strength (1 = the wheel's maximum force). Negative: the other way round, if the kick goes toward the hit instead of away; also reverses the direction of the wheel following auto-drive (`autodrive_follow`) |
 | `impact_threshold_g` | 2.5 | 1 to 20: the acceleration (g, in the car's frame) that counts as an impact; hard braking (about 1 g) and cornering (up to about 1.2 g) stay under it. Each kick is written to `gta6_wheel.log` with its g values (at most 2 a second) to tune this threshold |
 | `impact_threshold_long_g` | 4 | 1 to 30: the threshold (g) for a front or rear hit, higher (about 1.6 × `impact_threshold_g`): a stutter or slow motion in the game looks like a front/rear change; when frames come at another rate while each still moves the car as far, the front/rear speed change is ignored (that is the game's clock, not a hit), while a real front hit (a dead stop, a sharp slowdown) changes the distance per frame and counts. Side hits do not depend on it |
-| `autodrive` | 1 | 1: the game's auto-drive (cinematic camera, then hold Square (PS) / X (Xbox), which also stops it) is handled: while it drives, the mod sends no steering (the pedals set its speed, the buttons pass) and the game picks the gears. 0: auto-drive is ignored entirely (the wheel sends everything as usual, no follow). Gears: when auto-drive ends, if the H lever's gear would over-rev the engine, the car stays in neutral until the lever moves |
+| `autodrive` | 1 | Detect auto-drive: when the game drives (cinematic camera, then hold Square/X), the mod leaves it the steering; the mod never drives the car itself. 1: the game's auto-drive (cinematic camera, then hold Square (PS) / X (Xbox), which also stops it) is detected: while it drives, the mod sends no steering (the pedals set its speed, the buttons pass) and the game picks the gears. 0: auto-drive is ignored entirely (the wheel sends everything as usual, no follow). Detection: only at the switch from the player driving to the game driving, at least 2 s after getting in; in a car where the game never flags the player as driving (some stolen cars), auto-drive is not followed and the wheel stays fully the player's. Gears: when auto-drive ends, if the H lever's gear would over-rev the engine, the car stays in neutral until the lever moves |
 | `autodrive_follow` | 1 | autodrive_follow = 1: during auto-drive (cinematic camera, then hold Square (PS) / X (Xbox)) the wheel turns by itself to follow the car; taking back control hands it back to you. Real wheel; 0 = the wheel is left alone. During auto-drive the mod sends no steering to the game; the pedals (or triggers) and the buttons pass: the pedals set the auto-drive's speed. If the wheel buzzes or turns the wrong way, set autodrive_follow = 0 (a negative `impact_strength` also reverses its direction). To take back control, Square/X must be mapped on the wheel (buttons=). |
 | `autodrive_follow_strength` | 0.3 | 0 to 1: the largest force of the wheel following the car (1 = the wheel's maximum force) |
 | `probe` | 0 | 1: log every axis and button (probe mode) |
@@ -226,7 +252,10 @@ To start, only touch `probe`; everything else has defaults.
 | `fake_mode_key` | Insert | Fake wheel: key that cycles the gear mode (Insert Home End Delete Pause F1..F12) |
 | `autotest` | 0 | 1: test pilot (development): `autotest_key` runs a short scripted drive (1st, 2nd, braking, neutral, reverse) and logs PASS/FAIL; touching any control stops it |
 | `autotest_key` | Delete | The test pilot's key (same names as `fake_mode_key`) |
-| `research` | 0 | 1: discovery build (development): logs per-vehicle game data (steering lock, steering and wheel angles every 250 ms, velocity, a mass scan at each entry) while driving a car whose gearbox is linked. Also scans the game's data for its time scale (slow motion), on its own thread and within a budget. The steering line also gives what the mod sends the game (`cmd_steer`, `cmd_gas`, `cmd_brake`). It also looks for the auto-drive state ("autodrive-scan:" lines, every 100 ms while driving a car; every change, and the mod's commands every 250 ms, also go to `gta6_wheel-autodrive.csv` next to the log, capped at 20 MiB); protocol: drive 20 s, cinematic camera on for 10 s without auto-drive, hold Square (PS) / X (Xbox) after the cinematic camera for auto-drive 15 s (the same long press stops it), take over with the stick or throttle, twice more, camera off, quit the game. Reads only |
+| `research` | 0 | 1: discovery build (development): logs per-vehicle game data (steering lock, steering and wheel angles every 250 ms, velocity, a mass scan at each entry) while driving a car whose gearbox is linked. Also scans the game's data for its time scale (slow motion), on its own thread and within a budget. The steering line also gives what the mod sends the game (`cmd_steer`, `cmd_gas`, `cmd_brake`). It also looks for the auto-drive state ("autodrive-scan:" lines, every 100 ms while driving a car; every change, and the mod's commands every 250 ms, also go to `gta6_wheel-autodrive.csv` next to the log, capped at 20 MiB); protocol: drive 20 s, cinematic camera on for 10 s without auto-drive, hold Square (PS) / X (Xbox) after the cinematic camera for auto-drive 15 s (the same long press stops it), take over with the stick or throttle, twice more, camera off, quit the game. Per-wheel tyre data goes to `gta6_wheel-tyres.log` (capped at 50 MiB); `mark_key` (End by default, same key names as `menu_key`) or View + D-pad Up held 0.5 s writes a step marker `mark: <n>` to both logs. Reads only |
+| `menu_key` | Home | Key that opens and closes the in-game menu (same names as `fake_mode_key`). Avoid F7: it is VODKA's first-person view |
+| `menu_combo` | empty | Wheel buttons pressed together to open and close the menu, as `mode_combo` (e.g. `5,6`; empty = none) |
+| `language` | auto | The menu's language: `auto` (Windows display language: French if it is French, else English), `fr` or `en` |
 
 Fake wheel: the pad is passed through to the game (left stick X steers, triggers are the pedals, LB is the clutch);
 gears are keyboard keys, top row or numpad (NumLock on): 1 to 6, 0 neutral, 9 reverse. The H-pattern mode drives as an

@@ -34,6 +34,23 @@ pub enum InputPath {
     Xinput,
 }
 
+/// The menu's language (`language`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    /// The Windows display language: French if it is French, else English.
+    Auto,
+    Fr,
+    En,
+}
+
+/// Value ranges shared by the parser and the in-game menu (one definition each).
+pub const WHEEL_RANGE_DEG: (f32, f32) = (90.0, 2520.0);
+pub const STEER_RATIO: (f32, f32) = (0.0, 40.0);
+pub const IMPACT_STRENGTH: (f32, f32) = (-1.0, 1.0);
+pub const AUTODRIVE_FOLLOW_STRENGTH: (f32, f32) = (0.0, 1.0);
+/// The force-feedback percentages (`spring`, `damper`, `rumble`, ...): 0..=PCT_MAX.
+pub const PCT_MAX: u32 = 100;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub device: String,
@@ -111,6 +128,15 @@ pub struct Settings {
     /// Discovery build (development): logs per-vehicle game data (steering lock, steering pipeline, velocity, mass
     /// scan) while driving. Reads only.
     pub research: bool,
+    /// With `research = 1`: the key (Windows virtual-key code) that writes a step marker (`mark: <n>`) to the logs.
+    /// Not in the default ini (development only).
+    pub mark_key: u8,
+    /// The key (Windows virtual-key code) that opens and closes the in-game menu.
+    pub menu_key: u8,
+    /// Wheel buttons pressed together that open and close the menu (empty = none).
+    pub menu_combo: Vec<u8>,
+    /// The menu's language.
+    pub language: Language,
 }
 
 const fn am(axis: Axis) -> AxisMap {
@@ -168,6 +194,10 @@ fn builtin() -> Settings {
         autotest: false,
         autotest_key: VK_DELETE,
         research: false,
+        mark_key: VK_END,
+        menu_key: VK_HOME,
+        menu_combo: Vec::new(),
+        language: Language::Auto,
     }
 }
 
@@ -206,7 +236,7 @@ fn parse_f32(v: &str, lo: f32, hi: f32) -> Result<f32, String> {
 
 fn parse_pct(v: &str) -> Result<u32, String> {
     match v.parse::<u32>() {
-        Ok(n) if n <= 100 => Ok(n),
+        Ok(n) if n <= PCT_MAX => Ok(n),
         _ => Err("expected an integer between 0 and 100".into()),
     }
 }
@@ -279,9 +309,14 @@ pub const VK_INSERT: u8 = 0x2D;
 /// Delete only clears a binding inside its rebind menu), Kerosene under VODKA (F2, F3, F4, F11, F12; Home, End,
 /// F1, F5, F8 on other runtimes) or ViceHook (`~`, Insert). F7, suggested first, is VODKA's first-person view.
 pub const VK_DELETE: u8 = 0x2E;
+/// Windows virtual-key code of Home, the menu's default key (not F7: VODKA's first-person view).
+pub const VK_HOME: u8 = 0x24;
+/// Windows virtual-key code of End, the research build's default step-marker key (`mark_key`): Insert, Delete and Home
+/// are taken (fake wheel, test pilot, menu) and VODKA binds F5-F10.
+pub const VK_END: u8 = 0x23;
 
-/// A key name for `fake_mode_key` and `autotest_key`: its Windows virtual-key code.
-fn parse_key(v: &str) -> Result<u8, String> {
+/// A key name for `fake_mode_key`, `autotest_key`, `menu_key` and `mark_key`: its Windows virtual-key code.
+pub fn parse_key(v: &str) -> Result<u8, String> {
     let name = v.to_ascii_lowercase();
     let vk = match name.as_str() {
         "insert" => VK_INSERT,
@@ -295,6 +330,15 @@ fn parse_key(v: &str) -> Result<u8, String> {
         },
     };
     Ok(vk)
+}
+
+fn parse_language(v: &str) -> Result<Language, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "auto" => Ok(Language::Auto),
+        "fr" => Ok(Language::Fr),
+        "en" => Ok(Language::En),
+        _ => Err("expected auto, fr or en".into()),
+    }
 }
 
 fn parse_input_path(v: &str) -> Result<InputPath, String> {
@@ -314,11 +358,11 @@ fn parse_shifter(v: &str) -> Result<[u8; 7], String> {
 fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
     match key {
         "device" => s.device = v.to_string(),
-        "wheel_range_deg" => s.wheel_range_deg = parse_f32(v, 90.0, 2520.0)?,
+        "wheel_range_deg" => s.wheel_range_deg = parse_f32(v, WHEEL_RANGE_DEG.0, WHEEL_RANGE_DEG.1)?,
         "steer_lock_deg" => s.steer_lock_deg = parse_f32(v, 10.0, 1260.0)?,
         "anti_deadzone" => s.anti_deadzone = parse_f32(v, 0.0, 0.6)?,
         "center_deadband_deg" => s.center_deadband_deg = parse_f32(v, 0.0, 5.0)?,
-        "steer_ratio" => s.steer_ratio = parse_f32(v, 0.0, 40.0)?,
+        "steer_ratio" => s.steer_ratio = parse_f32(v, STEER_RATIO.0, STEER_RATIO.1)?,
         "steer_ratio_heavy" => s.steer_ratio_heavy = parse_f32(v, 1.0, 40.0)?,
         "heavy_kg" => s.heavy_kg = parse_f32(v, 500.0, 100_000.0)?,
         "steer_lock_default_deg" => s.steer_lock_default_deg = parse_f32(v, 10.0, 80.0)?,
@@ -345,13 +389,15 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "weight_by_mass" => s.weight_by_mass = parse_bool(v)?,
         "weight_max" => s.weight_max = parse_f32(v, 1.0, 4.0)?,
         "impacts" => s.impacts = parse_bool(v)?,
-        "impact_strength" => s.impact_strength = parse_f32(v, -1.0, 1.0)?,
+        "impact_strength" => s.impact_strength = parse_f32(v, IMPACT_STRENGTH.0, IMPACT_STRENGTH.1)?,
         "impact_threshold_g" => s.impact_threshold_g = parse_f32(v, 1.0, 20.0)?,
         "impact_threshold_long_g" => s.impact_threshold_long_g = parse_f32(v, 1.0, 30.0)?,
         "passenger_impacts" => s.passenger_impacts = parse_bool(v)?,
         "autodrive" => s.autodrive = parse_bool(v)?,
         "autodrive_follow" => s.autodrive_follow = parse_bool(v)?,
-        "autodrive_follow_strength" => s.autodrive_follow_strength = parse_f32(v, 0.0, 1.0)?,
+        "autodrive_follow_strength" => {
+            s.autodrive_follow_strength = parse_f32(v, AUTODRIVE_FOLLOW_STRENGTH.0, AUTODRIVE_FOLLOW_STRENGTH.1)?
+        }
         "probe" => s.probe = parse_bool(v)?,
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
@@ -367,6 +413,10 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "autotest" => s.autotest = parse_bool(v)?,
         "autotest_key" => s.autotest_key = parse_key(v)?,
         "research" => s.research = parse_bool(v)?,
+        "mark_key" => s.mark_key = parse_key(v)?,
+        "menu_key" => s.menu_key = parse_key(v)?,
+        "menu_combo" => s.menu_combo = parse_u8_list(v)?,
+        "language" => s.language = parse_language(v)?,
         _ => return Err("unknown key".into()),
     }
     Ok(())
@@ -393,6 +443,11 @@ impl Settings {
             }
         }
         (s, warnings)
+    }
+
+    /// Sets one key as the ini line `key = value` would (same parsing, same ranges); an error leaves it unchanged.
+    pub fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        apply(self, &key.trim().to_ascii_lowercase(), value.trim())
     }
 
     pub const DEFAULT_INI: &'static str = "\
@@ -512,9 +567,132 @@ autotest = 0
 autotest_key = Delete
 # Discovery build (development): with research = 1, logs per-vehicle game data while driving a car whose gearbox
 # is linked (steering lock, steering and wheel angles every 250 ms, velocity, a mass scan at each entry) in
-# gta6_wheel.log. Reads only; nothing is written to the game.
+# gta6_wheel.log. Reads only; nothing is written to the game. Per-wheel tyre data goes to gta6_wheel-tyres.log;
+# mark_key (End by default, same key names) or View + D-pad Up held 0.5 s writes a step marker to both logs.
 research = 0
+
+[menu]
+# In-game settings menu, drawn over the game window. menu_key (same key names as fake_mode_key) opens and closes it,
+# as do menu_combo (wheel buttons pressed together, like mode_combo; empty = none) and View + Menu held 0.5 s on an
+# Xbox pad. Up/down choose, left/right change (hold to repeat), A or Enter toggles, the menu key or B closes (not
+# Escape: the game gets it too). Each change is written to this file and applied like any edit.
+menu_key = Home
+menu_combo =
+# The menu's language: auto (the Windows display language: French if it is French, else English) | fr | en
+language = auto
 ";
+}
+
+/// The ini text with `key`'s line set to `value`, in place: comments, order, other lines and line endings (CRLF or
+/// LF, as the text has them) kept. The last `key = ...` line is changed (the one the parser keeps); a missing key is
+/// appended. Works on bytes: a non-UTF-8 byte elsewhere in the file is kept as it is.
+pub fn ini_set(text: &[u8], key: &str, value: &str) -> Vec<u8> {
+    let key = key.trim();
+    let value = value.trim();
+    let crlf = text.windows(2).any(|w| w == b"\r\n");
+    let eol: &[u8] = if crlf { b"\r\n" } else { b"\n" };
+    // Lines with their terminators.
+    let mut lines: Vec<&[u8]> = Vec::new();
+    let mut start = 0;
+    for (i, &b) in text.iter().enumerate() {
+        if b == b'\n' {
+            lines.push(text.get(start..=i).unwrap_or_default());
+            start = i + 1;
+        }
+    }
+    if start < text.len() {
+        lines.push(text.get(start..).unwrap_or_default());
+    }
+    let is_key = |line: &[u8]| {
+        let mut l = line.trim_ascii();
+        if let Some(rest) = l.strip_prefix("\u{feff}".as_bytes()) {
+            l = rest.trim_ascii_start();
+        }
+        if l.starts_with(b"#") || l.starts_with(b";") || l.starts_with(b"[") {
+            return false;
+        }
+        l.iter()
+            .position(|&b| b == b'=')
+            .and_then(|eq| l.get(..eq))
+            .is_some_and(|k| k.trim_ascii().eq_ignore_ascii_case(key.as_bytes()))
+    };
+    let mut out = Vec::with_capacity(text.len() + key.len() + value.len() + 8);
+    match lines.iter().rposition(|l| is_key(l)) {
+        Some(at) => {
+            for (i, line) in lines.iter().enumerate() {
+                if i != at {
+                    out.extend_from_slice(line);
+                    continue;
+                }
+                // Keep everything up to the '=' (indentation, the key as spelt, a BOM) and the spacing after it.
+                let body_len = line.trim_ascii_end().len();
+                let body = line.get(..body_len).unwrap_or_default();
+                let ending = line.get(body_len..).unwrap_or_default();
+                let eq = body.iter().position(|&b| b == b'=').unwrap_or(body.len());
+                let head = body.get(..=eq).unwrap_or(body);
+                let after = body.get(eq + 1..).unwrap_or_default();
+                let value_at = after.len() - after.trim_ascii_start().len();
+                let gap = after.get(..value_at).unwrap_or_default();
+                out.extend_from_slice(head);
+                if value.is_empty() {
+                    // "key =" as the default ini writes an empty value.
+                } else if after.is_empty() {
+                    // "key =" with no value yet: "key = value".
+                    out.push(b' ');
+                } else {
+                    out.extend_from_slice(gap);
+                }
+                out.extend_from_slice(value.as_bytes());
+                // The line's own ending (only whitespace after the value is dropped; a last line may have none).
+                let nl = ending.iter().position(|&b| b == b'\r' || b == b'\n').and_then(|p| ending.get(p..)).unwrap_or_default();
+                out.extend_from_slice(nl);
+            }
+        }
+        None => {
+            out.extend_from_slice(text);
+            if !text.is_empty() && !text.ends_with(b"\n") {
+                out.extend_from_slice(eol);
+            }
+            out.extend_from_slice(key.as_bytes());
+            out.extend_from_slice(b" =");
+            if !value.is_empty() {
+                out.push(b' ');
+                out.extend_from_slice(value.as_bytes());
+            }
+            out.extend_from_slice(eol);
+        }
+    }
+    out
+}
+
+/// Writes `edits` (key, value) into the ini at `path` in place ([`ini_set`]), through a temporary file renamed over
+/// the original: a crash never leaves half a file. A missing file starts from [`Settings::DEFAULT_INI`].
+pub fn write_keys(path: &std::path::Path, edits: &[(&str, String)]) -> std::io::Result<()> {
+    let mut text = match std::fs::read(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::DEFAULT_INI.as_bytes().to_vec(),
+        Err(e) => return Err(e),
+    };
+    for (k, v) in edits {
+        text = ini_set(&text, k, v);
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let written = (|| {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&text)?;
+        // On disk before it replaces the original: a crash right after the rename never leaves an empty ini.
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        // No temporary file left behind, whichever step failed.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -872,6 +1050,150 @@ mod tests {
         for key in ["\nautodrive_follow = 1\n", "\nautodrive_follow_strength = 0.3\n"] {
             assert!(Settings::DEFAULT_INI.contains(key), "documented in the default ini: {key:?}");
         }
+    }
+
+    #[test]
+    fn menu_keys_parse_like_fake_mode_key_and_mode_combo() {
+        let d = Settings::default();
+        assert_eq!(d.menu_key, VK_HOME);
+        assert_ne!(d.menu_key, 0x76, "not F7 (VODKA's first-person view)");
+        assert!(d.menu_combo.is_empty(), "no wheel combo by default");
+        assert_eq!(d.language, Language::Auto);
+        let (s, w) = Settings::parse("menu_key = End\nmenu_combo = 3, 4\nlanguage = FR");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!((s.menu_key, s.menu_combo.clone(), s.language), (0x23, vec![3, 4], Language::Fr));
+        assert_eq!(Settings::parse("language = en").0.language, Language::En);
+        assert_eq!(Settings::parse("menu_combo = 7").0.menu_combo, vec![7]);
+        assert_eq!(Settings::parse("menu_combo =").0.menu_combo, Vec::<u8>::new());
+        for (name, vk) in [("F1", 0x70), ("f12", 0x7B), ("Insert", 0x2D), ("pause", 0x13)] {
+            assert_eq!(Settings::parse(&format!("menu_key = {name}")).0.menu_key, vk, "{name}");
+        }
+        let (s, w) = Settings::parse("menu_key = Space\nmenu_combo = 1,x\nmenu_combo = 300\nlanguage = de");
+        assert_eq!(w.len(), 4, "{w:?}");
+        assert_eq!(s, Settings::default());
+        for key in ["\nmenu_key = Home\n", "\nmenu_combo =\n", "\nlanguage = auto\n"] {
+            assert!(Settings::DEFAULT_INI.contains(key), "documented in the default ini: {key:?}");
+        }
+    }
+
+    #[test]
+    fn mark_key_is_end_by_default_parses_like_menu_key_and_stays_out_of_the_default_ini() {
+        let d = Settings::default();
+        assert_eq!(d.mark_key, VK_END);
+        assert_eq!(VK_END, 0x23);
+        for taken in [d.fake_mode_key, d.autotest_key, d.menu_key] {
+            assert_ne!(d.mark_key, taken, "not a key the mod already uses");
+        }
+        assert!(!(0x74..=0x79).contains(&d.mark_key), "not F5-F10 (VODKA's keys)");
+        let (s, w) = Settings::parse("mark_key = F10");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.mark_key, 0x79);
+        assert_eq!(Settings::parse("mark_key = Pause").0.mark_key, 0x13);
+        let (s, w) = Settings::parse("mark_key = Space");
+        assert_eq!((s.mark_key, w.len()), (VK_END, 1), "a bad name keeps End with a warning");
+        assert!(!Settings::DEFAULT_INI.contains("\nmark_key"), "development only: not a default ini line");
+        assert!(Settings::DEFAULT_INI.contains("mark_key"), "named in the research comment");
+    }
+
+    #[test]
+    fn set_parses_one_key_like_an_ini_line() {
+        let mut s = Settings::default();
+        assert!(s.set("Spring", " 55 ").is_ok());
+        assert_eq!(s.spring, 55);
+        assert!(s.set("spring", "101").is_err());
+        assert_eq!(s.spring, 55, "an error leaves it unchanged");
+        assert!(s.set("default_mode", "sequential").is_ok());
+        assert_eq!(s.default_mode, GearMode::Sequential);
+        assert!(s.set("nope", "1").is_err());
+    }
+
+    #[test]
+    fn ini_set_changes_the_line_in_place_with_lf() {
+        let text = "# comment\n[ffb]\nffb = 1\n# 0..100\nspring = 30\ndamper = 15\n";
+        let out = ini_set(text.as_bytes(), "spring", "45");
+        assert_eq!(String::from_utf8(out).unwrap(), "# comment\n[ffb]\nffb = 1\n# 0..100\nspring = 45\ndamper = 15\n");
+        // The spacing as written, the key as spelt, any indentation.
+        let out = ini_set(b"  Spring=30\nx = 1\n", "spring", "5");
+        assert_eq!(out, b"  Spring=5\nx = 1\n");
+        let out = ini_set(b"spring =   30   \n", "spring", "5");
+        assert_eq!(out, b"spring =   5\n");
+        // A key in a comment is not the key.
+        let out = ini_set(b"# spring = 30\nspring = 30\n", "spring", "6");
+        assert_eq!(out, b"# spring = 30\nspring = 6\n");
+        // A key that only starts like another is not it.
+        let out = ini_set(b"spring_speed = 40\nspring = 30\n", "spring", "7");
+        assert_eq!(out, b"spring_speed = 40\nspring = 7\n");
+    }
+
+    #[test]
+    fn ini_set_keeps_crlf_and_a_last_line_without_ending() {
+        let text = b"# r\xe9glages\r\n[ffb]\r\nspring = 30\r\ndamper = 15";
+        let out = ini_set(text, "spring", "50");
+        assert_eq!(out, b"# r\xe9glages\r\n[ffb]\r\nspring = 50\r\ndamper = 15", "a non-UTF-8 byte is kept");
+        let out = ini_set(&out, "damper", "20");
+        assert_eq!(out, b"# r\xe9glages\r\n[ffb]\r\nspring = 50\r\ndamper = 20");
+        // Missing: appended with the file's line ending (after ending the unterminated last line).
+        let out = ini_set(&out, "rumble", "10");
+        assert_eq!(out, b"# r\xe9glages\r\n[ffb]\r\nspring = 50\r\ndamper = 20\r\nrumble = 10\r\n");
+    }
+
+    #[test]
+    fn ini_set_appends_a_missing_key_and_changes_the_last_of_two() {
+        assert_eq!(ini_set(b"ffb = 1\n", "spring", "30"), b"ffb = 1\nspring = 30\n");
+        assert_eq!(ini_set(b"", "spring", "30"), b"spring = 30\n");
+        assert_eq!(ini_set(b"spring = 1\nspring = 2\n", "spring", "3"), b"spring = 1\nspring = 3\n", "the one the parser keeps");
+        // A BOM before the first key.
+        assert_eq!(ini_set("\u{feff}spring = 1\n".as_bytes(), "spring", "2"), "\u{feff}spring = 2\n".as_bytes());
+    }
+
+    #[test]
+    fn ini_set_handles_values_with_spaces_and_empty_values() {
+        let out = ini_set(b"device = Logitech G29 Driving Force\nffb = 1\n", "device", "PXN V99 Racing Wheel");
+        assert_eq!(out, b"device = PXN V99 Racing Wheel\nffb = 1\n");
+        let (s, w) = Settings::parse(std::str::from_utf8(&out).unwrap());
+        assert!(w.is_empty());
+        assert_eq!(s.device, "PXN V99 Racing Wheel");
+        assert_eq!(ini_set(b"device =\n", "device", "PXN V99"), b"device = PXN V99\n");
+        assert_eq!(ini_set(b"device = PXN V99\n", "device", ""), b"device =\n");
+        assert_eq!(ini_set(b"x = 1\n", "menu_combo", ""), b"x = 1\nmenu_combo =\n");
+    }
+
+    #[test]
+    fn ini_set_on_the_default_ini_changes_one_line_only() {
+        for (key, value) in [("spring", "35"), ("impact_strength", "-0.4"), ("default_mode", "automatic"), ("language", "fr")] {
+            let out = String::from_utf8(ini_set(Settings::DEFAULT_INI.as_bytes(), key, value)).unwrap();
+            let before: Vec<&str> = Settings::DEFAULT_INI.lines().collect();
+            let after: Vec<&str> = out.lines().collect();
+            assert_eq!(before.len(), after.len(), "{key}");
+            let changed: Vec<_> = before.iter().zip(&after).filter(|(a, b)| a != b).collect();
+            assert_eq!(changed.len(), 1, "{key}: {changed:?}");
+            assert_eq!(*changed[0].1, format!("{key} = {value}"));
+            let mut want = Settings::default();
+            want.set(key, value).unwrap();
+            assert_eq!(Settings::parse(&out), (want, vec![]), "{key}");
+        }
+    }
+
+    #[test]
+    fn write_keys_replaces_the_file_through_a_temporary() {
+        let dir = std::env::temp_dir().join(format!(
+            "gta6wheel-test-write-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gta6_wheel.ini");
+        std::fs::write(&path, b"# mine\r\nspring = 30\r\nffb = 1\r\n").unwrap();
+        write_keys(&path, &[("spring", "60".into()), ("ffb", "0".into()), ("rumble", "5".into())]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"# mine\r\nspring = 60\r\nffb = 0\r\nrumble = 5\r\n");
+        assert!(!dir.join("gta6_wheel.ini.tmp").exists(), "the temporary file is renamed away");
+        // A missing file starts from the default ini.
+        std::fs::remove_file(&path).unwrap();
+        write_keys(&path, &[("spring", "60".into())]).unwrap();
+        let (s, w) = Settings::parse(&std::fs::read_to_string(&path).unwrap());
+        assert!(w.is_empty());
+        assert_eq!(s, Settings { spring: 60, ..Settings::default() });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

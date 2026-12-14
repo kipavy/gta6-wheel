@@ -61,6 +61,8 @@ static HIDDEN: AtomicU32 = AtomicU32::new(NONE);
 /// The slot the fake wheel reads: never used for the virtual pad.
 static RESERVED: AtomicU32 = AtomicU32::new(NONE);
 static HIDE_REFUSED_LOGGED: AtomicBool = AtomicBool::new(false);
+/// Buttons (XInput bits) the real pads report as released: what the in-game menu navigates with, while it is open.
+static MENU_MASK: AtomicU32 = AtomicU32::new(0);
 /// The virtual pad ([`PadCell`]).
 static PAD: PadCell = PadCell::new();
 /// Motor speeds the game last sent to the virtual slot: left << 16 | right.
@@ -492,9 +494,31 @@ unsafe fn get_state_outer(slot: u32, out: *mut XInputState) -> u32 {
     }
     match GET.orig(0) {
         0 => ERROR_DEVICE_NOT_CONNECTED,
-        // SAFETY: the saved original `XInputGetState`; arguments passed through unchanged.
-        f => unsafe { core::mem::transmute::<usize, GetFn>(f)(slot, out) },
+        f => {
+            // SAFETY: the saved original `XInputGetState`; arguments passed through unchanged.
+            let r = unsafe { core::mem::transmute::<usize, GetFn>(f)(slot, out) };
+            let hide = MENU_MASK.load(Relaxed) as u16;
+            if r == ERROR_SUCCESS && hide != 0 && !out.is_null() {
+                // SAFETY: a writable XINPUT_STATE (checked non-null) the original just filled.
+                unsafe {
+                    let mut st = out.read_unaligned();
+                    st.buttons = menu_masked(st.buttons, hide);
+                    out.write_unaligned(st);
+                }
+            }
+            r
+        }
     }
+}
+
+/// A real pad's buttons with the menu's navigation buttons released.
+pub(crate) fn menu_masked(buttons: u16, hide: u16) -> u16 {
+    buttons & !hide
+}
+
+/// The buttons the real pads report as released while the in-game menu is open (0: none).
+pub fn set_menu_mask(buttons: u16) {
+    MENU_MASK.store(u32::from(buttons), Relaxed);
 }
 
 unsafe extern "system" fn set_state(slot: u32, vib: *mut Vibration) -> u32 {

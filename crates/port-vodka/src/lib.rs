@@ -6,6 +6,8 @@ mod autotest;
 mod drive;
 mod fakewheel;
 mod iat;
+mod menu;
+mod overlay;
 mod probe;
 mod runtime;
 mod sdl_hook;

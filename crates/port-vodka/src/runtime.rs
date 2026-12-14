@@ -18,6 +18,7 @@ use windows_sys::Win32::Foundation::HWND;
 use crate::autotest::{self, AfterPilot, Pilot, Watch};
 use crate::drive::{self, PlayClock, SpeedSource, Throttled};
 use crate::fakewheel::{self, FakeWheel};
+use crate::menu::{self as menu_rt, MenuRt};
 use crate::sdl_hook::{Health, HealthNews};
 use crate::xinput_hook::{CallNews, CallWatch};
 use crate::{probe, sdl_hook, window, xinput_hook};
@@ -104,6 +105,11 @@ fn apply_research(s: &Settings) {
              inputs every 250 ms while driving a linked car, auto-drive scan every 100 ms while driving a car; reads \
              only)",
         );
+        log::line(format!(
+            "research = 1: per-wheel tyre data in gta6_wheel-tyres.log while driving a linked car; step markers on key \
+             {:#04x} (mark_key) or View + D-pad Up held 0.5 s",
+            s.mark_key
+        ));
     }
 }
 
@@ -245,6 +251,8 @@ pub fn run(dir: &Path) {
     log::init(&dir.join("gta6_wheel.log"));
     log::line(format!("gta6_wheel {} started from {}", env!("CARGO_PKG_VERSION"), dir.display()));
     let (mut watcher, mut user) = Watcher::new(dir.join("gta6_wheel.ini"));
+    // The in-game menu (its overlay window is made the first time it opens).
+    let mut menu = MenuRt::new(dir.join("gta6_wheel.ini"), &user);
     // First, before VODKA starts its input hub (at the title's GameInputCreate, seconds later): it binds SDL3 then.
     // Read at start only.
     let path = user.input_path;
@@ -384,6 +392,7 @@ pub fn run(dir: &Path) {
             }
             user = n;
             s = active(&user);
+            menu.reloaded(&user);
         }
 
         let hwnd = win.get();
@@ -508,7 +517,28 @@ pub fn run(dir: &Path) {
             next_finder_log = Instant::now() + FINDER_LOG;
         }
 
-        let user_input = raw.map(|r| to_input(&r, &s));
+        // The in-game menu: while open, what it navigates with is hidden from the game (steering and pedals pass).
+        let mask = menu.tick(&menu_rt::Tick {
+            focused,
+            game: hwnd,
+            user: &user,
+            active: &s,
+            wheel: if user.fake_wheel { None } else { raw.as_ref() },
+            raw: raw.as_ref(),
+            sdl_on,
+            xinput_hooked: hooked,
+            now_ms: started.elapsed().as_millis() as u64,
+            direct_installed: game::direct_installed(),
+        });
+        // The research build's step marker (mark_key, or View + Up held on a pad): `mark: <n>` in both logs.
+        if menu.take_mark() {
+            game::research_mark();
+        }
+        let user_input = raw.map(|r| {
+            let mut i = to_input(&r, &s);
+            mask.input(&mut i);
+            i
+        });
         // The vehicle's steering lock (real wheel only; read by the game crate's poller): None keeps the phase-1
         // mapping (steer_lock_deg), but only without a linked car or with steer_ratio = 0: in a linked car with no valid
         // lock, steer_lock_default_deg applies.
@@ -688,6 +718,14 @@ pub fn run(dir: &Path) {
                 PadOut::default()
             }
         };
+        // The menu's navigation buttons, hidden from the virtual pad and every real pad while it is open.
+        let pad = PadOut { buttons: mask.pad_buttons(pad.buttons), ..pad };
+        if hooked {
+            xinput_hook::set_menu_mask(mask.pad);
+        }
+        if sdl_on {
+            sdl_hook::set_menu_mask(mask.pad);
+        }
         // The LX and triggers sent to the game this tick, for the research line (one relaxed store).
         game::set_commanded(user_input.map(|_| (pad.lx, pad.lt, pad.rt)));
         if hooked {
