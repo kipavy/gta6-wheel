@@ -26,8 +26,8 @@ pub(crate) const IMPACT_POLL_MS: u64 = 4;
 pub(crate) const STILL_MS: u64 = 40;
 /// At most one jolt line this often (ms).
 const LOG_MS: u64 = 500;
-/// Polls whose factor is kept (about 1 s at 4 ms: the confirmation window at a scale of 0.1 is 320 ms).
-const FACTORS_KEPT: usize = 256;
+/// Polls whose factor is kept (about 2 s at 4 ms: the 80 game ms looked back at a scale of 0.1 are 800 ms).
+const FACTORS_KEPT: usize = 512;
 
 /// The frames of the vehicle the wheel drives, as the poller sees them.
 #[derive(Debug, Default)]
@@ -116,7 +116,7 @@ impl ImpactFeed {
 
     /// [`ImpactFeed::poll_at`] behind the slow-motion gate, at its factor: a jolt while it is muted (a step edge)
     /// is dropped; one let through is noted (a weapon wheel or aim starting just after cancels it) and, in slow
-    /// motion, stretched ([`crate::slowmo::stretch`]) by the factor at its candidate frame.
+    /// motion, stretched ([`crate::slowmo::stretch`]) by the factor at the hit.
     pub(crate) fn poll_gated(
         &mut self,
         veh: u64,
@@ -131,9 +131,10 @@ impl ImpactFeed {
             return None;
         }
         gate.note_jolt(now_ms);
-        // Stretched by the scale when the detector first saw the hit (its candidate frame, the confirmation window
-        // earlier in game time): a crash at the start of a crash camera's ramp plays nearly unstretched.
-        let seen = self.factor_at(self.clock - wheel_core::impact::CONFIRM_MS as f64);
+        // Stretched by the scale at the hit: before the confirmation window and the velocity window that showed it
+        // (game time): a crash that starts a crash camera's ramp plays nearly unstretched.
+        let back = (wheel_core::impact::CONFIRM_MS + wheel_core::impact::WINDOW_MS) as f64;
+        let seen = self.factor_at(self.clock - back);
         Some(crate::slowmo::stretch(j, seen))
     }
 
