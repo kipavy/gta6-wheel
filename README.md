@@ -5,8 +5,8 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 
 > **Status: in development (December 2026).** Confirmed in game with a pad (fake-wheel mode): gear changes and the
 > clutch (test pilot 8/8), holding at a stop, per-vehicle steering lock and mass, the SDL and XInput input paths,
-> impact detection and the game's slow motion. Not yet confirmed: force feedback on a real wheel. A test build
-> (v0.1.0-probe) is published as a pre-release. Phase 2 needs reverse engineering and is not guaranteed. Version française plus bas.
+> impact detection and the game's slow motion, direct 1:1 steering, auto-drive detection and passenger impacts. Not yet
+> confirmed: force feedback on a real wheel. v0.2.0 is published as a pre-release. Phase 2 (tyres, surfaces, damage) is in research. Version française plus bas.
 
 > **No game files.** You need your own copy of GTA VI (Xbox Series build 1.0.2.1). Story mode only, never online.
 
@@ -155,8 +155,8 @@ GPL-3.0-or-later.
 
 Mod volant pour GTA VI (mode histoire) sur VODKA, **en développement**. Confirmés en jeu à la manette (mode faux volant) : les vitesses et
 l'embrayage (pilote d'essai 8/8), le maintien à l'arrêt, le braquage et la masse de chaque véhicule, les entrées SDL et
-XInput, la détection des chocs et les ralentis du jeu. Reste à confirmer : le retour de force sur un vrai volant. Une
-version de test (v0.1.0-probe) est publiée en pré-version.
+XInput, la détection des chocs, les ralentis du jeu, la direction 1:1, la conduite automatique et les chocs en passager. Reste à
+confirmer : le retour de force sur un vrai volant. La v0.2.0 est publiée en pré-version.
 
 - Un seul fichier à copier dans `VODKA\mods`, compatible avec les mises à jour de VODKA.
 - Pour les volants à retour de force (réglé pour le PXN V99 ; Fanatec, Logitech, Thrustmaster… devraient marcher).
