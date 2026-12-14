@@ -2,7 +2,7 @@
 use std::fmt::Display;
 use std::fs::File;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -12,6 +12,9 @@ struct Logger {
 }
 
 static LOGGER: OnceLock<Mutex<Logger>> = OnceLock::new();
+/// The log's clock (its line prefix) and folder, set by the first successful `init`.
+static START: OnceLock<Instant> = OnceLock::new();
+static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Create (truncate) the log file. Only the first successful call has effect.
 /// Never panics: on I/O failure logging simply stays off.
@@ -20,10 +23,23 @@ pub fn init(path: &Path) {
         return;
     }
     if let Ok(file) = File::create(path) {
-        let _ = LOGGER.set(Mutex::new(Logger { file, start: Instant::now() }));
+        let start = *START.get_or_init(Instant::now);
+        if let Some(dir) = path.parent() {
+            let _ = DIR.set(dir.to_path_buf());
+        }
+        let _ = LOGGER.set(Mutex::new(Logger { file, start }));
     }
 }
 
+/// Milliseconds on the log's clock (the `[  12.345]` prefix × 1000); 0 before `init`.
+pub fn ms() -> u64 {
+    START.get().map_or(0, |s| s.elapsed().as_millis() as u64)
+}
+
+/// The log's folder (for data files next to it); `None` before `init`.
+pub fn dir() -> Option<&'static Path> {
+    DIR.get().map(PathBuf::as_path)
+}
 /// Append a line stamped `[  12.345]` (seconds since `init`). No-op before `init`.
 pub fn line(msg: impl Display) {
     if let Some(m) = LOGGER.get() {
@@ -48,6 +64,8 @@ mod tests {
         assert!(text.starts_with("["), "{text}");
         assert!(text.contains("] hello\n"), "{text}");
         assert!(!text.contains("ignored"));
+        assert_eq!(dir(), path.parent());
+        assert!(ms() < 60_000);
         let _ = std::fs::remove_file(&path);
     }
 }

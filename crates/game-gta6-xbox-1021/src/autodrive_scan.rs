@@ -4,21 +4,27 @@
 //! (about 0 on a straight, like a centred wheel), so this scan looks for a state word that flips exactly when
 //! auto-drive starts and stops.
 //!
-//! Method: while the player is the seated driver of a car, every 100 ms, read in one guarded read each: the vehicle
-//! V [0, 0x4000), the player ped P [0, 0x4000), the controls store C0C (vehicle component 0x0c) [0, 0x400) and the
-//! first 8 entries L<i> of its processor list `*(C0C+0xe0)` [0, 0x200). Every 4-aligned u32 is a candidate; one is
-//! dropped for good when it takes a 5th distinct value or changes more than 16 times, which leaves the flag- and
-//! enum-like words. Their changes are logged as they happen, and summarised every 30 s and when the driver leaves.
+//! Method: while the player is the seated driver of a car, every 100 ms, read in one guarded read each (page by
+//! page when that fails): the vehicle V [0, 0x4000), the player ped P [0, 0x4000), the controls store C0C (vehicle
+//! component 0x0c) [0, 0x400) and the first 8 entries L<i> of its processor list `*(C0C+0xe0)` [0, 0x200). Every
+//! 4-aligned u32 is a candidate; one is dropped for good when it takes a 17th distinct value or changes more than
+//! 64 times, which leaves the flag- and enum-like words.
+//!
+//! Every change of a kept word goes to `gta6_wheel-autodrive.csv` next to the log (on the log's clock, with the
+//! mod's commanded inputs every 250 ms from the research line), for offline correlation; the log gets a
+//! rate-limited human view: the changes as they happen, and a summary every 30 s and when the driver leaves.
 //!
 //! Reads only, every one guarded, on its own thread; nothing is written to the game. The core ([`Word`],
-//! [`AutoScan`], [`LineLimit`], [`read_regions`]) has no Windows calls so it is tested on the host.
+//! [`AutoScan`], [`LineLimit`], [`Csv`], [`read_paged`], [`read_regions`]) has no Windows calls so it is tested on
+//! the host.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::io::Write;
 
-use crate::player::{ptr_ok, veh_comp, Mem};
+use crate::player::{ptr_ok, veh_comp, Mem, Read};
 use crate::research::{CONTROLS_PROCESSORS, LIST_COUNT, LIST_ENTRIES, LIST_MAX, VEH_COMP_CONTROLS};
 
 /// Bytes read from each region.
@@ -26,22 +32,35 @@ pub(crate) const V_LEN: usize = 0x4000;
 pub(crate) const P_LEN: usize = 0x4000;
 pub(crate) const C0C_LEN: usize = 0x400;
 pub(crate) const ENTRY_LEN: usize = 0x200;
+/// A region whose whole read fails is read again in pieces that never cross a page of this size.
+pub(crate) const PAGE: u64 = 0x1000;
 /// Processor-list entries read at most.
 pub(crate) const MAX_ENTRIES: u32 = 8;
-/// The poll period.
+/// The poll period, and the loop's period while research is off.
 pub(crate) const POLL_MS: u64 = 100;
-/// A word is dropped at its 5th distinct value, or past this many changes; its history keeps this many.
-pub(crate) const MAX_DISTINCT: usize = 4;
-pub(crate) const MAX_CHANGES: u32 = 16;
-pub(crate) const HISTORY: usize = 16;
+pub(crate) const IDLE_MS: u64 = 1000;
+/// A word is dropped past this many distinct values, or past this many changes; its history keeps this many.
+pub(crate) const MAX_DISTINCT: usize = 16;
+pub(crate) const MAX_CHANGES: u32 = 64;
+pub(crate) const HISTORY: usize = 64;
 /// Entries on one change line.
 pub(crate) const CHANGE_LINE_MAX: usize = 12;
-/// The summary: its period, the words shown (2..=16 changes, fewest first), the lines it may take.
+/// The summary: its period, the words shown (2..=64 changes, fewest first), the lines it may take, the changes
+/// shown per word.
 pub(crate) const SUMMARY_EVERY_MS: u64 = 30_000;
 pub(crate) const SUMMARY_MAX: usize = 24;
 pub(crate) const SUMMARY_LINES: usize = 6;
+pub(crate) const SUMMARY_HISTORY: usize = 16;
 /// Lines per second at most from this module.
 pub(crate) const LINES_PER_SECOND: usize = 6;
+/// A new set of region bases is told once it held this many polls in a row (a pointer missing for a poll or two
+/// is not news).
+pub(crate) const STABLE_POLLS: u32 = 3;
+/// The data file: its name (next to the log), its cap, how often it is flushed.
+pub(crate) const CSV_NAME: &str = "gta6_wheel-autodrive.csv";
+pub(crate) const CSV_CAP: u64 = 20 * 1024 * 1024;
+pub(crate) const FLUSH_MS: u64 = 1000;
+pub(crate) const CSV_HEADER: &str = "#columns,t_ms_process,region,offset_hex,old_hex,new_hex,vehicle_hex";
 
 /// A scanned region: the vehicle, the player ped, the controls store, an entry of its processor list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -63,17 +82,27 @@ impl fmt::Display for Region {
     }
 }
 
-/// One region as read this poll: its base, and its bytes (`None`: the read failed, the region is skipped).
+/// One region as read this poll: its base, its bytes (`None`: nothing could be read, the region is skipped) and
+/// the byte ranges `[start, end)` that could not be read (zeros in `bytes`; their words are skipped).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Snap {
     pub region: Region,
     pub base: u64,
     pub bytes: Option<Vec<u8>>,
+    pub holes: Vec<(usize, usize)>,
+}
+
+impl Snap {
+    fn in_hole(&self, off: usize) -> bool {
+        self.holes.iter().any(|&(a, b)| (a..b).contains(&off))
+    }
 }
 
 /// One candidate u32.
 #[derive(Clone, Debug)]
 pub(crate) struct Word {
+    /// Read at least once (a word on an unreadable page at the first read is not yet).
+    seen: bool,
     last: u32,
     distinct: [u32; MAX_DISTINCT],
     n: u8,
@@ -84,13 +113,36 @@ pub(crate) struct Word {
 }
 
 impl Word {
+    #[cfg(test)]
     pub fn new(v: u32) -> Self {
-        Word { last: v, distinct: [v, 0, 0, 0], n: 1, changes: 0, dropped: false, history: Vec::new() }
+        let mut w = Word::unseen();
+        w.observe(0, v);
+        w
     }
 
-    /// One reading at `now`: whether it is a change of a word still kept. A 5th distinct value or a 17th change
+    /// A word not read yet: its first reading is its start value.
+    pub fn unseen() -> Self {
+        Word {
+            seen: false,
+            last: 0,
+            distinct: [0; MAX_DISTINCT],
+            n: 0,
+            changes: 0,
+            dropped: false,
+            history: Vec::new(),
+        }
+    }
+
+    /// One reading at `now`: whether it is a change of a word still kept. A 17th distinct value or a 65th change
     /// drops the word for good (its history freed).
     pub fn observe(&mut self, now: u64, v: u32) -> bool {
+        if !self.seen {
+            self.seen = true;
+            self.last = v;
+            self.distinct[0] = v;
+            self.n = 1;
+            return false;
+        }
         if self.dropped || v == self.last {
             return false;
         }
@@ -178,6 +230,11 @@ pub(crate) fn change_line(t_ms: u64, changes: &[Changed]) -> Option<String> {
     Some(line)
 }
 
+/// The CSV row of one change: `t_ms,region,offset_hex,old_hex,new_hex,vehicle_hex`.
+pub(crate) fn change_row(t_ms: u64, c: &Changed, veh: u64) -> String {
+    format!("{t_ms},{},{:#x},{:#x},{:#x},{veh:#x}", c.region, c.off, c.old, c.new)
+}
+
 /// At most [`LINES_PER_SECOND`] lines in any one-second window; counts what it refuses.
 #[derive(Debug, Default)]
 pub(crate) struct LineLimit {
@@ -205,12 +262,57 @@ impl LineLimit {
     }
 }
 
+/// The data file's writer: rows up to `cap` bytes, then nothing more (told once); flushed when due.
+#[derive(Debug)]
+pub(crate) struct Csv<W: Write> {
+    w: W,
+    written: u64,
+    cap: u64,
+    full: bool,
+    last_flush: u64,
+}
+
+impl<W: Write> Csv<W> {
+    pub fn new(w: W, cap: u64) -> Self {
+        Csv { w, written: 0, cap, full: false, last_flush: 0 }
+    }
+
+    /// Appends `row` and a newline. The row that would pass the cap is not written: the file is closed for rows
+    /// and the line to log is returned, once. A write error closes it too.
+    pub fn row(&mut self, row: &str) -> Option<String> {
+        let _ = (row, self.written, self.cap, self.full);
+        todo!()
+    }
+
+    /// Flushes when [`FLUSH_MS`] passed since the last flush.
+    pub fn flush_due(&mut self, now: u64) {
+        if now.saturating_sub(self.last_flush) >= FLUSH_MS {
+            self.flush(now);
+        }
+    }
+
+    pub fn flush(&mut self, now: u64) {
+        self.last_flush = now;
+        let _ = self.w.flush();
+    }
+
+    #[cfg(test)]
+    pub fn full(&self) -> bool {
+        self.full
+    }
+
+    #[cfg(test)]
+    fn get_ref(&self) -> &W {
+        &self.w
+    }
+}
+
 /// The words of one region at one base.
 #[derive(Debug)]
 struct Track {
     region: Region,
     base: u64,
-    /// One per 4 bytes, from the first successful read (empty before).
+    /// One per 4 bytes, from the first read (empty before).
     words: Vec<Word>,
 }
 
@@ -222,24 +324,29 @@ pub(crate) struct AutoScan {
     armed_at: u64,
     last_summary: u64,
     tracks: Vec<Track>,
-    /// The regions last told, and whether any was.
+    /// The regions last told, and whether any was; a new set waiting to hold [`STABLE_POLLS`] polls.
     told: Vec<(Region, u64)>,
     told_any: bool,
+    pending: Option<(Vec<(Region, u64)>, u32)>,
     /// Regions whose failed read was told.
     unreadable: Vec<Region>,
+    /// CSV rows not taken yet.
+    rows: Vec<String>,
 }
 
 impl AutoScan {
-    /// One poll at `now` (ms): `veh`/`handle` the car the player drives (0: none), `snaps` its regions as read.
-    /// Returns the lines to log, already through `limit`.
+    /// One poll at `now` (ms, the log's clock): `veh`/`handle` the car the player drives (0: none), `snaps` its
+    /// regions as read. Returns the lines to log, already through `limit`; the CSV rows wait in [`Self::take_rows`].
     pub fn poll(&mut self, now: u64, veh: u64, handle: u32, snaps: &[Snap], limit: &mut LineLimit) -> Vec<String> {
         let mut lines = Vec::new();
         if (veh, handle) != (self.veh, self.handle) {
             // The driver left this car (or took another): its summary, then a fresh scan.
             if self.veh != 0 {
                 lines.extend(self.summary(now, limit.take_dropped()));
+                self.rows.push(format!("#disarm,{now},{:#x}", self.veh));
             }
-            *self = AutoScan { veh, handle, armed_at: now, last_summary: now, ..AutoScan::default() };
+            let rows = std::mem::take(&mut self.rows);
+            *self = AutoScan { veh, handle, armed_at: now, last_summary: now, rows, ..AutoScan::default() };
         }
         if veh != 0 {
             self.observe(now, snaps, &mut lines);
@@ -251,20 +358,54 @@ impl AutoScan {
         lines.into_iter().filter(|_| limit.allow(now)).collect()
     }
 
-    /// One poll's regions: the regions line when their bases changed, a failed read told once per region, then
-    /// the change line.
-    fn observe(&mut self, now: u64, snaps: &[Snap], lines: &mut Vec<String>) {
+    /// The CSV rows since the last call.
+    pub fn take_rows(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.rows)
+    }
+
+    /// Whether a car is being scanned.
+    pub fn armed(&self) -> bool {
+        self.veh != 0
+    }
+
+    /// The regions line: at once when armed, then only for a new set of bases held [`STABLE_POLLS`] polls.
+    fn regions(&mut self, now: u64, snaps: &[Snap], lines: &mut Vec<String>) {
         let bases: Vec<(Region, u64)> = snaps.iter().map(|s| (s.region, s.base)).collect();
-        if !self.told_any || bases != self.told {
-            let list: Vec<String> = bases.iter().map(|(r, b)| format!("{r}={b:#x}")).collect();
-            lines.push(if self.told_any {
-                format!("autodrive-scan: regions now (vehicle {:#x}): {}", self.veh, list.join(" "))
-            } else {
-                format!("autodrive-scan: armed for vehicle {:#x} handle {:#x}: {}", self.veh, self.handle, list.join(" "))
-            });
-            self.told_any = true;
-            self.told = bases;
+        let first = !self.told_any;
+        if !first {
+            if bases == self.told {
+                self.pending = None;
+                return;
+            }
+            let held = match &mut self.pending {
+                Some((p, n)) if *p == bases => {
+                    *n += 1;
+                    *n
+                }
+                _ => {
+                    self.pending = Some((bases.clone(), 1));
+                    1
+                }
+            };
+            if held < STABLE_POLLS {
+                return;
+            }
+            self.pending = None;
         }
+        let list: Vec<String> = bases.iter().map(|(r, b)| format!("{r}={b:#x}")).collect();
+        lines.push(if first {
+            format!("autodrive-scan: armed for vehicle {:#x} handle {:#x}: {}", self.veh, self.handle, list.join(" "))
+        } else {
+            format!("autodrive-scan: regions now (vehicle {:#x}): {}", self.veh, list.join(" "))
+        });
+        self.rows.push(format!("#{},{now},{:#x},{}", if first { "arm" } else { "regions" }, self.veh, list.join(",")));
+        self.told_any = true;
+        self.told = bases;
+    }
+
+    /// One poll's regions: the regions line, a failed read told once per region, then the change line.
+    fn observe(&mut self, now: u64, snaps: &[Snap], lines: &mut Vec<String>) {
+        self.regions(now, snaps, lines);
         let mut changed = Vec::new();
         for s in snaps {
             let i = match self.tracks.iter().position(|t| t.region == s.region) {
@@ -291,25 +432,41 @@ impl AutoScan {
                 }
                 continue;
             };
-            let track = &mut self.tracks[i];
-            let words = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
-            if track.words.is_empty() {
-                track.words = words.map(Word::new).collect();
-                continue;
+            if !s.holes.is_empty() && !self.unreadable.contains(&s.region) {
+                self.unreadable.push(s.region);
+                let bytes_out: usize = s.holes.iter().map(|(a, b)| b - a).sum();
+                lines.push(format!(
+                    "autodrive-scan: {} at {:#x}: {bytes_out:#x} of {:#x} bytes unreadable, read page by page (their \
+                     words skipped while unreadable; told once per vehicle)",
+                    s.region,
+                    s.base,
+                    bytes.len()
+                ));
             }
-            for (k, v) in words.enumerate() {
+            let track = &mut self.tracks[i];
+            if track.words.is_empty() {
+                track.words = vec![Word::unseen(); bytes.len() / 4];
+            }
+            for (k, c) in bytes.chunks_exact(4).enumerate() {
                 let Some(w) = track.words.get_mut(k) else { break };
+                if s.in_hole(k * 4) {
+                    continue;
+                }
+                let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                 let old = w.last;
                 if w.observe(now, v) {
-                    changed.push(Changed { region: s.region, off: k as u32 * 4, old, new: v, total: w.changes() });
+                    let c = Changed { region: s.region, off: k as u32 * 4, old, new: v, total: w.changes() };
+                    self.rows.push(change_row(now, &c, self.veh));
+                    changed.push(c);
                 }
             }
         }
         lines.extend(change_line(now.saturating_sub(self.armed_at), &changed));
     }
 
-    /// The summary of the words with 2..=16 changes, fewest first, at most [`SUMMARY_MAX`] over at most
-    /// [`SUMMARY_LINES`] lines; `dropped` lines refused by the rate limit since the last one.
+    /// The summary of the words with 2..=64 changes, fewest first, at most [`SUMMARY_MAX`] over at most
+    /// [`SUMMARY_LINES`] lines, each with its first [`SUMMARY_HISTORY`] changes; `dropped` lines refused by the
+    /// rate limit since the last one.
     pub fn summary(&self, now: u64, dropped: u64) -> Vec<String> {
         let mut picks: Vec<(u32, Region, u32, &Word)> = self
             .tracks
@@ -332,11 +489,15 @@ impl AutoScan {
         let entries: Vec<String> = picks
             .iter()
             .map(|(n, r, off, w)| {
-                let hist: Vec<String> = w
+                let mut hist: Vec<String> = w
                     .history()
                     .iter()
+                    .take(SUMMARY_HISTORY)
                     .map(|&(t, o, v)| format!("{} {}→{}", secs(t.saturating_sub(self.armed_at)), val(o), val(v)))
                     .collect();
+                if w.history().len() > SUMMARY_HISTORY {
+                    hist.push(format!("(+{} more)", w.history().len() - SUMMARY_HISTORY));
+                }
                 format!("{r}+{off:#x}: {n} changes [{}]", hist.join(", "))
             })
             .collect();
@@ -365,11 +526,22 @@ impl AutoScan {
     }
 }
 
-/// The regions of the car `veh` (ECS `handle`) and of the player ped `player`, each read in one guarded read: V,
-/// P, C0C, and the first [`MAX_ENTRIES`] entries of C0C's processor list. A region whose pointer cannot be found
-/// is left out; one whose read fails has no bytes.
+/// `len` bytes at `at` in one read; if that fails, again in pieces that never cross a [`PAGE`] boundary, the
+/// unreadable ones left as zeros and listed as `[start, end)` holes (adjacent ones merged). `None` when nothing
+/// could be read.
+pub(crate) fn read_paged(read: Read, at: u64, len: usize) -> (Option<Vec<u8>>, Vec<(usize, usize)>) {
+    let _ = (read, at, len, PAGE);
+    todo!()
+}
+
+/// The regions of the car `veh` (ECS `handle`) and of the player ped `player`, each read by [`read_paged`]: V, P,
+/// C0C, and the first [`MAX_ENTRIES`] entries of C0C's processor list. A region whose pointer cannot be found is
+/// left out.
 pub(crate) fn read_regions(m: &Mem, base: u64, veh: u64, handle: u32, player: Option<u64>) -> Vec<Snap> {
-    let read = |region, at: u64, len: usize| Snap { region, base: at, bytes: (m.0)(at, len).filter(|b| b.len() == len) };
+    let read = |region, at: u64, len: usize| {
+        let (bytes, holes) = read_paged(m.0, at, len);
+        Snap { region, base: at, bytes, holes }
+    };
     let mut out = vec![read(Region::V, veh, V_LEN)];
     if let Some(p) = player.filter(|&p| ptr_ok(p)) {
         out.push(read(Region::P, p, P_LEN));
@@ -389,6 +561,66 @@ pub(crate) fn read_regions(m: &Mem, base: u64, veh: u64, handle: u32, player: Op
     out
 }
 
+// ---- The data file (shared with the research line's `#cmd` rows) -------------------------------------------------
+
+type CsvFile = Csv<std::io::BufWriter<std::fs::File>>;
+
+static CSV: std::sync::Mutex<Option<CsvFile>> = std::sync::Mutex::new(None);
+/// The file was tried (created, or its creation failed and was told): never tried again this session.
+static CSV_TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Appends rows to the data file, created (truncated) next to the log on the first row of this session. Nothing
+/// before the log exists, after the cap, or if the file cannot be created (told once).
+pub(crate) fn csv_rows(rows: &[String]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if rows.is_empty() {
+        return;
+    }
+    let mut g = CSV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if g.is_none() {
+        let Some(dir) = wheel_core::log::dir() else { return };
+        if CSV_TRIED.swap(true, Relaxed) {
+            return;
+        }
+        let path = dir.join(CSV_NAME);
+        match std::fs::File::create(&path) {
+            Ok(f) => {
+                let mut c = Csv::new(std::io::BufWriter::with_capacity(64 * 1024, f), CSV_CAP);
+                let _ = c.row(CSV_HEADER);
+                *g = Some(c);
+                wheel_core::log::line(format!(
+                    "autodrive-scan: every change of a kept word written to {} (times on the log's clock, ms; \
+                     flushed every second; capped at {} MiB)",
+                    path.display(),
+                    CSV_CAP >> 20
+                ));
+            }
+            Err(e) => {
+                wheel_core::log::line(format!("autodrive-scan: {} not created ({e}): no data file", path.display()));
+                return;
+            }
+        }
+    }
+    let Some(c) = g.as_mut() else { return };
+    for r in rows {
+        if let Some(line) = c.row(r) {
+            wheel_core::log::line(line);
+        }
+    }
+}
+
+/// Flushes the data file: when due, or now (`force`).
+pub(crate) fn csv_flush(now: u64, force: bool) {
+    let mut g = CSV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(c) = g.as_mut() {
+        if force {
+            c.flush(now);
+        } else {
+            c.flush_due(now);
+        }
+    }
+}
+
 /// Starts the scan thread (it idles while research is off).
 #[cfg(windows)]
 pub(crate) fn start(base: usize) {
@@ -400,25 +632,31 @@ pub(crate) fn start(base: usize) {
 
 #[cfg(windows)]
 fn run(base: u64) {
-    use crate::player::{game_in_play, local_player, ms, read_guarded, wheel_vehicle_and_handle};
+    use crate::player::{game_in_play, local_player, read_guarded, wheel_vehicle_and_handle};
     use std::time::{Duration, Instant};
     let mut scan = AutoScan::default();
     let mut limit = LineLimit::default();
     let mut next = Instant::now();
     loop {
-        next += Duration::from_millis(POLL_MS);
-        let now = Instant::now();
-        if next > now {
-            std::thread::sleep(next - now);
+        let on = crate::research::on();
+        next += Duration::from_millis(if on { POLL_MS } else { IDLE_MS });
+        let wake = Instant::now();
+        if next > wake {
+            std::thread::sleep(next - wake);
         } else {
-            next = now;
+            next = wake;
         }
+        let now = wheel_core::log::ms();
         if !crate::research::on() {
+            if scan.armed() {
+                csv_flush(now, true);
+            }
             scan = AutoScan::default();
             continue;
         }
-        // Paused or in the frontend: the scan waits (its state kept).
+        // Paused or in the frontend: the scan waits (its state kept); rows already taken are flushed when due.
         if !game_in_play() {
+            csv_flush(now, false);
             continue;
         }
         let (veh, handle) = wheel_vehicle_and_handle();
@@ -428,9 +666,13 @@ fn run(base: u64) {
         } else {
             Vec::new()
         };
-        for line in scan.poll(ms(), veh, handle, &snaps, &mut limit) {
+        let was_armed = scan.armed();
+        for line in scan.poll(now, veh, handle, &snaps, &mut limit) {
             wheel_core::log::line(line);
         }
+        csv_rows(&scan.take_rows());
+        // Disarmed (out of the car): everything on disk now; else once a second.
+        csv_flush(now, was_armed && !scan.armed());
     }
 }
 
@@ -440,34 +682,42 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn a_word_keeps_up_to_four_values_and_drops_at_the_fifth() {
+    fn a_word_keeps_up_to_16_values_and_drops_at_the_17th() {
         let mut w = Word::new(0);
         assert!(!w.observe(0, 0), "the same value is no change");
-        assert!(w.observe(100, 1));
-        assert!(w.observe(200, 2));
-        assert!(w.observe(300, 0), "a value seen before is a change, not a new value");
-        assert!(w.observe(400, 3));
-        assert_eq!(w.changes(), 4);
+        for v in 1..MAX_DISTINCT as u32 {
+            assert!(w.observe(u64::from(v) * 100, v), "value {v}");
+        }
+        assert!(w.observe(2000, 0), "a value seen before is a change, not a new value");
+        assert_eq!(w.changes(), MAX_DISTINCT as u32);
         assert!(w.alive());
-        assert!(!w.observe(500, 4), "a 5th distinct value drops the word");
+        assert!(!w.observe(2100, MAX_DISTINCT as u32), "a 17th distinct value drops the word");
         assert!(!w.alive());
-        assert!(!w.observe(600, 0), "dropped for good");
+        assert!(!w.observe(2200, 0), "dropped for good");
         assert!(w.history().is_empty(), "a dropped word frees its history");
     }
 
     #[test]
-    fn a_word_is_dropped_past_16_changes_and_its_history_holds_16() {
+    fn a_word_is_dropped_past_64_changes_and_its_history_holds_64() {
         let mut w = Word::new(0);
-        for k in 1..=16u64 {
+        for k in 1..=64u64 {
             assert!(w.observe(k * 100, (k % 2) as u32), "change {k}");
         }
         assert!(w.alive());
-        assert_eq!(w.changes(), 16);
+        assert_eq!(w.changes(), MAX_CHANGES);
         assert_eq!(w.history().len(), HISTORY);
         assert_eq!(w.history()[0], (100, 0, 1));
-        assert_eq!(w.history()[15], (1600, 1, 0));
-        assert!(!w.observe(1700, 1), "the 17th change drops it");
+        assert_eq!(w.history()[63], (6400, 1, 0));
+        assert!(!w.observe(6500, 1), "the 65th change drops it");
         assert!(!w.alive());
+    }
+
+    #[test]
+    fn an_unseen_word_takes_its_first_reading_without_a_change() {
+        let mut w = Word::unseen();
+        assert!(!w.observe(100, 7));
+        assert!(w.observe(200, 8));
+        assert_eq!(w.history(), &[(200, 7, 8)]);
     }
 
     fn ch(region: Region, off: u32, old: u32, new: u32, total: u32) -> Changed {
@@ -507,7 +757,7 @@ mod tests {
     }
 
     fn snap(region: Region, base: u64, words: &[u32]) -> Snap {
-        Snap { region, base, bytes: Some(le(words)) }
+        Snap { region, base, bytes: Some(le(words)), holes: Vec::new() }
     }
 
     fn quiet() -> LineLimit {
@@ -534,13 +784,69 @@ mod tests {
     }
 
     #[test]
+    fn the_csv_gets_the_arm_every_change_and_the_disarm() {
+        let mut s = AutoScan::default();
+        let v = 0x4000_0000;
+        poll(&mut s, 1000, v, &[snap(Region::V, v, &[0, 0]), snap(Region::L(3), 0x6000_0000, &[0x1_0000])]);
+        assert_eq!(s.take_rows(), vec!["#arm,1000,0x40000000,V=0x40000000,L3=0x60000000".to_string()]);
+        // No change: no row; then 3 changes: one log line, a row each.
+        poll(&mut s, 1100, v, &[snap(Region::V, v, &[0, 0]), snap(Region::L(3), 0x6000_0000, &[0x1_0000])]);
+        assert!(s.take_rows().is_empty());
+        let lines = poll(&mut s, 1200, v, &[
+            snap(Region::V, v, &[1, 2]),
+            snap(Region::L(3), 0x6000_0000, &[0xdead_beef]),
+        ]);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(s.take_rows(), vec![
+            "1200,V,0x0,0x0,0x1,0x40000000".to_string(),
+            "1200,V,0x4,0x0,0x2,0x40000000".to_string(),
+            "1200,L3,0x0,0x10000,0xdeadbeef,0x40000000".to_string(),
+        ]);
+        poll(&mut s, 1300, 0, &[]);
+        assert_eq!(s.take_rows(), vec!["#disarm,1300,0x40000000".to_string()]);
+        assert!(s.take_rows().is_empty());
+    }
+
+    #[test]
+    fn the_csv_has_changes_the_rate_limit_hides_from_the_log() {
+        let mut s = AutoScan::default();
+        let mut l = LineLimit::default();
+        let v = 0x4000_0000;
+        let mut rows = 0;
+        for k in 0..10u64 {
+            s.poll(k * 100, v, 1, &[snap(Region::V, v, &[(k % 2) as u32])], &mut l);
+            rows += s.take_rows().len();
+        }
+        assert_eq!(rows, 1 + 9, "the arm row and all 9 changes");
+        assert_eq!(l.take_dropped(), 4);
+    }
+
+    #[test]
     fn a_failed_read_skips_the_region_for_that_poll_only() {
         let mut s = AutoScan::default();
         let v = 0x4000_0000;
         poll(&mut s, 0, v, &[snap(Region::V, v, &[0])]);
-        let lines = poll(&mut s, 100, v, &[Snap { region: Region::V, base: v, bytes: None }]);
+        let lines = poll(&mut s, 100, v, &[Snap { region: Region::V, base: v, bytes: None, holes: Vec::new() }]);
         assert!(lines.iter().all(|l| !l.contains('→')), "{lines:?}");
         assert_eq!(poll(&mut s, 200, v, &[snap(Region::V, v, &[2])]), vec!["autodrive-scan: t=0.2s: V+0x0 0→2".to_string()]);
+    }
+
+    #[test]
+    fn words_on_an_unreadable_page_are_skipped_until_it_reads() {
+        let mut s = AutoScan::default();
+        let v = 0x4000_0000;
+        // Words 0..4; bytes [8, 16) unreadable at the first read: words 2 and 3 not seen yet.
+        let holed = |words: &[u32]| Snap { region: Region::V, base: v, bytes: Some(le(words)), holes: vec![(8, 16)] };
+        let lines = poll(&mut s, 0, v, &[holed(&[1, 1, 0, 0])]);
+        assert!(lines.iter().any(|l| l.contains("0x8 of 0x10 bytes unreadable")), "{lines:?}");
+        // Still a hole: the zeros there are not values.
+        assert_eq!(poll(&mut s, 100, v, &[holed(&[1, 2, 0, 0])]), vec!["autodrive-scan: t=0.1s: V+0x4 1→2".to_string()]);
+        // Readable now: words 2 and 3 take their first values without a change.
+        assert!(poll(&mut s, 200, v, &[snap(Region::V, v, &[1, 2, 5, 6])]).is_empty());
+        assert_eq!(poll(&mut s, 300, v, &[holed(&[1, 2, 0, 0])]), Vec::<String>::new(), "a hole again: skipped");
+        assert_eq!(poll(&mut s, 400, v, &[snap(Region::V, v, &[1, 2, 5, 7])]), vec![
+            "autodrive-scan: t=0.4s: V+0xc 6→7".to_string()
+        ]);
     }
 
     #[test]
@@ -556,41 +862,62 @@ mod tests {
         assert!(lines[0].contains("V+0x0: 2 changes [0.1s 0→1, 0.2s 1→0]"), "{lines:?}");
         assert!(lines[1].starts_with("autodrive-scan: armed for vehicle 0x41000000"), "{lines:?}");
         assert_eq!(s.counts(), (2, 2));
+        let rows = s.take_rows();
+        assert!(rows.contains(&"#disarm,300,0x40000000".to_string()), "{rows:?}");
+        assert_eq!(rows.last().map(String::as_str), Some("#arm,300,0x41000000,V=0x41000000"), "{rows:?}");
         let lines = poll(&mut s, 400, b, &[snap(Region::V, b, &[5, 6])]);
         assert_eq!(lines, vec!["autodrive-scan: t=0.1s: V+0x4 5→6".to_string()], "times count from the new arm");
         // Out of the car: its summary (nothing changed twice), then nothing more.
         let lines = poll(&mut s, 500, 0, &[]);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].starts_with("autodrive-scan: summary (vehicle 0x41000000"), "{lines:?}");
-        assert!(lines[0].contains("no word changed 2..16 times"), "{lines:?}");
+        assert!(lines[0].contains("no word changed 2..64 times"), "{lines:?}");
         assert!(poll(&mut s, 600, 0, &[]).is_empty());
         assert_eq!(s.counts(), (0, 0));
     }
 
     #[test]
-    fn a_region_at_a_new_base_starts_over() {
+    fn a_region_at_a_new_base_starts_over_and_is_told_once_it_holds_3_polls() {
         let mut s = AutoScan::default();
         let v = 0x4000_0000;
-        poll(&mut s, 0, v, &[snap(Region::V, v, &[0]), snap(Region::L(0), 0x6000_0000, &[1])]);
-        let lines = poll(&mut s, 100, v, &[snap(Region::V, v, &[0]), snap(Region::L(0), 0x6100_0000, &[2])]);
-        assert!(lines.iter().all(|l| !l.contains('→')), "a new object is not a change: {lines:?}");
-        assert!(lines.iter().any(|l| l.contains("L0=0x61000000")), "the new base is told: {lines:?}");
-        assert_eq!(poll(&mut s, 200, v, &[snap(Region::V, v, &[0]), snap(Region::L(0), 0x6100_0000, &[3])]), vec![
-            "autodrive-scan: t=0.2s: L0+0x0 2→3".to_string()
-        ]);
+        let at = |base: u64, w: u32| [snap(Region::V, v, &[0]), snap(Region::L(0), base, &[w])];
+        poll(&mut s, 0, v, &at(0x6000_0000, 1));
+        s.take_rows();
+        let lines = poll(&mut s, 100, v, &at(0x6100_0000, 2));
+        assert!(lines.is_empty(), "a new object is not a change, and not told yet: {lines:?}");
+        assert_eq!(poll(&mut s, 200, v, &at(0x6100_0000, 3)), vec!["autodrive-scan: t=0.2s: L0+0x0 2→3".to_string()]);
+        let lines = poll(&mut s, 300, v, &at(0x6100_0000, 3));
+        assert_eq!(lines, vec!["autodrive-scan: regions now (vehicle 0x40000000): V=0x40000000 L0=0x61000000".to_string()]);
+        assert_eq!(s.take_rows().last().map(String::as_str), Some("#regions,300,0x40000000,V=0x40000000,L0=0x61000000"));
+        assert!(poll(&mut s, 400, v, &at(0x6100_0000, 3)).is_empty());
     }
 
     #[test]
-    fn the_summary_shows_2_to_16_changes_fewest_first_over_at_most_6_lines() {
+    fn a_ped_missing_for_two_polls_is_not_told() {
         let mut s = AutoScan::default();
         let v = 0x4000_0000;
-        // Word k changes min(k, 17) times (k = 0..40): word 0 never, word 1 once, words 17 and up 17 times.
-        let n = 40usize;
-        let mut words = vec![0u32; n];
+        let both = [snap(Region::V, v, &[0]), snap(Region::P, 0x5000_0000, &[0])];
+        let no_p = [snap(Region::V, v, &[0])];
+        poll(&mut s, 0, v, &both);
+        assert!(poll(&mut s, 100, v, &no_p).is_empty());
+        assert!(poll(&mut s, 200, v, &no_p).is_empty());
+        assert!(poll(&mut s, 300, v, &both).is_empty());
+        assert!(poll(&mut s, 400, v, &no_p).is_empty(), "the count starts over");
+        assert!(poll(&mut s, 500, v, &no_p).is_empty());
+        assert_eq!(poll(&mut s, 600, v, &no_p).len(), 1, "3 polls in a row: told");
+    }
+
+    #[test]
+    fn the_summary_shows_2_to_64_changes_fewest_first_over_at_most_6_lines() {
+        let mut s = AutoScan::default();
+        let v = 0x4000_0000;
+        // Word k changes target[k] times.
+        let target = [0u32, 1, 2, 3, 20, MAX_CHANGES, MAX_CHANGES + 1];
+        let mut words = vec![0u32; target.len()];
         poll(&mut s, 0, v, &[snap(Region::V, v, &words)]);
-        for step in 1..=17u32 {
+        for step in 1..=MAX_CHANGES + 1 {
             for (k, w) in words.iter_mut().enumerate() {
-                if (k as u32) >= step {
+                if target[k] >= step {
                     *w = step % 2;
                 }
             }
@@ -599,15 +926,16 @@ mod tests {
         let lines = s.summary(20_000, 3);
         assert!(!lines.is_empty() && lines.len() <= SUMMARY_LINES, "{lines:?}");
         let all = lines.join("\n");
-        assert_eq!(all.matches(" changes [").count(), 15, "words 2..=16 only: {all}");
+        assert_eq!(all.matches(" changes [").count(), 4, "words with 2..=64 changes only: {all}");
         assert!(lines[0].starts_with("autodrive-scan: summary (vehicle 0x40000000"), "{all}");
-        assert!(lines[0].contains("V+0x8: 2 changes [0.1s 0→1, 0.2s 1→0]"), "fewest first: {all}");
+        assert!(all.contains("V+0x8: 2 changes [0.1s 0→1, 0.2s 1→0]"), "{all}");
         assert!(!all.contains("V+0x4:"), "one change is not shown: {all}");
-        assert!(all.contains("V+0x40: 16 changes"), "{all}");
-        assert!(!all.contains("V+0x44:"), "17 changes: dropped: {all}");
+        assert!(all.contains("V+0x14: 64 changes"), "{all}");
+        assert!(all.contains("(+48 more)]"), "16 changes shown per word: {all}");
+        assert!(!all.contains("V+0x18:"), "65 changes: dropped: {all}");
         assert!(all.ends_with("[3 line(s) dropped by the rate limit]"), "{all}");
         let at = |needle: &str| all.find(needle).unwrap();
-        assert!(at("V+0x8:") < at("V+0xc:") && at("V+0xc:") < at("V+0x40:"));
+        assert!(at("V+0x8:") < at("V+0xc:") && at("V+0xc:") < at("V+0x10:") && at("V+0x10:") < at("V+0x14:"));
     }
 
     #[test]
@@ -648,6 +976,49 @@ mod tests {
         assert_eq!(l.take_dropped(), 4);
     }
 
+    #[test]
+    fn the_csv_stops_at_its_cap_and_says_so_once() {
+        let mut c = Csv::new(Vec::new(), 30);
+        assert_eq!(c.row("0123456789"), None);
+        assert_eq!(c.row("0123456789"), None);
+        let told = c.row("0123456789").expect("the cap is told");
+        assert!(told.contains("gta6_wheel-autodrive.csv reached its 0 MiB cap"), "{told}");
+        assert!(c.full());
+        assert_eq!(c.row("x"), None, "told once, nothing more written");
+        assert_eq!(c.get_ref().as_slice(), b"0123456789\n0123456789\n");
+    }
+
+    /// A writer that counts its flushes.
+    #[derive(Default)]
+    struct Flushes(Vec<u8>, u32);
+
+    impl Write for Flushes {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.1 += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_csv_is_flushed_once_a_second_or_when_forced() {
+        let mut c = Csv::new(Flushes::default(), CSV_CAP);
+        c.row("a");
+        c.flush_due(999);
+        assert_eq!(c.get_ref().1, 0);
+        c.flush_due(1000);
+        c.flush_due(1500);
+        assert_eq!(c.get_ref().1, 1);
+        c.flush(1600);
+        c.flush_due(2500);
+        assert_eq!(c.get_ref().1, 2, "a forced flush restarts the second");
+        c.flush_due(2600);
+        assert_eq!(c.get_ref().1, 3);
+    }
+
     /// Sparse fake memory: any byte not written is unreadable.
     #[derive(Default)]
     struct Fake(BTreeMap<u64, u8>);
@@ -670,17 +1041,49 @@ mod tests {
     }
 
     #[test]
-    fn regions_are_read_whole_and_unreadable_ones_have_no_bytes() {
+    fn a_failed_whole_read_is_retried_page_by_page() {
+        let mut f = Fake::default();
+        // Not page-aligned: pieces [0, 0x800) [0x800, 0x1800) [0x1800, 0x2800) [0x2800, 0x3800) [0x3800, 0x4000).
+        let at = 0x4000_0800u64;
+        f.put(at, &vec![0xaa; V_LEN]);
+        for i in 0..0x1000u64 {
+            f.0.remove(&(0x4000_2000 + i)); // the page 0x40002000: piece [0x1800, 0x2800)
+        }
+        let reader = |a: u64, len: usize| f.read(a, len);
+        let (bytes, holes) = read_paged(&reader, at, V_LEN);
+        let bytes = bytes.expect("most pages read");
+        assert_eq!(holes, vec![(0x1800, 0x2800)]);
+        assert!(bytes[..0x1800].iter().all(|&b| b == 0xaa) && bytes[0x2800..].iter().all(|&b| b == 0xaa));
+        assert!(bytes[0x1800..0x2800].iter().all(|&b| b == 0));
+        // Two bad pages in a row merge; nothing readable: no bytes.
+        for i in 0..0x1000u64 {
+            f.0.remove(&(0x4000_3000 + i));
+        }
+        let reader = |a: u64, len: usize| f.read(a, len);
+        assert_eq!(read_paged(&reader, at, V_LEN).1, vec![(0x1800, 0x3800)]);
+        let empty = Fake::default();
+        let reader = |a: u64, len: usize| empty.read(a, len);
+        assert_eq!(read_paged(&reader, at, V_LEN), (None, Vec::new()));
+        // A whole read that works is one read, no holes.
+        let ok = Fake(BTreeMap::from_iter((0..0x10u64).map(|i| (0x5000_0000 + i, 1u8))));
+        let reader = |a: u64, len: usize| ok.read(a, len);
+        assert_eq!(read_paged(&reader, 0x5000_0000, 0x10), (Some(vec![1; 0x10]), Vec::new()));
+    }
+
+    #[test]
+    fn regions_are_read_and_a_short_one_keeps_its_readable_pages() {
         // No component tables: V and P only.
         let mut f = Fake::default();
         let (v, p) = (0x4000_0000u64, 0x5000_0000u64);
         f.put(v, &vec![0xaa; V_LEN]);
-        f.put(p, &vec![0xbb; P_LEN - 1]); // one byte short: unreadable
+        f.put(p, &vec![0xbb; P_LEN - 1]); // its last page one byte short
         let read = |at, len| f.read(at, len);
         let snaps = read_regions(&Mem(&read), 0x1_4000_0000, v, 0x0004_0001, Some(p));
         assert_eq!(snaps.len(), 2, "{:?}", snaps.iter().map(|s| s.region).collect::<Vec<_>>());
         assert_eq!((snaps[0].region, snaps[0].base, snaps[0].bytes.as_ref().map(Vec::len)), (Region::V, v, Some(V_LEN)));
-        assert_eq!((snaps[1].region, snaps[1].base, snaps[1].bytes.is_none()), (Region::P, p, true));
+        assert!(snaps[0].holes.is_empty());
+        assert_eq!((snaps[1].region, snaps[1].base, snaps[1].bytes.as_ref().map(Vec::len)), (Region::P, p, Some(P_LEN)));
+        assert_eq!(snaps[1].holes, vec![(0x3000, 0x4000)]);
         // A bad player pointer: no P.
         let snaps = read_regions(&Mem(&read), 0x1_4000_0000, v, 0x0004_0001, Some(3));
         assert_eq!(snaps.iter().map(|s| s.region).collect::<Vec<_>>(), vec![Region::V]);

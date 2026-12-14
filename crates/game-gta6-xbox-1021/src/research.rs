@@ -58,6 +58,13 @@ pub(crate) fn cmd_text(word: u64) -> String {
     )
 }
 
+/// The CSV row `#cmd,t_ms,steer,gas,brake,desired,steer_game` (`t_ms` on the log's clock): the commanded inputs
+/// of a packed word (empty when nothing was sent) and the game's desired steering Y+0x1bc and steering Y+0x1b8
+/// (empty when unread).
+pub(crate) fn cmd_row(t_ms: u64, word: u64, desired: Option<f32>, steer: Option<f32>) -> String {
+    todo!()
+}
+
 /// In S: D (the per-model steering/handling block), the wheel count (i32) and list, steering and desired steering.
 pub(crate) const SIM_D: u64 = 0x48;
 const SIM_WHEEL_COUNT: u64 = 0x74;
@@ -480,6 +487,9 @@ impl Research {
             }
             vel.push_str(&format!(" wz={} rad/s", opt(w, 3)));
         }
+        // The same moment for the offline CSV (next to the log, on the log's clock).
+        let row = cmd_row(wheel_core::log::ms(), CMD.load(Relaxed), desired, steer);
+        crate::autodrive_scan::csv_rows(std::slice::from_ref(&row));
         out.push(format!(
             "research: steer={} desired={} {} lock*steer={} deg wheels(deg)=[{}] P+0xe4={} {vel} matrix={} km/h",
             opt(steer, 3),
@@ -572,6 +582,16 @@ mod tests {
         set_commanded(Some((-16384, 0, 0)));
         assert_eq!(cmd_text(CMD.load(Relaxed)), "cmd_steer=-0.500 cmd_gas=0.00 cmd_brake=0.00");
         set_commanded(None);
+    }
+
+    #[test]
+    fn the_cmd_csv_row_has_every_field_and_leaves_missing_ones_empty() {
+        assert_eq!(
+            cmd_row(1234, pack_cmd(Some((16384, 0, 255))), Some(0.25), Some(-0.125)),
+            "#cmd,1234,0.5000,1.000,0.000,0.2500,-0.1250"
+        );
+        assert_eq!(cmd_row(5, pack_cmd(None), None, Some(1.0)), "#cmd,5,,,,,1.0000");
+        assert_eq!(cmd_row(7, pack_cmd(Some((-32768, 128, 0))), None, None), "#cmd,7,-1.0000,0.000,0.502,,");
     }
 
     #[test]
