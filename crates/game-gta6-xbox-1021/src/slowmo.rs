@@ -7,7 +7,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Release};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Release};
 
 /// The time scale, RVAs in the title image's .data, each an f32 equal to 1.0 in normal play. Found by the research
 /// time-scale scan in run 12 (`timescale:` lines): this one was exactly 0.100 during the weapon-wheel slow motion
@@ -412,6 +412,21 @@ fn within(word: u64, now_ms: u64, ms: u64) -> bool {
 /// From the speed thread after each gate update.
 pub(crate) fn publish_gate(gate: &SlowGate) {
     GATE_STATE.store(gate_word(gate.state()), Release);
+    TIME_FACTOR.store(gate.factor().to_bits(), Release);
+}
+
+/// The game's time factor as the speed thread last saw it (f32 bits; 1.0 until then).
+static TIME_FACTOR: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+/// How fast game time runs against real time: 1.0, or the scale while in slow motion (what slows the jolts). The
+/// tyre vibrations run in game time with it. Cheap: from any thread.
+pub fn time_factor() -> f32 {
+    let f = f32::from_bits(TIME_FACTOR.load(Acquire));
+    if f.is_finite() && f > 0.0 {
+        f.min(1.0)
+    } else {
+        1.0
+    }
 }
 
 /// Whether the game is in slow motion now, or left it less than `ms` ago (as last seen by the speed thread). Cheap:

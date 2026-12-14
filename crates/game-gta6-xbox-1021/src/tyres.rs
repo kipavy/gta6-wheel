@@ -18,6 +18,8 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::Mutex;
 
+use wheel_core::tyre::{TyreFilter, TyreSample, TyreState, WheelRead, NAMES, WHEELS};
+
 use crate::player::{drivetrain_of, ptr_ok, Mem};
 
 /// In O: the wheel count (i32), the wheel list, the wheel-id → index map (22 u8 from +0xc8), a flag byte.
@@ -499,6 +501,161 @@ fn wheels_block(m: &Mem, o: u64, s: u64, wheels: &[u64]) -> Vec<String> {
     out
 }
 
+// ---- Phase 2 force feedback: the tyre signals, every poll while driving (research or not) -------------------------
+
+/// In W (research-run18.md): tyre integrity (f32, 1.0 intact, 0.0 burst), the off-road flag (u32 0/1), the material
+/// id (u16).
+const W_INTEGRITY: u64 = 0x12d0;
+const W_OFFROAD: u64 = 0x13c;
+const W_MATERIAL: u64 = 0x128;
+/// W+0x1190 bits 2 (rears) and 3 (fronts): the game's burnout state.
+pub(crate) const BURNOUT_BITS: u64 = 0xc;
+/// In S: the wheel count (i32), when O is not known (an electric car's link).
+const SIM_WHEEL_COUNT: u64 = 0x74;
+/// A gap longer than this (ms) between two readings restarts the filters.
+pub(crate) const FEEL_GAP_MS: u64 = 500;
+/// The runtime uses a state at most this old (ms).
+pub(crate) const FEEL_STALE_MS: u64 = 200;
+
+/// One wheel for the force feedback (guarded reads): `None` when its contact, load or velocities are unreadable or
+/// not numbers; the other fields default (intact, on road) when unreadable.
+pub(crate) fn read_wheel(m: &Mem, w: u64, y: u64, i: u64) -> Option<WheelRead> {
+    let finite = |v: Option<f32>| v.filter(|v| v.is_finite());
+    Some(WheelRead {
+        on: m.u8(y + Y_ON + i)? != 0,
+        load: finite(m.f32(w + W_LOAD))?,
+        vlat: finite(m.f32(w + W_VLAT))?,
+        vlong: finite(m.f32(w + W_VLONG))?,
+        slipk: finite(m.f32(w + W_SLIPK)).unwrap_or(0.0),
+        integrity: finite(m.f32(w + W_INTEGRITY)).unwrap_or(1.0),
+        offroad: m.u32(w + W_OFFROAD) == Some(1),
+        material: m.u16(w + W_MATERIAL).unwrap_or(0),
+        omega: finite(m.f32(w + W_OMEGA)).unwrap_or(0.0),
+        radius: finite(m.f32(w + W_RADIUS)).unwrap_or(0.0),
+    })
+}
+
+/// The tyre signals of the vehicle the wheel drives, filtered across polls; the bursts told once per wheel per
+/// vehicle.
+#[derive(Debug, Default)]
+pub(crate) struct Feel {
+    veh: u64,
+    handle: u32,
+    filter: TyreFilter,
+    last_ms: Option<u64>,
+    burst: [bool; WHEELS],
+}
+
+impl Feel {
+    /// One poll: `veh`/`handle` the vehicle the wheel drives (0: none), `o` its component 0x32 (0: unknown), `s` its
+    /// drivetrain sim (0: not walked this poll), at `now` ms. The state (None: nothing readable) and lines to log.
+    pub(crate) fn poll(&mut self, m: &Mem, veh: u64, handle: u32, o: u64, s: u64, now: u64) -> (Option<TyreState>, Vec<String>) {
+        if (veh, handle) != (self.veh, self.handle) {
+            *self = Feel { veh, handle, ..Feel::default() };
+        }
+        let mut lines = Vec::new();
+        if veh == 0 || !ptr_ok(s) {
+            self.last_ms = None;
+            return (None, lines);
+        }
+        let count = if ptr_ok(o) { m.u32(o + O_WHEEL_COUNT) } else { m.u32(s + SIM_WHEEL_COUNT) };
+        let Some(n) = count.filter(|n| (1..=MAX_WHEELS).contains(n)) else {
+            self.last_ms = None;
+            return (None, lines);
+        };
+        let y = s + SIM_Y;
+        let mut raw = TyreSample::default();
+        for (i, slot) in raw.wheels.iter_mut().enumerate().take(n as usize) {
+            let Some(w) = m.u64(s + SIM_WHEELS + 8 * i as u64).filter(|&p| ptr_ok(p)) else { continue };
+            *slot = read_wheel(m, w, y, i as u64);
+            if slot.is_some() && m.u64(w + W_F1190).is_some_and(|f| f & BURNOUT_BITS != 0) {
+                raw.burnout = true;
+            }
+        }
+        if raw.wheels.iter().all(Option::is_none) {
+            self.last_ms = None;
+            return (None, lines);
+        }
+        // A first reading, or one after a gap: the filters start over.
+        let dt_s = match self.last_ms {
+            Some(t) if now.saturating_sub(t) <= FEEL_GAP_MS => now.saturating_sub(t) as f32 / 1000.0,
+            _ => {
+                self.filter = TyreFilter::default();
+                0.0
+            }
+        };
+        self.last_ms = Some(now);
+        let st = self.filter.feed(&raw, dt_s);
+        for ((told, flat), name) in self.burst.iter_mut().zip(st.flats()).zip(NAMES) {
+            if flat && !*told {
+                *told = true;
+                lines.push(format!("tyre: {name} burst"));
+            }
+        }
+        (Some(st), lines)
+    }
+}
+
+/// The last state published: the vehicle, when (ms), the state.
+type Published = (u64, u32, u64, TyreState);
+static FEEL: Mutex<Option<Published>> = Mutex::new(None);
+/// The aligning torque the runtime last computed (share of full force, f32 bits; NaN: none), for the research line.
+static SAT: AtomicU32 = AtomicU32::new(0x7fc0_0000);
+
+/// From the poller after each poll (None: nothing for this vehicle now).
+pub(crate) fn publish_feel(veh: u64, handle: u32, now: u64, st: Option<TyreState>) {
+    let mut g = FEEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *g = st.map(|st| (veh, handle, now, st));
+}
+
+/// The published state if it is for `veh`/`handle` and at most [`FEEL_STALE_MS`] old at `now`.
+pub(crate) fn fresh(p: Option<Published>, veh: u64, handle: u32, now: u64) -> Option<TyreState> {
+    let (v, h, at, st) = p?;
+    (veh != 0 && (v, h) == (veh, handle) && now.saturating_sub(at) <= FEEL_STALE_MS).then_some(st)
+}
+
+/// The tyre state of the vehicle the wheel drives (filtered, at most 200 ms old); None on foot, as a passenger, in a
+/// car whose drivetrain is not walked, or while paused. Cheap: from any thread.
+pub fn tyre_state() -> Option<TyreState> {
+    let (veh, handle) = crate::player::wheel_vehicle_and_handle();
+    let p = *FEEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    fresh(p, veh, handle, crate::player::ms())
+}
+
+/// The runtime, every tick: the aligning torque it computed (share of full force; None: none), for the research
+/// line. One relaxed store.
+pub fn set_tyre_sat(sat: Option<f32>) {
+    SAT.store(sat.filter(|v| v.is_finite()).unwrap_or(f32::NAN).to_bits(), Relaxed);
+}
+
+/// `sat=+0.123 alpha_f=+1.2 alpha_r=-0.4 offroad=0 flats=-` for the research line (`?` while unknown; `offroad=1(0x15)`
+/// with the first off-road wheel's material, `flats=FL,RR`).
+pub(crate) fn feel_text(st: Option<&TyreState>, sat: Option<f32>) -> String {
+    let deg = |v: Option<f32>| v.map_or("?".to_owned(), |v| format!("{v:+.1}"));
+    let offroad = match st.map(TyreState::offroad) {
+        None => "?".to_owned(),
+        Some(None) => "0".to_owned(),
+        Some(Some(m)) => format!("1({m:#x})"),
+    };
+    let flats = match st.map(TyreState::flats) {
+        None => "?".to_owned(),
+        Some(f) if !f.contains(&true) => "-".to_owned(),
+        Some(f) => f.iter().zip(NAMES).filter(|(on, _)| **on).map(|(_, n)| n).collect::<Vec<_>>().join(","),
+    };
+    format!(
+        "sat={} alpha_f={} alpha_r={} offroad={offroad} flats={flats}",
+        sat.map_or("?".to_owned(), |v| format!("{v:+.3}")),
+        deg(st.and_then(|s| s.alpha_f_deg)),
+        deg(st.and_then(|s| s.alpha_r_deg))
+    )
+}
+
+/// [`feel_text`] for the vehicle the wheel drives now.
+pub(crate) fn research_feel_text() -> String {
+    let sat = Some(f32::from_bits(SAT.load(Relaxed))).filter(|v| v.is_finite());
+    feel_text(tyre_state().as_ref(), sat)
+}
+
 // ---- The tyre log and the step markers ---------------------------------------------------------------------------
 
 /// The tyre log's writer: lines up to `cap` bytes, then nothing more (told once).
@@ -949,6 +1106,85 @@ mod tests {
         assert_eq!(c.line("y"), None, "told once");
         assert_eq!(c.get_ref().as_slice(), b"12345\nabc\n");
         assert_eq!(FILE_CAP, 50 << 20);
+    }
+
+    #[test]
+    fn the_feel_reads_each_wheel_filters_and_tells_a_burst_once_per_wheel() {
+        let mut f = car();
+        for w in W {
+            f.put(w + W_INTEGRITY, &1.0f32.to_le_bytes());
+            f.put(w + W_VLONG, &20.0f32.to_le_bytes());
+            f.put(w + W_LOAD, &4000.0f32.to_le_bytes());
+            f.put(w + W_MATERIAL, &0xadu16.to_le_bytes());
+        }
+        f.put(W[0] + W_VLAT, &2.0f32.to_le_bytes());
+        f.put(S + SIM_Y + Y_ON, &[1, 1]);
+        let mut feel = Feel::default();
+        let poll = |f: &Fake, feel: &mut Feel, now| {
+            let read = |at, len| f.read(at, len);
+            feel.poll(&Mem(&read), 0x5000_0000, 0x0004_0007, O, S, now)
+        };
+        let (st, lines) = poll(&f, &mut feel, 0);
+        let st = st.unwrap_or_default();
+        assert!(lines.is_empty(), "{lines:?}");
+        // Two wheels: FL and FR; the others none.
+        assert!(st.wheels[0].is_some() && st.wheels[1].is_some() && st.wheels[2].is_none() && st.wheels[3].is_none());
+        assert_eq!(st.wheels[0].map(|w| (w.on, w.load, w.vlat, w.vlong, w.material)), Some((true, 4000.0, 2.0, 20.0, 0xad)));
+        // Load-weighted slip angle of the fronts: (atan2(2, 20) + 0) / 2.
+        let want = 2.0f32.atan2(20.0).to_degrees() / 2.0;
+        assert!((st.alpha_f_deg.unwrap_or(0.0) - want).abs() < 1e-3, "{st:?}");
+        assert!(!st.burnout && st.offroad().is_none() && st.flats() == [false; 4]);
+        // Off-road, the burnout bits, then a burst: told once.
+        f.put(W[1] + W_OFFROAD, &1u32.to_le_bytes());
+        f.put(W[1] + W_MATERIAL, &0x15u16.to_le_bytes());
+        f.put(W[0] + W_F1190, &0x8u64.to_le_bytes());
+        f.put(W[1] + W_INTEGRITY, &0.0f32.to_le_bytes());
+        let (st, lines) = poll(&f, &mut feel, 50);
+        let st = st.unwrap_or_default();
+        assert_eq!(st.offroad(), Some(0x15));
+        assert!(st.burnout);
+        assert_eq!(st.flats(), [false, true, false, false]);
+        assert_eq!(lines, ["tyre: FR burst"]);
+        assert!(poll(&f, &mut feel, 100).1.is_empty(), "once per wheel");
+        // The load low-passed (tau 0.15 s) once the filter runs.
+        f.put(W[0] + W_LOAD, &6000.0f32.to_le_bytes());
+        let l = poll(&f, &mut feel, 150).0.and_then(|s| s.wheels[0]).map_or(0.0, |w| w.load);
+        assert!(l > 4000.0 && l < 5000.0, "{l}");
+        // Another vehicle: told again; none, or no drivetrain: nothing.
+        let read = |at, len| f.read(at, len);
+        let (_, lines) = feel.poll(&Mem(&read), 0x6000_0000, 0x0004_0009, O, S, 200);
+        assert_eq!(lines, ["tyre: FR burst"]);
+        assert_eq!(feel.poll(&Mem(&read), 0, 0, O, S, 250), (None, vec![]));
+        assert_eq!(feel.poll(&Mem(&read), 0x6000_0000, 0x0004_0009, O, 0, 300), (None, vec![]));
+        // An unreadable velocity: that wheel is none.
+        let mut g = car();
+        g.0.retain(|&a, _| !(W[0] + W_VLAT..W[0] + W_VLAT + 4).contains(&a));
+        let read = |at, len| g.read(at, len);
+        let (st, _) = Feel::default().poll(&Mem(&read), 0x5000_0000, 0x0004_0007, O, S, 0);
+        assert!(st.is_some_and(|s| s.wheels[0].is_none() && s.wheels[1].is_some()));
+    }
+
+    #[test]
+    fn the_published_feel_is_used_for_its_vehicle_while_fresh() {
+        let st = TyreState { burnout: true, ..TyreState::default() };
+        let p = Some((0x5000_0000, 0x0004_0007, 1000, st));
+        assert_eq!(fresh(p, 0x5000_0000, 0x0004_0007, 1000), Some(st));
+        assert_eq!(fresh(p, 0x5000_0000, 0x0004_0007, 1000 + FEEL_STALE_MS), Some(st));
+        assert_eq!(fresh(p, 0x5000_0000, 0x0004_0007, 1001 + FEEL_STALE_MS), None, "stale");
+        assert_eq!(fresh(p, 0x5000_0000, 0x0004_0008, 1000), None, "another handle");
+        assert_eq!(fresh(p, 0, 0x0004_0007, 1000), None, "on foot");
+        assert_eq!(fresh(None, 0x5000_0000, 0x0004_0007, 1000), None);
+    }
+
+    #[test]
+    fn the_research_line_gets_the_tyre_feel() {
+        assert_eq!(feel_text(None, None), "sat=? alpha_f=? alpha_r=? offroad=? flats=?");
+        let mut st = TyreState { alpha_f_deg: Some(1.24), alpha_r_deg: Some(-0.36), ..TyreState::default() };
+        assert_eq!(feel_text(Some(&st), Some(0.1234)), "sat=+0.123 alpha_f=+1.2 alpha_r=-0.4 offroad=0 flats=-");
+        st.wheels[0] = Some(WheelRead { on: true, integrity: 0.0, ..WheelRead::default() });
+        st.wheels[3] = Some(WheelRead { on: true, integrity: 0.0, offroad: true, material: 0x15, ..WheelRead::default() });
+        st.alpha_r_deg = None;
+        assert_eq!(feel_text(Some(&st), Some(-0.05)), "sat=-0.050 alpha_f=+1.2 alpha_r=? offroad=1(0x15) flats=FL,RR");
     }
 
     #[test]

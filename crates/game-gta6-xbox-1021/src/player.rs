@@ -653,6 +653,7 @@ pub(crate) fn start(base: usize) {
         let mut mass = crate::vehicle::MassTrack::default();
         let mut research = crate::research::Research::default();
         let mut tyres = crate::tyres::Tyres::default();
+        let mut feel = crate::tyres::Feel::default();
         let mut direct = crate::steering::News::default();
         let mut autodrive = crate::autodrive::Detect::default();
         let mut next = Instant::now();
@@ -733,6 +734,17 @@ pub(crate) fn start(base: usize) {
                 }
             } else {
                 walk_time.restart();
+            }
+            // Phase 2 force feedback: the tyre signals of the vehicle the wheel drives (reads only), published with
+            // their time for the runtime; nothing while paused.
+            let (state, lines) = if IN_PLAY.load(Acquire) {
+                feel.poll(&mem, veh, handle, link.comp, link.sim, ms())
+            } else {
+                (None, Vec::new())
+            };
+            crate::tyres::publish_feel(veh, handle, ms(), state);
+            for line in lines {
+                wheel_core::log::line(line);
             }
             // Discovery build (`research = 1`): reads only, after the walk is timed; state kept while paused.
             if crate::research::on() {

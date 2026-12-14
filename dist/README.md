@@ -13,7 +13,9 @@ trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul f
 - En boîte manuelle, les pédales suivent la vitesse engagée : en marche arrière, l'accélérateur fait reculer ; freiner
   jusqu'à l'arrêt n'enclenche jamais la marche arrière du jeu ; à l'arrêt, le frein tient la voiture avec le frein à
   main (pente, feu rouge) jusqu'à ce que vous relâchiez le frein ou accélériez.
-- Retour de force : rappel au centre selon la vitesse, amortissement, vibrations sur les chocs et les bordures.
+- Retour de force : rappel au centre selon la vitesse, amortissement, vibrations sur les chocs et les bordures ;
+  ressenti des pneus (le volant s'allège quand l'avant glisse), texture hors de la route, crevaisons (section « Pneus
+  et route » du menu).
 - Le volant n'est actif que lorsque vous êtes assis **au volant** d'une voiture, camionnette, camion, bus ou quad. À
   pied, en passager, en moto, en bateau ou en avion, il n'envoie rien et la manette / le clavier fonctionnent comme
   d'habitude (en passager, seuls les chocs se ressentent : `passenger_impacts`).
@@ -160,7 +162,8 @@ with clutch, paddles, force feedback. One file to copy.
 - In manual modes the pedals follow the gear: in reverse the throttle drives backward; braking to a stop never
   engages the game's reverse; at a stop the brake holds the car with the handbrake (slopes, lights) until you
   release the brake or press the throttle.
-- Force feedback: centring spring that grows with speed, damping, shakes on impacts and kerbs.
+- Force feedback: centring spring that grows with speed, damping, shakes on impacts and kerbs; tyre feel (the wheel
+  goes light when the front slides), a texture off the road, flat tyres (the menu's "Tyres & road" section).
 - The wheel is active only while you are the **seated driver** of a car, van, truck, bus or quad. On foot, as a
   passenger, on a bike, boat or aircraft it sends nothing and your pad / keyboard work as usual (as a passenger only
   the jolts are felt: `passenger_impacts`).

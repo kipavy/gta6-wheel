@@ -11,6 +11,9 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
     };
     let speed = if car.speed_fraction.is_nan() { 0.0 } else { car.speed_fraction.clamp(0.0, 1.0) };
 
+    // The tyres (phase 2): the aligning torque, the surface, flats and wheelspin; None: nothing (as before).
+    let tyre = car.tyres.map(|t| (crate::tyre::effects(&t.state, t.game_ms, s), t.time_factor));
+
     // Heavier wheel by vehicle mass (1.0 while the mass is not read: as before), on the whole speed curve.
     let weight = weight_factor(car.mass_kg, s);
     let raw_pct = s.spring as f32 + s.spring_speed as f32 * speed;
@@ -21,6 +24,11 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
         weighted.min(raw_pct.clamp(0.0, 100.0).max(SPRING_WEIGHT_CAP_PCT))
     } else {
         weighted
+    };
+    // With speed the aligning torque takes over the centring: the spring keeps SPRING_KEEP of itself at full blend.
+    let spring_pct = match tyre {
+        Some((t, _)) if t.blend > 0.0 => spring_pct * (1.0 - (1.0 - crate::tyre::SPRING_KEEP) * t.blend.min(1.0)),
+        _ => spring_pct,
     };
     // In steps of 1% (100 units): the speed changes every tick, the spring needs no finer steps.
     // End stop past the game's full lock (real wheel, lock known): stiffer the further past, capped.
@@ -51,18 +59,50 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
         }
     }
 
+    // The tyres' periodic effects ride the shake channel with the game's rumble: summed, at the loudest one's period.
+    // Their frequencies run in game time (slowed in slow motion, as the jolts are).
+    if let Some((t, factor)) = tyre {
+        let factor = if factor.is_finite() { factor.clamp(TIME_FACTOR_MIN, 1.0) } else { 1.0 };
+        let mut loudest = (shake_magnitude, shake_period_us);
+        let mut add = |mag: u32, period_us: u32| {
+            if mag > 0 && period_us > 0 {
+                shake_magnitude = shake_magnitude.saturating_add(mag);
+                if mag > loudest.0 {
+                    loudest = (mag, period_us);
+                }
+            }
+        };
+        let periodic = |share: f32, hz: f32| -> (u32, u32) {
+            let mag = (share.clamp(0.0, 1.0) * 10_000.0).round() as u32;
+            let hz = hz * factor;
+            (mag, if hz.is_finite() && hz > 0.0 { (1e6 / hz).round().min(u32::MAX as f32) as u32 } else { 0 })
+        };
+        for (share, hz) in [t.texture, t.flat_vib].into_iter().flatten() {
+            let (m, p) = periodic(share, hz);
+            add(m, p);
+        }
+        if t.spin {
+            let mag = (crate::tyre::SPIN_SHARE * s.rumble.min(100) as f32 * 100.0).round() as u32;
+            let period = (crate::tyre::SPIN_PERIOD_US as f32 / factor).round() as u32;
+            add(mag, period);
+        }
+        shake_period_us = loudest.1;
+    }
+
     // Directional impacts (`impacts = 1`): the jolt being played, if any.
-    let constant = match car.jolt {
+    let jolt = match car.jolt {
         Some((j, elapsed)) if s.impacts => jolt_force(&j, elapsed, s),
         _ => 0,
     };
-    // While a jolt plays: the game's shake is silenced (the kick is felt clean), and the kick fits in what the
-    // spring leaves of the device's 10000 (the spring is never weakened: the end stop stays).
+    // The tyres' steady forces (aligning torque, flat pull) in the device's direction, as the jolts.
+    let tyre_force = tyre.map_or(0, |(t, _)| device_force(t.sat + t.pull, s));
+    // Everything fits in what the spring leaves of the device's 10000 (the spring is never weakened: the end stop
+    // stays). While a jolt plays the shakes are silenced (the kick is felt clean).
     let room = (10_000 - spring_coeff).max(0);
-    let constant = constant.clamp(-room, room);
-    if constant != 0 {
+    if jolt.clamp(-room, room) != 0 {
         shake_magnitude = 0;
     }
+    let constant = jolt.saturating_add(tyre_force).clamp(-room, room);
 
     Effects {
         spring_coeff,
@@ -94,6 +134,9 @@ pub fn compute_riding(jolt: Option<(crate::impact::Jolt, u64)>, s: &Settings) ->
 /// servo's force, [`Follow::tick`]) in place of the centring spring (a spring toward the centre would fight it), the
 /// damper and the game's rumble as when driving, and the jolt being played, if any, on top of the servo's force.
 pub fn compute_follow(car: Option<&CarState>, rumble: (u16, u16), follow: i32, s: &Settings) -> Effects {
+    // No tyre effects while the game drives: the servo alone turns the wheel.
+    let car = car.map(|c| CarState { tyres: None, ..*c });
+    let car = car.as_ref();
     let base = compute(car, rumble, s);
     if !s.ffb {
         return base;
@@ -104,6 +147,21 @@ pub fn compute_follow(car: Option<&CarState>, rumble: (u16, u16), follow: i32, s
     };
     let constant = follow.saturating_add(jolt).clamp(-10_000, 10_000);
     Effects { spring_coeff: 0, constant, ..base }
+}
+
+/// The tyres' vibrations slow down with the game's time factor, at most this far (a paused game holds its last state).
+pub const TIME_FACTOR_MIN: f32 = 0.05;
+
+/// A steady force given as a share of the full force (+ right) in device units: in the direction the jolts use (a
+/// negative `impact_strength` or an inverted steering axis turn it round), in steps of 100, within the device's range.
+pub fn device_force(share: f32, s: &Settings) -> i32 {
+    if !share.is_finite() {
+        return 0;
+    }
+    let dir = if s.impact_strength < 0.0 { -1.0 } else { 1.0 };
+    let push = share.clamp(-1.0, 1.0) * dir;
+    let push = if s.axis_steer.invert { -push } else { push };
+    ((push * 100.0).round() as i32).saturating_mul(100).clamp(-10_000, 10_000)
 }
 
 /// The auto-drive follow: the target is slewed at most this fast (wheel degrees per second).

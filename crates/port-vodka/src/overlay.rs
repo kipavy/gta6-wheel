@@ -516,8 +516,9 @@ impl Painter {
         let pad = s(28.0);
         let header_h = s(26.0) + s(40.0) + s(14.0);
         let line_h = s(3.0);
-        let group_h = s(34.0);
-        let row_h = s(38.0);
+        // Six groups and 19 rows fit a 1080p client area (about 1000 px tall).
+        let group_h = s(30.0);
+        let row_h = s(34.0);
         let hint_h = s(22.0);
         let footer_h = s(16.0) + s(40.0);
         let groups = 1 + f.rows.windows(2).filter(|p| p.first().map(|a| a.group) != p.get(1).map(|b| b.group)).count() as i32;
