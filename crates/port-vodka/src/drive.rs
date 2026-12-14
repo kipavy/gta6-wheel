@@ -203,6 +203,42 @@ pub(crate) fn vehicle_mapping(
     shaping::vehicle_steer(Some(r), mass_kg, s).map(|(v, u)| (r, v, u))
 }
 
+/// What direct steering (`steer_direct = 1`) needs to know this tick.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DirectAsk<'a> {
+    /// The ini's `steer_direct`.
+    pub steer_direct: bool,
+    /// The player drives a car or a quad (the seated driver).
+    pub in_car: bool,
+    /// The test pilot drives (or its test runs).
+    pub pilot: bool,
+    /// The wheel's (or the fake wheel's) input this tick; None: no input (wheel not read, not focused).
+    pub input: Option<&'a WheelInput>,
+    /// The game's raw lock reading for the vehicle (None: not read), and its mass.
+    pub raw_lock: Option<f32>,
+    pub mass_kg: Option<f32>,
+    /// The active settings (the fake wheel's overlay in fake-wheel mode).
+    pub s: &'a Settings,
+}
+
+/// The direct-steering target: `(s, lock_deg)`, s = the per-vehicle steering (-1..1 of the game's full lock) for the
+/// wheel's angle ([`shaping::steer_from_wheel`], no dead zone), with the lock it was computed with. In fake-wheel mode
+/// the same from the pad stick. None (the game's stock steering) unless `steer_direct` is on, the player drives with
+/// input, the test pilot does not, and the mapping is available: `steer_ratio > 0` and the game's lock read in range
+/// (a default lock would not be the game's).
+pub(crate) fn direct_target(a: &DirectAsk) -> Option<(f32, f32)> {
+    if !a.steer_direct || !a.in_car || a.pilot {
+        return None;
+    }
+    let input = a.input?;
+    let (v, unit) = shaping::vehicle_steer(a.raw_lock, a.mass_kg, a.s)?;
+    if unit == LockUnit::Default {
+        return None;
+    }
+    let s = shaping::steer_from_wheel(shaping::wheel_deg(input, a.s), v.lock_deg, v.ratio, a.s.wheel_range_deg);
+    Some((s, v.lock_deg))
+}
+
 /// The FFB mass weight as the log tells it: once per vehicle mass (and setting).
 #[derive(Debug, Default)]
 pub(crate) struct WeightNews {
@@ -727,6 +763,73 @@ mod tests {
         off.steer_ratio = 0.0;
         assert_eq!(vehicle_mapping(None, true, None, &off), None, "per-vehicle lock off: phase 1");
         assert_eq!(vehicle_mapping(None, false, None, &s), None, "no linked car: phase 1");
+    }
+
+    #[test]
+    fn direct_steering_targets_the_per_vehicle_steering_only_when_asked_and_mapped() {
+        let mut s = Settings::default();
+        s.steer_direct = true;
+        let mut i = input(0.0, 0.0);
+        // 187.5 of 450 deg on a 25-deg (0.4363 rad), ratio-15 car (375 deg each side): half lock.
+        i.steer = 187.5 / 450.0;
+        fn ask<'a>(s: &'a Settings, i: Option<&'a WheelInput>) -> DirectAsk<'a> {
+            DirectAsk {
+                steer_direct: s.steer_direct,
+                in_car: true,
+                pilot: false,
+                input: i,
+                raw_lock: Some(25f32.to_radians()),
+                mass_kg: None,
+                s,
+            }
+        }
+        let a = ask(&s, Some(&i));
+        let (t, lock) = direct_target(&a).expect("asked and mapped");
+        assert!((t - 0.5).abs() < 1e-4 && (lock - 25.0).abs() < 1e-3, "{t} {lock}");
+        // The same as the stick's per-vehicle mapping, without the stick's dead zone or anti-dead zone.
+        assert!((t - shaping::steer_from_wheel(187.5, 25.0, 15.0, 900.0)).abs() < 1e-4);
+        // Past the full lock: saturated at 1; the other way: negative.
+        i.steer = -1.0;
+        assert_eq!(direct_target(&ask(&s, Some(&i))).map(|x| x.0), Some(-1.0));
+        i.steer = 187.5 / 450.0;
+        // steer_direct = 0, a passenger or on foot, the test pilot, no input: none (the stock path).
+        let mut off = s.clone();
+        off.steer_direct = false;
+        assert_eq!(direct_target(&ask(&off, Some(&i))), None, "steer_direct = 0");
+        assert_eq!(direct_target(&DirectAsk { in_car: false, ..ask(&s, Some(&i)) }), None, "not the driver");
+        assert_eq!(direct_target(&DirectAsk { pilot: true, ..ask(&s, Some(&i)) }), None, "the test pilot");
+        assert_eq!(direct_target(&ask(&s, None)), None, "no wheel input");
+        // No mapping: steer_ratio = 0, the lock not read, or out of range (a default lock is not the game's).
+        let mut no_ratio = s.clone();
+        no_ratio.steer_ratio = 0.0;
+        assert_eq!(direct_target(&ask(&no_ratio, Some(&i))), None, "steer_ratio = 0");
+        assert_eq!(direct_target(&DirectAsk { raw_lock: None, ..ask(&s, Some(&i)) }), None, "no lock");
+        assert_eq!(direct_target(&DirectAsk { raw_lock: Some(7.0), ..ask(&s, Some(&i)) }), None, "out of range");
+        // A heavy vehicle: the heavy ratio (25 x 22 = 550 > 450: the full lock at the wheel's own stop).
+        let heavy = direct_target(&DirectAsk { mass_kg: Some(10_000.0), ..ask(&s, Some(&i)) }).map(|x| x.0);
+        assert!(heavy.is_some_and(|t| (t - 187.5 / 450.0).abs() < 1e-4), "{heavy:?}");
+    }
+
+    #[test]
+    fn direct_steering_in_fake_wheel_mode_follows_the_pad_stick() {
+        let mut user = Settings::default();
+        user.steer_direct = true;
+        user.fake_wheel = true;
+        let s = fakewheel::settings(&user);
+        // Half stick: half of the wheel range, on a 40-deg car (600 > 450: full lock at the stop): s = 0.5.
+        let mut i = input(0.0, 0.0);
+        i.steer = 0.5;
+        let a = DirectAsk {
+            steer_direct: true,
+            in_car: true,
+            pilot: false,
+            input: Some(&i),
+            raw_lock: Some(40f32.to_radians()),
+            mass_kg: None,
+            s: &s,
+        };
+        let t = direct_target(&a).map(|x| x.0);
+        assert!(t.is_some_and(|t| (t - 0.5).abs() < 1e-4), "{t:?}");
     }
 
     #[test]

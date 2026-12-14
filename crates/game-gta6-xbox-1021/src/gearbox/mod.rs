@@ -60,7 +60,7 @@ use wheel_core::log;
 use wheel_core::types::{CarState, GearCommand};
 
 #[cfg(windows)]
-mod hook;
+pub(crate) mod hook;
 mod link;
 #[cfg(windows)]
 use hook as callhook;
@@ -2043,11 +2043,13 @@ unsafe extern "C" fn update_returned(_rax: u64, slot: *mut u64) {
 
 /// Waits (polling every 50 ms, up to 10 minutes) for the title image with the gearbox prologue, then hooks the
 /// gearbox update. Call from a background thread. On timeout or other bytes: logs, returns `Err`, changes nothing.
+/// With `steer_direct` (the ini at start) it also hooks the steering function ([`crate::steering`]; its own checks,
+/// its own log lines, independent of the gearbox hook's outcome).
 ///
 /// # Safety
 /// Patches the title's code: call once, from our own thread.
 #[cfg(windows)]
-pub unsafe fn install() -> Result<(), String> {
+pub unsafe fn install(steer_direct: bool) -> Result<(), String> {
     use crate::image::{find, Found};
     let fail = |msg: String| {
         log::line(&msg);
@@ -2074,6 +2076,8 @@ pub unsafe fn install() -> Result<(), String> {
     };
     // The player-vehicle poller (memory reads only): the wheel works only while the player drives a car.
     crate::player::start(base);
+    // SAFETY: called once, from this install thread (the caller's promise).
+    unsafe { crate::steering::install(base, steer_direct) };
     let stub = match callhook::after_stub(update_returned) {
         Ok(stub) => stub,
         Err(e) => return fail(format!("gearbox not hooked: no return stub ({e})")),

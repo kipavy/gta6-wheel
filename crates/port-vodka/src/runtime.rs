@@ -118,6 +118,18 @@ fn log_speed_reduction(s: &Settings) {
     }
 }
 
+/// `steer_direct` changed in the ini while the game runs: the hook is installed at start only.
+fn direct_change_line(on: bool, installed: bool) -> &'static str {
+    match (on, installed) {
+        (true, true) => "steering: steer_direct = 1: direct steering on",
+        (true, false) => {
+            "steering: steer_direct = 1, but the direct steering hook is not installed (it is installed at start \
+             only): restart the game to use it"
+        }
+        (false, _) => "steering: steer_direct = 0: the game's stock steering",
+    }
+}
+
 /// `input_path = xinput` (phase 1): VODKA reads host pads through `SDL3.dll` when it loads (from the folder
 /// `LARP_SDL_PATH` names, else beside `vodka.exe`) and only falls back to XInput when it does not. Point
 /// `LARP_SDL_PATH` at an empty folder of ours so SDL3 fails to load and VODKA uses XInput, the import we hook.
@@ -258,9 +270,11 @@ pub fn run(dir: &Path) {
             log::line(format!("probe thread not started: {e}"));
         }
     }
-    let installer = std::thread::Builder::new().name("gta6_wheel gearbox".into()).spawn(|| {
+    // Direct steering's hook is installed at start only (`steer_direct` read now).
+    let steer_direct_at_start = user.steer_direct;
+    let installer = std::thread::Builder::new().name("gta6_wheel gearbox".into()).spawn(move || {
         // SAFETY: called once, from this dedicated thread, as `install` requires.
-        let _ = unsafe { game::install() };
+        let _ = unsafe { game::install(steer_direct_at_start) };
     });
     if let Err(e) = installer {
         log::line(format!("gearbox install thread not started: {e}"));
@@ -357,6 +371,9 @@ pub fn run(dir: &Path) {
                 } else {
                     log_speed_reduction(&n);
                 }
+            }
+            if n.steer_direct != user.steer_direct {
+                log::line(direct_change_line(n.steer_direct, game::direct_installed()));
             }
             user = n;
             s = active(&user);
@@ -501,6 +518,20 @@ pub fn run(dir: &Path) {
         } else {
             None
         };
+
+        // Direct steering (`steer_direct = 1`, hook installed): the target for the game's steering function, every
+        // tick (the hook drops it after 100 ms). None (turned off, not driving, the test pilot, no mapping) clears it
+        // at once: the game's stock steering. Fake-wheel mode too, from the pad stick. The stick below is sent as
+        // before either way (overridden in the game; the stock path if the hook is off).
+        game::set_steer_direct(drive::direct_target(&drive::DirectAsk {
+            steer_direct: user.steer_direct && game::direct_installed(),
+            in_car,
+            pilot: pilot_controls.is_some() || pilot.active(),
+            input: user_input.as_ref(),
+            raw_lock: if in_car { game::player_steer_lock() } else { None },
+            mass_kg: if in_car { game::player_mass() } else { None },
+            s: &s,
+        }));
 
         let pad = match user_input {
             Some(user_in) => {

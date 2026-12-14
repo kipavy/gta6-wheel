@@ -83,9 +83,10 @@ const D_FLAGS: u64 = 0x208;
 /// In O: the wheel count (u32). In H: the gear count (u16).
 const O_WHEEL_COUNT: u64 = 0x94;
 const H_GEARS: u64 = 0xc0;
-/// In a wheel: flags (4 = steered), the applied steer angle (f32 radians).
+/// In a wheel: flags (8 = steered: `5135f0e test al,8`, research-phase2 §A2; phase 1.5 had 4), the applied steer angle
+/// (f32 radians).
 const W_FLAGS: u64 = 0x1198;
-const W_STEERED: u8 = 4;
+const W_STEERED: u8 = 8;
 const W_ANGLE: u64 = 0x12bc;
 /// The physics instance `*(V+0x38)`: flags (0x20 = packed, no velocity there) and its body `*(+0x28)` with the
 /// linear (+0x80) and angular (+0x90) velocities, world frame.
@@ -462,7 +463,7 @@ impl Research {
         let desired = self.f32_at(m, out, "desired steering Y+0x1bc", s + SIM_DESIRED);
         let lock = m.u64(s + SIM_D).filter(|&p| ptr_ok(p)).and_then(|dd| m.f32(dd + D_LOCK));
         let expected = lock.zip(steer).map(|(l, st)| deg(l * st));
-        // The wheels: the steered ones (W+0x1198 & 4), at most 4.
+        // The wheels: the steered ones (W+0x1198 & 8), at most 4.
         let mut wheels = Vec::new();
         match m.u32(s + SIM_WHEEL_COUNT).map(|n| n as i32) {
             Some(n) if (1..=MAX_WHEELS).contains(&n) => {
@@ -496,11 +497,12 @@ impl Research {
         let row = cmd_row(wheel_core::log::ms(), CMD.load(Relaxed), desired, steer);
         crate::autodrive_scan::csv_rows(std::slice::from_ref(&row));
         out.push(format!(
-            "research: steer={} desired={} {} lock*steer={} deg wheels(deg)=[{}] P+0xe4={} {vel} matrix={} km/h",
+            "research: steer={} desired={} {} lock*steer={} deg {} wheels(deg)=[{}] P+0xe4={} {vel} matrix={} km/h",
             opt(steer, 3),
             opt(desired, 3),
             cmd_text(CMD.load(Relaxed)),
             opt(expected, 1),
+            crate::steering::research_text(lock),
             if wheels.is_empty() { "none steered".to_owned() } else { wheels.join(" ") },
             factor.map_or("?".to_owned(), |f| format!("{f:.3}")),
             opt(matrix_kmh, 1)

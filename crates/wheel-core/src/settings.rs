@@ -51,6 +51,9 @@ pub struct Settings {
     pub steer_lock_default_deg: f32,
     /// 1: the game's speed-sensitive steering reduction stays stock; 0: removed for the player's car (not active yet).
     pub speed_steer_reduction: bool,
+    /// Direct steering (experimental): the road wheels follow the wheel exactly, set where the game turns its steering
+    /// into wheel angles (no game smoothing or speed-sensitive reduction). The hook is installed at start only.
+    pub steer_direct: bool,
     pub axis_steer: AxisMap,
     pub axis_gas: AxisMap,
     pub axis_brake: AxisMap,
@@ -121,6 +124,7 @@ fn builtin() -> Settings {
         heavy_kg: 3500.0,
         steer_lock_default_deg: 40.0,
         speed_steer_reduction: true,
+        steer_direct: false,
         axis_steer: am(Axis::X),
         axis_gas: am(Axis::Y),
         axis_brake: am(Axis::Rz),
@@ -310,6 +314,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "heavy_kg" => s.heavy_kg = parse_f32(v, 500.0, 100_000.0)?,
         "steer_lock_default_deg" => s.steer_lock_default_deg = parse_f32(v, 10.0, 80.0)?,
         "speed_steer_reduction" => s.speed_steer_reduction = parse_bool(v)?,
+        "steer_direct" => s.steer_direct = parse_bool(v)?,
         "steer" => s.axis_steer = parse_axis(v)?,
         "gas" => s.axis_gas = parse_axis(v)?,
         "brake" => s.axis_brake = parse_axis(v)?,
@@ -405,6 +410,9 @@ steer_lock_default_deg = 40
 # 1: the game's own speed-sensitive steering reduction stays. 0: removed for your car only (not active yet in this
 # build: accepted, logged, no effect)
 speed_steer_reduction = 1
+# Experimental: 1 = the road wheels follow the wheel exactly (no game smoothing or speed-sensitive steering
+# reduction), with the per-vehicle lock (steer_ratio > 0). Read at start: restart the game after turning it on.
+steer_direct = 0
 
 [pedals]
 # Axes: X Y Z Rx Ry Rz Slider0 Slider1 None; trailing - inverts (e.g. Rz-)
@@ -724,6 +732,17 @@ mod tests {
         assert!(!s.research);
         assert_eq!(w.len(), 1);
         assert!(Settings::DEFAULT_INI.contains("\nresearch = 0\n"), "documented in the default ini");
+    }
+
+    #[test]
+    fn steer_direct_is_off_by_default_and_parses() {
+        assert!(!Settings::default().steer_direct, "experimental: off until validated in game");
+        let (s, w) = Settings::parse("steer_direct = 1");
+        assert!(s.steer_direct && w.is_empty(), "{w:?}");
+        let (s, w) = Settings::parse("steer_direct = maybe");
+        assert!(!s.steer_direct);
+        assert_eq!(w.len(), 1);
+        assert!(Settings::DEFAULT_INI.contains("\nsteer_direct = 0\n"), "documented in the default ini");
     }
 
     #[test]

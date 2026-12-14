@@ -652,6 +652,7 @@ pub(crate) fn start(base: usize) {
         let mut lock = crate::vehicle::LockTrack::default();
         let mut mass = crate::vehicle::MassTrack::default();
         let mut research = crate::research::Research::default();
+        let mut direct = crate::steering::News::default();
         let mut next = Instant::now();
         loop {
             let started = Instant::now();
@@ -662,6 +663,8 @@ pub(crate) fn start(base: usize) {
                         // The link goes first: the hook loads the vehicle, then the link, so it never pairs the
                         // new vehicle with the old one's gearbox.
                         PLAYER_GEARBOX.store(0, SeqCst);
+                        // Direct steering stops at once on any seat change (republished below for a new O).
+                        crate::steering::seat_changed();
                         publish(v);
                     }
                 }
@@ -698,6 +701,10 @@ pub(crate) fn start(base: usize) {
                 wheel_core::log::line(line);
             }
             crate::gearbox::link_tick(gearbox, IN_PLAY.load(Acquire));
+            // Direct steering (`steer_direct`): the O of the vehicle the wheel drives while the runtime wants it.
+            for line in crate::steering::poll(&mut direct, veh, link.comp, ms()) {
+                wheel_core::log::line(line);
+            }
             // How long a walk takes (run 4: the loop took 250 ms), told once after 120 walks while driving.
             if wheel_vehicle() != 0 {
                 if let Some((avg, max)) = walk_time.add(started.elapsed().as_micros() as u64) {
@@ -1016,6 +1023,8 @@ pub(crate) struct LinkTrack {
     pub(crate) handling: u64,
     /// The drivetrain sim S walked by the last poll (0: the walk failed), for the per-vehicle reads.
     pub(crate) sim: u64,
+    /// The published gearbox's component 0x32 (O, as walked or kept; 0 with none), for direct steering.
+    pub(crate) comp: u64,
 }
 
 impl LinkTrack {
@@ -1033,12 +1042,14 @@ impl LinkTrack {
             *self = LinkTrack { vehicle, handle, ..LinkTrack::default() };
         }
         self.sim = 0;
+        self.comp = 0;
         if vehicle == 0 {
             return (0, false, None);
         }
         match look() {
             Ok(d) => {
                 self.sim = d.sim;
+                self.comp = d.comp;
                 let switched = self.kept.filter(|k| k.0 != d.gearbox).map(|k| k.0);
                 let line = if let Some(was) = switched {
                     self.told = d.gearbox;
@@ -1078,7 +1089,7 @@ impl LinkTrack {
                 if self.kept.is_some_and(|k| !s_hop(k.3)) {
                     self.kept = None;
                 }
-                if let Some((gearbox, handling, electric, _)) = self.kept {
+                if let Some((gearbox, handling, electric, comp)) = self.kept {
                     let now = handling_of(gearbox);
                     if now == Some(handling) {
                         // Kept: the same gearbox, its handling unchanged (told once per gearbox).
@@ -1096,6 +1107,7 @@ impl LinkTrack {
                             }
                         });
                         self.handling = handling;
+                        self.comp = comp;
                         return (gearbox, electric, line);
                     }
                     // The handling changed or is unreadable: the gearbox is not the vehicle's any more.
@@ -2681,8 +2693,10 @@ mod tests {
         };
         let mut t = LinkTrack::default();
         assert_eq!(t.feed(VEH, VEH_HANDLE, || dt(GB, false), |_| None).0, GB);
+        assert_eq!(t.comp, DT_COMP, "the walked link's component 0x32 (O)");
         let (g, e, line) = t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), same);
         assert_eq!((g, e, t.handling), (GB, false, GB_HANDLING_PTR), "kept");
+        assert_eq!(t.comp, DT_COMP, "the kept link's component 0x32 (O) too");
         assert_eq!(
             line.as_deref(),
             Some(format!("link: drivetrain pointer cleared, keeping gearbox {GB:#x} (handling still matches)").as_str())
@@ -2702,7 +2716,7 @@ mod tests {
         assert_eq!(g, g2, "the new one is the one kept");
         // The handling no longer matches (the gearbox freed and reused): dropped at once, told, never kept again.
         let (g, _, line) = t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), |_| Some(GB_HANDLING_PTR + 0x40));
-        assert_eq!((g, t.handling), (0, 0));
+        assert_eq!((g, t.handling, t.comp), (0, 0, 0), "no O for direct steering either");
         assert!(line.as_deref().is_some_and(|l| l.contains("handling")), "{line:?}");
         assert_eq!(t.feed(VEH, VEH_HANDLE, || Err(LinkMiss::Sim(0)), |_| panic!("nothing kept")), (0, false, None));
         // Unreadable handling: dropped too.
