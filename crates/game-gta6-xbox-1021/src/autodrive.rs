@@ -2,13 +2,16 @@
 //! the u32 at C0C+0x9c, and the same at C0C+0xa8 (C0C: the vehicle's component 0x0c, the controls store), reads 1
 //! while the player drives and 0 while the game's auto-drive drives; exactly 4 changes in the session, at the start
 //! and end of both auto-drive spells (the player starts it from the cinematic camera by holding Square/X, and leaves
-//! it by holding it again).
+//! it by holding it again). Run 17: in a car just stolen or lockpicked, both read 0 from entry and through 45 s of
+//! manual driving, so a level (0 = auto-drive) cannot be trusted: only the change from 1 to 0 is.
 //!
-//! The seat poller reads both words every poll (50 ms) while the wheel drives a car: auto-drive is on once both read
-//! 0 three reads in a row, off again once they do not two reads in a row. A failed read keeps the state; leaving the
-//! vehicle, a seat change or another vehicle turns it off at once. The state goes to [`crate::steering::set_autodrive`]
-//! (direct steering stands aside) and, while it is on, the game's steering Y+0x1b8 is published for the wheel's
-//! follow. Reads only: nothing is written to the game.
+//! The seat poller reads both words every poll (50 ms) while the wheel drives a car. Auto-drive turns on at an edge:
+//! the pair read 1 (both non-zero) three reads in a row on this vehicle, then 0 (both zero) three reads in a row, the
+//! first of them at least 2 s after the last seat or vehicle change. A vehicle at 0 from entry is never auto-drive
+//! until the pair has read 1. Off again once the pair is not 0 two reads in a row. A failed read keeps the state (and
+//! the counts); leaving the vehicle, a seat change or another vehicle turns it off at once. The state goes to
+//! [`crate::steering::set_autodrive`] (direct steering stands aside) and, while it is on, the game's steering Y+0x1b8
+//! is published for the wheel's follow. Reads only: nothing is written to the game.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -20,10 +23,14 @@ use crate::research::{SIM_STEER, VEH_COMP_CONTROLS};
 /// In C0C: the two words that read 1 while the player drives, 0 while the game's auto-drive drives.
 pub(crate) const C0C_DRIVER: u64 = 0x9c;
 pub(crate) const C0C_DRIVER2: u64 = 0xa8;
-/// Reads in a row to turn auto-drive on, and off.
+/// Reads in a row at 1 before a change to 0 counts.
+pub(crate) const ARM_READS: u32 = 3;
+/// Reads in a row to turn auto-drive on (at 0), and off (not at 0).
 pub(crate) const ENTER_READS: u32 = 3;
 pub(crate) const EXIT_READS: u32 = 2;
+/// After a seat or vehicle change, a change to 0 this soon is not followed.
 pub(crate) const GUARD_MS: u64 = 2_000;
+/// Driving this long without the pair at 1: told once.
 pub(crate) const NEVER_ONE_MS: u64 = 10_000;
 
 /// Both words of the vehicle of ECS `handle`, or None when a read fails.
@@ -40,9 +47,21 @@ pub(crate) fn read_flags(m: &Mem, base: u64, handle: u32) -> Option<(u32, u32)> 
 pub(crate) struct Detect {
     veh: u64,
     handle: u32,
+    /// When this vehicle (or seat) was first polled, on the poller's clock (ms).
+    since: u64,
     on: bool,
-    /// Reads in a row that disagree with `on`.
-    streak: u32,
+    /// Reads in a row at 1, and at 0 (a read with one word zero breaks both).
+    ones: u32,
+    zeros: u32,
+    /// The run at 1 before the current zeros was long enough, and the zeros began after the guard.
+    armed: bool,
+    /// Reads in a row not at 0 while on.
+    exit: u32,
+    /// The pair read 1 at least once in this vehicle.
+    seen_one: bool,
+    told_entry: bool,
+    told_never: bool,
+    lines: Vec<String>,
 }
 
 impl Detect {
@@ -51,44 +70,80 @@ impl Detect {
         self.on
     }
 
-    /// One poll: `veh`/`handle` the vehicle the wheel drives (0: none) and its two words (None: a read failed).
-    /// Returns the new state when it changes.
-    pub(crate) fn feed(&mut self, _now: u64, veh: u64, handle: u32, flags: Option<(u32, u32)>) -> Option<bool> {
+    /// One poll at `now` (ms): `veh`/`handle` the vehicle the wheel drives (0: none; the player is its seated
+    /// driver) and its two words (None: a read failed). Returns the new state when it changes.
+    pub(crate) fn feed(&mut self, now: u64, veh: u64, handle: u32, flags: Option<(u32, u32)>) -> Option<bool> {
         let mut changed = None;
         if (veh, handle) != (self.veh, self.handle) {
             if self.on {
                 changed = Some(false);
             }
-            *self = Detect { veh, handle, ..Detect::default() };
+            let lines = std::mem::take(&mut self.lines);
+            *self = Detect { veh, handle, since: now, lines, ..Detect::default() };
         }
         if veh == 0 {
             return changed;
         }
-        // A failed read keeps the state (and the count so far).
-        let Some((a, b)) = flags else { return changed };
-        let auto = a == 0 && b == 0;
-        if auto == self.on {
-            self.streak = 0;
-            return changed;
+        let driven = now.saturating_sub(self.since);
+        if !self.seen_one && !self.told_never && driven >= NEVER_ONE_MS {
+            self.told_never = true;
+            self.lines.push("autodrive: flag never 1 in this vehicle; auto-drive not followed here".to_owned());
         }
-        self.streak += 1;
-        if self.streak >= if auto { ENTER_READS } else { EXIT_READS } {
-            self.on = auto;
-            self.streak = 0;
-            return Some(auto);
+        // A failed read keeps the state (and the counts so far).
+        let Some((a, b)) = flags else { return changed };
+        if !self.told_entry {
+            self.told_entry = true;
+            self.lines.push(format!("autodrive: flag at entry = {a}/{b} (vehicle {veh:#x})"));
+        }
+        let one = a != 0 && b != 0;
+        let zero = a == 0 && b == 0;
+        if one {
+            self.seen_one = true;
+            self.zeros = 0;
+            self.ones += 1;
+            // A new run at 1 must be long enough on its own.
+            self.armed = self.ones >= ARM_READS;
+        } else if zero {
+            self.ones = 0;
+            self.zeros += 1;
+            if driven < GUARD_MS {
+                self.armed = false;
+            }
+        } else {
+            self.ones = 0;
+            self.zeros = 0;
+        }
+        if self.on {
+            if zero {
+                self.exit = 0;
+                return changed;
+            }
+            self.exit += 1;
+            if self.exit >= EXIT_READS {
+                self.on = false;
+                self.exit = 0;
+                return Some(false);
+            }
+        } else if zero && self.armed && self.zeros >= ENTER_READS {
+            self.on = true;
+            self.exit = 0;
+            // Used: the next spell needs its own change from 1.
+            self.armed = false;
+            return Some(true);
         }
         changed
     }
 
     /// The log lines since the last call.
     pub(crate) fn take_lines(&mut self) -> Vec<String> {
-        Vec::new()
+        std::mem::take(&mut self.lines)
     }
 
-    /// A seat change (published by the poller): off at once. Returns true if it was on.
+    /// A seat change (published by the poller): off at once, and the guard starts over. Returns true if it was on.
     pub(crate) fn seat_changed(&mut self) -> bool {
         let was = self.on;
-        *self = Detect::default();
+        let lines = std::mem::take(&mut self.lines);
+        *self = Detect { lines, ..Detect::default() };
         was
     }
 }

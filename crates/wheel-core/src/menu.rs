@@ -71,7 +71,7 @@ impl Group {
                 Group::Ffb => ("Retour de force", "Force feedback"),
                 Group::Impacts => ("Chocs", "Impacts"),
                 Group::Steering => ("Direction", "Steering"),
-                Group::Autodrive => ("Conduite auto", "Auto-drive"),
+                Group::Autodrive => ("Conduite auto du jeu", "Game's auto-drive"),
                 Group::Gearbox => ("Boîte", "Gearbox"),
             },
         )
@@ -194,15 +194,18 @@ pub const ITEMS: [Item; 16] = [
         key: "autodrive",
         group: Group::Autodrive,
         kind: Kind::Toggle,
-        label: ("Conduite auto", "Auto-drive"),
-        hint: ("Le mod gère la conduite automatique du jeu", "The mod handles the game's auto-drive"),
+        label: ("Détecter la conduite auto", "Detect auto-drive"),
+        hint: (
+            "Quand le jeu conduit (caméra ciné puis maintien Carré/X), le mod lui laisse la direction",
+            "When the game drives (cinematic camera, then hold Square/X), the mod leaves it the steering",
+        ),
     },
     Item {
         key: "autodrive_follow",
         group: Group::Autodrive,
         kind: Kind::Toggle,
-        label: ("Le volant suit la voiture", "Wheel follows the car"),
-        hint: ("Le volant tourne seul pendant la conduite auto", "The wheel turns by itself during auto-drive"),
+        label: ("Volant suit la conduite auto", "Wheel follows auto-drive"),
+        hint: ("Le volant tourne tout seul pendant la conduite auto", "The wheel turns by itself during auto-drive"),
     },
     Item {
         key: "autodrive_follow_strength",
