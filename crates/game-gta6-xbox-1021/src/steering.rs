@@ -87,7 +87,7 @@ pub(crate) fn wheel_steer(g: f32) -> f32 {
 
 /// The game's auto-drive is on (detected by [`crate::autodrive`] on the seat poller): direct steering stands aside
 /// while it is.
-pub fn set_autodrive(on: bool) {
+pub(crate) fn set_autodrive(on: bool) {
     AUTODRIVE.store(on, SeqCst);
     if on {
         PLAYER_O.store(0, SeqCst);

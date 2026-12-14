@@ -1,7 +1,7 @@
 //! Discovery scan for the game's auto-drive state (`research = 1` only). In this build the player starts
-//! auto-drive from the driver seat (cinematic camera on, then a long press of X / A); the mod will later turn the
-//! physical wheel with the AI's steering, so it must know when auto-drive is on. Desired steering alone cannot tell
-//! (about 0 on a straight, like a centred wheel), so this scan looks for a state word that flips exactly when
+//! auto-drive from the driver seat by holding Square (PS) / X (Xbox) after the cinematic camera, and stops it the
+//! same way; the mod turns the physical wheel with the AI's steering, so it must know when auto-drive is on. Desired
+//! steering alone cannot tell (about 0 on a straight, like a centred wheel), so this scan looks for a state word that flips exactly when
 //! auto-drive starts and stops.
 //!
 //! Method: while the player is the seated driver of a car, every 100 ms, read in one guarded read each (page by

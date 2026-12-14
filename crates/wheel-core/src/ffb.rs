@@ -74,16 +74,20 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
     }
 }
 
-/// The effects while riding as a passenger (`passenger_impacts = 1`): the wheel has its forces on foot (none) plus
-/// the jolt being played, if any (`jolt_force`, the same strength settings). No spring, no damper, no end stop, no
-/// weight, no rumble: the wheel does not follow the road.
+/// The effects while riding as a passenger (`passenger_impacts = 1`): the damper (as parked, weight 1) so the rim does
+/// not swing freely under the jolts, plus the jolt being played, if any (`jolt_force`, the same strength settings).
+/// No spring, no end stop, no weight, no rumble: the wheel does not follow the road.
 pub fn compute_riding(jolt: Option<(crate::impact::Jolt, u64)>, s: &Settings) -> Effects {
+    if !s.ffb {
+        return Effects::default();
+    }
     let constant = match jolt {
-        Some((j, elapsed)) if s.ffb && s.impacts => jolt_force(&j, elapsed, s),
+        Some((j, elapsed)) if s.impacts => jolt_force(&j, elapsed, s),
         _ => 0,
     };
-    // The idle forces on foot (none), the jolt alone over them: the whole device range is free.
-    Effects { constant, ..compute(None, (0, 0), s) }
+    let damper_coeff = compute(Some(&CarState::default()), (0, 0), s).damper_coeff;
+    // No spring: the whole device range is free for the jolt.
+    Effects { constant, damper_coeff, ..Effects::default() }
 }
 
 /// The effects while the wheel follows the game's auto-drive (`autodrive_follow = 1`, real wheel): `follow` (the
@@ -156,6 +160,13 @@ impl Follow {
     /// Starts over (auto-drive off, or another spell).
     pub fn reset(&mut self) {
         *self = Follow::default();
+    }
+
+    /// A tick without the servo (a gap, or the normal effects): the stall and runaway windows start over, so time
+    /// spent outside the servo never counts toward them. A stop already decided stays.
+    pub fn clear_windows(&mut self) {
+        self.far_since = None;
+        self.away_since = None;
     }
 
     /// Whether the follow stopped (a stall or a runaway) for the rest of this auto-drive: the normal effects then.
@@ -710,20 +721,22 @@ mod tests {
     const KERB_MS_FOR_TEST: u32 = crate::impact::KERB_MS;
 
     #[test]
-    fn riding_plays_the_jolt_alone_over_the_idle_forces() {
+    fn riding_plays_the_jolt_over_the_damper_alone() {
         let mut s = d();
         s.ffb = true;
         s.spring = 30;
         s.spring_speed = 40;
         s.damper = 15;
         s.rumble = 100;
-        // No jolt: exactly the forces on foot (none).
-        assert_eq!(compute_riding(None, &s), compute(None, (65535, 65535), &s));
-        assert_eq!(compute_riding(None, &s), Effects::default());
-        // A side kick: the same force as for the driver, nothing else (no spring, damper, end stop or shake).
+        // No jolt: the damper alone (as parked: damper x 100, weight 1), so the rim does not swing freely; no spring,
+        // end stop or shake.
+        let idle = Effects { damper_coeff: 1500, ..Effects::default() };
+        assert_eq!(compute_riding(None, &s), idle);
+        assert_eq!(compute_riding(None, &s).damper_coeff, compute(Some(&car(0.0)), (0, 0), &s).damper_coeff);
+        // A side kick: the same force as for the driver, over the damper.
         let side = jolt(1.0, 1.0, 100, false);
         let e = compute_riding(Some((side, 10)), &s);
-        assert_eq!(e, Effects { constant: jolt_force(&side, 10, &s), ..Effects::default() });
+        assert_eq!(e, Effects { constant: jolt_force(&side, 10, &s), ..idle });
         assert_eq!(e.constant, 7000);
         // The whole device range is free (no spring): never cut, whatever the strength.
         let mut full = s.clone();
@@ -733,18 +746,27 @@ mod tests {
         let thud = jolt(0.0, 0.5, 80, false);
         assert_eq!(compute_riding(Some((thud, 0)), &s).constant, 2100);
         assert_eq!(compute_riding(Some((thud, 40)), &s).constant, -2100);
-        // Over, impacts = 0 or ffb = 0: nothing.
-        assert_eq!(compute_riding(Some((side, 100)), &s), Effects::default());
+        // Over, or impacts = 0: the damper alone; ffb = 0: nothing at all.
+        assert_eq!(compute_riding(Some((side, 100)), &s), idle);
         let mut off = s.clone();
         off.impacts = false;
-        assert_eq!(compute_riding(Some((side, 10)), &off), Effects::default());
+        assert_eq!(compute_riding(Some((side, 10)), &off), idle);
         off.impacts = true;
         off.ffb = false;
         assert_eq!(compute_riding(Some((side, 10)), &off), Effects::default());
+        // damper = 0: no damper.
+        let mut loose = s.clone();
+        loose.damper = 0;
+        assert_eq!(compute_riding(None, &loose), Effects::default());
         // An inverted steering axis turns it round, as for the driver.
         let mut inv = s.clone();
         inv.axis_steer.invert = true;
         assert_eq!(compute_riding(Some((side, 10)), &inv).constant, -7000);
+    }
+
+    /// The follow tests' settings: the defaults with the follow strength they were written for (0.5).
+    fn fd() -> Settings {
+        Settings { autodrive_follow_strength: 0.5, ..d() }
     }
 
     /// A follow that already holds `target` (the wheel at rest there).
@@ -757,7 +779,7 @@ mod tests {
 
     #[test]
     fn the_follow_pushes_toward_the_target_and_is_zero_there() {
-        let s = d();
+        let s = fd();
         // At the target, at rest: no force.
         let (mut f, _) = settled_at(10.0, &s);
         for t in [4, 8, 12, 100] {
@@ -779,7 +801,7 @@ mod tests {
         // 20 of the 30 degrees of full force, at strength 0.5: 0.5 x 2/3 = 3300 in steps of 100.
         assert_eq!(out.force, -3300);
         // An inverted steering axis turns the device's axis round.
-        let mut inv = d();
+        let mut inv = fd();
         inv.axis_steer.invert = true;
         let (mut f, _) = settled_at(0.0, &inv);
         for t in (4..=1000).step_by(4) {
@@ -790,7 +812,7 @@ mod tests {
 
     #[test]
     fn the_follow_force_is_capped_by_the_strength() {
-        let mut s = d();
+        let mut s = fd();
         let far = |s: &Settings| {
             let (mut f, _) = settled_at(0.0, s);
             let mut out = f.tick(0.0, 0.0, 4, s);
@@ -812,7 +834,7 @@ mod tests {
 
     #[test]
     fn the_follow_target_is_slewed_at_360_deg_per_second() {
-        let s = d();
+        let s = fd();
         let mut f = Follow::default();
         // The first tick starts from where the wheel is, whatever is wanted.
         assert_eq!(f.tick(200.0, -5.0, 1000, &s).target_deg, -5.0);
@@ -834,7 +856,7 @@ mod tests {
 
     #[test]
     fn the_follow_damps_the_wheels_speed() {
-        let s = d();
+        let s = fd();
         // On the target (it moves at 250 deg/s, under the slew limit) while the wheel turns right with it: a force to
         // the left, the damping alone (250 / 600 of the full force at strength 0.5, once the speed is smoothed).
         let (mut f, _) = settled_at(0.0, &s);
@@ -849,7 +871,7 @@ mod tests {
 
     #[test]
     fn a_wheel_held_away_from_the_target_stops_the_follow_once() {
-        let s = d();
+        let s = fd();
         let (mut f, _) = settled_at(0.0, &s);
         let _ = f.tick(0.0, 0.0, 4, &s);
         let mut stalls = 0;
@@ -890,15 +912,15 @@ mod tests {
 
     #[test]
     fn the_follow_honours_the_impacts_direction_knob() {
-        let s = d();
+        let s = fd();
         assert_eq!(held_force(20.0, &s), 3300, "impact_strength 0.7: as is");
-        let mut neg = d();
+        let mut neg = fd();
         neg.impact_strength = -0.7;
         assert_eq!(held_force(20.0, &neg), -3300, "negative impact_strength: turned round");
         assert_eq!(held_force(-20.0, &neg), 3300);
         neg.impact_strength = -0.1;
         assert_eq!(held_force(20.0, &neg), -3300, "only the sign counts, not the strength");
-        let mut zero = d();
+        let mut zero = fd();
         zero.impact_strength = 0.0;
         assert_eq!(held_force(20.0, &zero), 3300, "0: as is (+1)");
         // With an inverted axis too: both turn it round.
@@ -908,7 +930,7 @@ mod tests {
 
     #[test]
     fn a_wheel_running_away_from_the_target_stops_the_follow_once() {
-        let s = d();
+        let s = fd();
         // The target holds 0 while the wheel turns right at 200 deg/s (the force pushing the wrong way).
         let (mut f, _) = settled_at(0.0, &s);
         let _ = f.tick(0.0, 0.0, 4, &s);
@@ -946,6 +968,41 @@ mod tests {
         for (k, t) in (8..=400u64).step_by(4).enumerate() {
             let pos = 100.0 - (k as f32 + 1.0) * 0.8;
             assert!(!f.tick(0.0, pos, t, &s).runaway_now);
+        }
+        assert!(!f.stopped());
+    }
+
+    #[test]
+    fn clearing_the_windows_restarts_the_stall_and_runaway_counts_but_keeps_a_stop() {
+        let s = fd();
+        // Stall: far from the target for 800 ms, a tick outside the servo, then 800 ms more: not a stall.
+        let (mut f, _) = settled_at(0.0, &s);
+        let _ = f.tick(0.0, 0.0, 4, &s);
+        for t in (8..=1000u64).step_by(4) {
+            assert!(!f.tick(300.0, 0.0, t, &s).stalled_now, "{t}");
+        }
+        f.clear_windows();
+        for t in (1004..=1900u64).step_by(4) {
+            assert!(!f.tick(300.0, 0.0, t, &s).stalled_now, "{t}: the window started over");
+        }
+        assert!(!f.stopped());
+        let stalled = (1904..=3000u64).step_by(4).filter(|&t| f.tick(300.0, 0.0, t, &s).stalled_now).count();
+        assert_eq!(stalled, 1, "1 s after the restart");
+        // A stop stays through a clear.
+        f.clear_windows();
+        assert!(f.stopped());
+        // Runaway: moving away for 250 ms, cleared, 250 ms more: not a runaway.
+        let (mut f, _) = settled_at(0.0, &s);
+        let _ = f.tick(0.0, 0.0, 4, &s);
+        let mut pos = 0.0f32;
+        for t in (8..=360u64).step_by(4) {
+            pos += 0.8;
+            assert!(!f.tick(0.0, pos, t, &s).runaway_now, "{t}");
+        }
+        f.clear_windows();
+        for t in (364..=600u64).step_by(4) {
+            pos += 0.8;
+            assert!(!f.tick(0.0, pos, t, &s).runaway_now, "{t}: the window started over");
         }
         assert!(!f.stopped());
     }

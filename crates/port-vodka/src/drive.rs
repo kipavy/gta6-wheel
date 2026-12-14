@@ -252,6 +252,13 @@ pub(crate) fn source_read(fake_wheel: bool, wheel_read: bool, pad_read: bool) ->
     }
 }
 
+/// Whether the runtime handles the game's auto-drive this tick: the player drives a car, `autodrive = 1`, and the game
+/// crate detected it. With `autodrive = 0` it is never on: no neutral steering, no Automatic, no clutch suppression,
+/// no follow (the detection's own log lines may still come).
+pub(crate) fn autodrive_active(in_car: bool, setting: bool, detected: bool) -> bool {
+    in_car && setting && detected
+}
+
 /// The input sent to the game while its auto-drive drives: no steering (the wheel turned by the follow must not fight
 /// the AI); the throttle and brake as they are (run 16: during auto-drive the game sets the AI's speed from RT/LT),
 /// the buttons (and the clutch, for the shifter) too, so the player can hold Square/X to take back control.
@@ -1078,6 +1085,20 @@ mod tests {
         assert!((follow_target_deg(-1.0, None, &narrow) + 135.0).abs() < 1e-3);
         assert_eq!(follow_target_deg(f32::NAN, None, &s), 0.0);
         assert_eq!(follow_target_deg(f32::NAN, v, &s), 0.0);
+    }
+
+    #[test]
+    fn autodrive_0_ignores_the_games_auto_drive_entirely() {
+        assert!(autodrive_active(true, true, true));
+        assert!(!autodrive_active(true, false, true), "autodrive = 0: never on, even detected");
+        assert!(!autodrive_active(true, true, false), "not detected");
+        assert!(!autodrive_active(false, true, true), "not driving");
+        // With it off, the tick is the driver's: the steering is not neutralised (the input as it is).
+        let s = Settings { autodrive: false, ..Settings::default() };
+        let mut i = input(0.5, 0.0);
+        i.steer = 0.4;
+        let sent = if autodrive_active(true, s.autodrive, true) { autodrive_input(&i) } else { i };
+        assert_eq!(sent, i);
     }
 
     #[test]

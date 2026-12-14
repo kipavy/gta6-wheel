@@ -459,7 +459,7 @@ pub fn run(dir: &Path) {
 
         // The game's auto-drive (detected by the game crate while the wheel drives a car): the input sent is neutral
         // (buttons kept) and the wheel follows the car; leaving it hands control back at once.
-        let autodrive = in_car && game::autodrive_on();
+        let autodrive = drive::autodrive_active(in_car, user.autodrive, game::autodrive_on());
         if autodrive != was_autodrive {
             was_autodrive = autodrive;
             follow.reset();
@@ -746,7 +746,7 @@ pub fn run(dir: &Path) {
         game::set_impacts_riding(riding);
         game::set_impacts(impacts_detect, s.impact_threshold_g, s.impact_threshold_long_g);
         // Auto-drive follow (`autodrive_follow = 1`): the wheel angle for the game's steering (the vehicle's mapping
-        // run backwards). The fake wheel only logs it, once a second.
+        // run backwards). The fake wheel only logs it, once every 5 s.
         let follow_deg = if autodrive && user.autodrive_follow {
             game::autodrive_steer().map(|w| drive::follow_target_deg(w, steer, &s))
         } else {
@@ -754,7 +754,7 @@ pub fn run(dir: &Path) {
         };
         if user.fake_wheel {
             if let Some(t) = follow_deg {
-                if follow_logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                if follow_logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
                     follow_logged = Some(Instant::now());
                     log::line(format!("autodrive: follow target {t:+.1} wheel deg (fake wheel: no force)"));
                 }
@@ -801,7 +801,7 @@ pub fn run(dir: &Path) {
             // The title's rumble request: from the SDL pads (any of them, VODKA routes it to the last pad used) on
             // the SDL path, else from the XInput virtual pad.
             let rumble = if sdl_live { sdl_hook::take_rumble() } else { xinput_hook::take_rumble() };
-            // Riding as a passenger: the forces on foot (none) and the jolt alone; the wheel does not follow the road.
+            // Riding as a passenger: the damper and the jolt; the wheel does not follow the road.
             // Auto-drive with the follow on: a position servo in place of the centring spring, held through a gap of
             // up to 200 ms (the game's steering or the wheel unread); after a stall or a runaway, the normal effects
             // for the rest of the spell.
@@ -811,6 +811,10 @@ pub fn run(dir: &Path) {
             } else {
                 drive::FollowMode::Normal
             };
+            // Outside the servo (a gap, or the normal effects), the stall and runaway windows start over.
+            if !matches!(mode, drive::FollowMode::Servo { .. }) {
+                follow.clear_windows();
+            }
             let effects = match (riding, mode) {
                 (true, _) => ffb::compute_riding(jolt_now, &s),
                 (false, drive::FollowMode::Servo { target, pos }) => {
