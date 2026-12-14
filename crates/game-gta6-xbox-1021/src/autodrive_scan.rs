@@ -301,7 +301,7 @@ impl AutoScan {
                 let Some(w) = track.words.get_mut(k) else { break };
                 let old = w.last;
                 if w.observe(now, v) {
-                    changed.push(Changed { region: s.region, off: k as u32 * 4, old, new: v, total: w.changes });
+                    changed.push(Changed { region: s.region, off: k as u32 * 4, old, new: v, total: w.changes() });
                 }
             }
         }
@@ -314,7 +314,7 @@ impl AutoScan {
         let mut picks: Vec<(u32, Region, u32, &Word)> = self
             .tracks
             .iter()
-            .flat_map(|t| t.words.iter().enumerate().map(move |(k, w)| (w.changes, t.region, k as u32 * 4, w)))
+            .flat_map(|t| t.words.iter().enumerate().map(move |(k, w)| (w.changes(), t.region, k as u32 * 4, w)))
             .filter(|(n, _, _, w)| w.alive() && (2..=MAX_CHANGES).contains(n))
             .collect();
         picks.sort_by_key(|&(n, r, off, _)| (n, r, off));
