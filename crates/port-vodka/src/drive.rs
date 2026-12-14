@@ -221,7 +221,8 @@ pub(crate) struct DirectAsk<'a> {
     pub s: &'a Settings,
 }
 
-/// The direct-steering target: `(s, lock_deg)`, s = the per-vehicle steering (-1..1 of the game's full lock) for the
+/// The direct-steering target: `(s, lock_deg)`, s = the per-vehicle steering (-1..1 of the game's full lock, positive =
+/// right: the wheel's and the stick's sign; the game crate turns it into the game's left-positive steering) for the
 /// wheel's angle ([`shaping::steer_from_wheel`], no dead zone), with the lock it was computed with. In fake-wheel mode
 /// the same from the pad stick. None (the game's stock steering) unless `steer_direct` is on, the player drives with
 /// input, the test pilot does not, and the mapping is available: `steer_ratio > 0` and the game's lock read in range
@@ -808,6 +809,42 @@ mod tests {
         // A heavy vehicle: the heavy ratio (25 x 22 = 550 > 450: the full lock at the wheel's own stop).
         let heavy = direct_target(&DirectAsk { mass_kg: Some(10_000.0), ..ask(&s, Some(&i)) }).map(|x| x.0);
         assert!(heavy.is_some_and(|t| (t - 187.5 / 450.0).abs() < 1e-4), "{heavy:?}");
+    }
+
+    /// Run 15 (the car steered the wrong way): the target is in the wheel's convention, right positive, the same
+    /// sign as the stick's LX for the same input (the game crate converts it to the game's sign).
+    #[test]
+    fn direct_steering_has_the_stick_s_sign_real_and_fake() {
+        let mut user = Settings::default();
+        user.steer_direct = true;
+        let fake = {
+            let mut u = user.clone();
+            u.fake_wheel = true;
+            fakewheel::settings(&u)
+        };
+        let lock = 38.4f32.to_radians();
+        let v = shaping::vehicle_steer(Some(lock), None, &user).map(|x| x.0);
+        for steer in [1.0f32, 0.6, 0.2, 0.05, -0.05, -0.2, -0.6, -1.0] {
+            let mut i = input(0.0, 0.0);
+            i.steer = steer;
+            // Real wheel: the stick with the per-vehicle mapping. Fake wheel: the phase-1 stick (as drive_pad does).
+            for (s, stick_steer) in [(&user, v), (&fake, None)] {
+                let a = DirectAsk {
+                    steer_direct: true,
+                    in_car: true,
+                    pilot: false,
+                    input: Some(&i),
+                    raw_lock: Some(lock),
+                    mass_kg: None,
+                    s,
+                };
+                let (t, _) = direct_target(&a).expect("mapped");
+                let lx = to_pad(&i, s, true, 0, stick_steer).lx;
+                assert!(lx != 0 && t != 0.0, "steer {steer}: lx {lx} target {t}");
+                assert_eq!(t > 0.0, lx > 0, "steer {steer}: target {t} and stick {lx} agree in sign");
+                assert_eq!(t > 0.0, steer > 0.0, "right (positive) gives a positive target");
+            }
+        }
     }
 
     #[test]

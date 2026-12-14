@@ -51,13 +51,14 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static APPLIED_O: AtomicU64 = AtomicU64::new(0);
 static COUNTS: Counts = Counts::new();
 
-/// The runtime, every tick: the target steering `s` (-1..1 of the game's full lock) and the lock (degrees) it was
-/// computed with, or None when direct steering is not wanted (`steer_direct = 0`, not driving, no wheel input, the
-/// test pilot, no mapping). None clears [`PLAYER_O`] at once.
+/// The runtime, every tick: the target steering `s` in the wheel's convention (-1..1 of the game's full lock,
+/// **positive = right**, the sign of the stick's LX for the same input) and the lock (degrees) it was computed with,
+/// or None when direct steering is not wanted (`steer_direct = 0`, not driving, no wheel input, the test pilot, no
+/// mapping). Stored in the game's convention ([`game_steer`]). None clears [`PLAYER_O`] at once.
 pub fn set_steer_direct(target: Option<(f32, f32)>) {
     match target {
         Some((s, lock_deg)) => {
-            TARGET.store(s.to_bits(), Relaxed);
+            TARGET.store(game_steer(s).to_bits(), Relaxed);
             LOCK_DEG.store(lock_deg.to_bits(), Relaxed);
             // The time last, a Release store: a hook that loads it first (Acquire), then the target, sees this target
             // (or a newer one) whenever it sees this time.
@@ -68,6 +69,14 @@ pub fn set_steer_direct(target: Option<(f32, f32)>) {
             PLAYER_O.store(0, SeqCst);
         }
     }
+}
+
+/// The game's steering (the hooked function's xmm1, Y+0x1b8, Y+0x1bc "desired") is **positive to the left**: the
+/// opposite sign of the pad's LX and of the wheel (positive = right). Run 15, stock path: LX -1.000 (cmd_steer, full
+/// left) gave desired +1.000 and wheels(deg) +21.3/+18.1; direct with xmm1 = +1 gave wheels +38.4, xmm1 = -1 gave
+/// -38.4. So xmm1 = -s for a wheel-convention s. (Phase 2a published s unconverted: the car steered the wrong way.)
+pub(crate) fn game_steer(s: f32) -> f32 {
+    -s
 }
 
 /// The game's auto-drive is on (to be wired when it is detected): direct steering stands aside while it is.
@@ -337,6 +346,18 @@ mod tests {
     }
 
     #[test]
+    fn the_wheel_s_right_is_the_game_s_negative_steering() {
+        // Run 15: LX full left (-1) gave the game's desired +1 and positive wheel angles; xmm1 = +1 gave +38.4 deg.
+        assert_eq!(game_steer(1.0), -1.0, "full right on the wheel: the game's -1");
+        assert_eq!(game_steer(-0.25), 0.25, "left: positive for the game");
+        assert_eq!(game_steer(0.0), 0.0);
+        set_autodrive(false);
+        set_steer_direct(Some((0.4, 38.4)));
+        assert_eq!(f32::from_bits(TARGET.load(SeqCst)), -0.4, "stored in the game's sign");
+        set_steer_direct(None);
+    }
+
+    #[test]
     fn the_target_is_clamped_to_the_full_lock() {
         let d = |t| decide(O, O, 1, 1000, 1000, t);
         assert_eq!(d(1.7), Some(1.0));
@@ -442,14 +463,14 @@ mod tests {
         set_steer_direct(Some((0.7, 38.4)));
         PLAYER_O.store(O, SeqCst);
         let _ = COUNTS.take();
-        assert_eq!(f(O, 0.3, 0.0, 0.1, 1, 0), 0.7, "mode 1: steer = target, offset 0");
-        assert_eq!(f(O, 0.3, 0.0, 0.1, 2, 0), 0.7, "mode 2");
+        assert_eq!(f(O, 0.3, 0.0, 0.1, 1, 0), -0.7, "mode 1: steer = the target in the game's sign (0.7 right = -0.7), offset 0");
+        assert_eq!(f(O, 0.3, 0.0, 0.1, 2, 0), -0.7, "mode 2");
         assert_eq!(f(O, 0.3, 0.0, 0.1, 3, 0), 0.3 + 0.1, "mode 3: untouched");
         assert_eq!(f(O, 0.3, 0.0, 0.1, 0, 0), 0.3 + 0.1, "mode 0: untouched");
         assert_eq!(f(O + 0x10, 0.3, 0.0, 0.1, 1, 0), 0.3 + 0.1, "another vehicle: untouched");
         set_steer_direct(Some((1.8, 38.4)));
         PLAYER_O.store(O, SeqCst);
-        assert_eq!(f(O, 0.3, 0.0, 0.1, 1, 0), 1.0, "clamped");
+        assert_eq!(f(O, 0.3, 0.0, 0.1, 1, 0), -1.0, "clamped (1.8 right: the full lock right, -1 for the game)");
         let c = COUNTS.take();
         assert_eq!(c, CountSnap { overrides: 3, passes: [1, 0, 0, 1, 0] });
         assert_eq!(APPLIED_O.load(Relaxed), O);
