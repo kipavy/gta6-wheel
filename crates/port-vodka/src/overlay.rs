@@ -397,6 +397,11 @@ struct Painter {
 
 impl Painter {
     fn sync(&mut self, hwnd: HWND) {
+        // Turned off (too many failed paints): hidden for good, even if GDI recovers.
+        if failed() {
+            self.hide(hwnd);
+            return;
+        }
         let (game, frame) = {
             let s = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
             (s.game, s.frame.clone())

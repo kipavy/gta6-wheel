@@ -136,6 +136,12 @@ impl MenuRt {
             }
             self.flush(t.now_ms);
             self.masker.clear();
+            // The overlay told closed too: it never redraws a frozen menu.
+            let game = t.game.map_or(0, |h| h as usize);
+            if self.sent.as_ref() != Some(&(game, None)) {
+                overlay::set(game, None);
+                self.sent = Some((game, None));
+            }
             return Mask::default();
         }
         // Read focused or not: a button held through a focus change is still released on time.

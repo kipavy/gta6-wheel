@@ -670,16 +670,20 @@ pub fn write_keys(path: &std::path::Path, edits: &[(&str, String)]) -> std::io::
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    {
+    let written = (|| {
         use std::io::Write;
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(&text)?;
         // On disk before it replaces the original: a crash right after the rename never leaves an empty ini.
         file.sync_all()?;
-    }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        // No temporary file left behind, whichever step failed.
         let _ = std::fs::remove_file(&tmp);
-    })
+    }
+    written
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
