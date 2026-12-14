@@ -1044,7 +1044,7 @@ fn forward_count(shape: u64) -> Option<i32> {
 /// What a shape seen at an update says, against the one `told` at `told_at`: None, nothing to do; Some(None), the
 /// first one for this car (remembered, the found line told it); Some(Some(line)), a change to tell (at most every
 /// [`SHAPE_TELL_MS`]).
-fn shape_news(told: u64, shape: u64, told_at: u64, now: u64) -> Option<Option<String>> {
+fn shape_news(told: u64, shape: u64, told_at: u64, now: u64, _seen: &[u64]) -> Option<Option<String>> {
     if shape == told || shape == 0 {
         return None;
     }
@@ -1872,7 +1872,7 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     SHAPE.store(shape, Relaxed);
     let told = SHAPE_TOLD.load(Relaxed);
     if told != shape {
-        if let Some(line) = shape_news(told, shape, SHAPE_TOLD_AT.load(Relaxed), now) {
+        if let Some(line) = shape_news(told, shape, SHAPE_TOLD_AT.load(Relaxed), now, &[]) {
             // One overlapping update tells it.
             if SHAPE_TOLD.compare_exchange(told, shape, Relaxed, Relaxed).is_ok() {
                 SHAPE_TOLD_AT.store(now, Relaxed);
@@ -2902,14 +2902,19 @@ mod tests {
         capped.highest = 2;
         assert_eq!(forward_count(shape_of(&capped)), Some(2), "the game's highest allowed counts");
         // The first shape for this car: remembered silently (the found line told it).
-        assert_eq!(shape_news(0, s1, 0, 100), Some(None));
-        assert_eq!(shape_news(s1, s1, 100, 200), None, "unchanged");
+        assert_eq!(shape_news(0, s1, 0, 100, &[]), Some(None));
+        assert_eq!(shape_news(s1, s1, 100, 200, &[s1]), None, "unchanged");
         // A change: told, at most every 2 s.
-        assert_eq!(shape_news(s1, s7, 100, 1000), None, "within 2 s of the last");
+        assert_eq!(shape_news(s1, s7, 100, 1000, &[s1]), None, "within 2 s of the last");
         assert_eq!(
-            shape_news(s1, s7, 100, 2100),
+            shape_news(s1, s7, 100, 2100, &[s1]),
             Some(Some("gearbox: gear count now 7 (6 forward gear(s) allowed: indices 0..=6, first 1)".to_owned()))
         );
+        // De-dup: a shape already seen for this car (told, or the found one) is remembered silently when it comes
+        // back (a cap flapping on and off logs each shape once per car).
+        assert_eq!(shape_news(s7, s1, 2100, 9000, &[s1, s7]), Some(None), "back to the found shape");
+        assert_eq!(shape_news(s1, s7, 9000, 20000, &[s1, s7]), Some(None), "back to a told shape");
+        assert_eq!(shape_news(s1, shape_of(&capped), 9000, 20000, &[s1, s7]).map(|l| l.is_some()), Some(true), "a new one");
     }
 
     #[test]

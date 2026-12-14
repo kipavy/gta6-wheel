@@ -236,7 +236,7 @@ pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
     // Judged on the measured trusted matrix speed only (never the prediction, never the gearbox estimate).
     let measured = d.matrix.map(|(v, _)| v);
     let handbrake = routing.is_some()
-        && pedals::hold_with_handbrake(gear, d.out.mode, measured, gas, brake, d.handbrake_held);
+        && pedals::hold_with_handbrake(gear, d.out.mode, measured, speed, gas, brake, d.handbrake_held);
     if handbrake {
         pad.buttons |= XI_RB;
     }
@@ -392,8 +392,9 @@ mod tests {
 
     #[test]
     fn the_brake_at_a_stop_presses_the_handbrake_r13() {
-        // Any gear, measured stopped (under 1.5 km/h), brake pressed: RB, no trigger.
-        for (gear, matrix) in [(1, (0.0, 0.0)), (2, (1.4, -30.0)), (0, (-1.0, 0.0)), (-1, (0.5, 0.0))] {
+        // Any gear, measured stopped (at or under 2 km/h, where the brake lets go), brake pressed: RB, no trigger.
+        let stops = [(1, (0.0, 0.0)), (2, (1.4, -30.0)), (2, (1.8, 0.0)), (2, (2.6, -30.0)), (0, (-1.0, 0.0))];
+        for (gear, matrix) in stops.into_iter().chain([(-1, (0.5, 0.0)), (-1, (-2.0, 0.0))]) {
             let d = tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(gear), car(gear), Some(matrix));
             assert!(d.handbrake, "gear {gear} {matrix:?}");
             assert_eq!((d.pad.lt, d.pad.rt, d.pad.buttons & XI_RB), (0, 0, XI_RB), "gear {gear}");
@@ -411,7 +412,7 @@ mod tests {
         assert_eq!((d.routing, d.handbrake), (Some(SpeedSource::Gearbox), false));
         // Rolling, brake released, throttle pressed, automatic, no gearbox, on foot: no handbrake.
         let off = [
-            tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(2), car(2), Some((1.6, 0.0))),
+            tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(2), car(2), Some((2.1, 0.0))),
             tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(2), car(2), Some((20.0, 0.0))),
             tick(0.0, 0.0, GearMode::HPattern, GearCommand::Hold(2), car(2), Some((0.0, 0.0))),
             tick(0.4, 0.8, GearMode::HPattern, GearCommand::Hold(1), car(1), Some((0.0, 0.0))),
@@ -489,7 +490,7 @@ mod tests {
             })
             .handbrake
         };
-        assert!(!step(2.5, false), "not engaged over 1.5 km/h");
+        assert!(!step(2.5, false), "not engaged over 2 km/h (the brake brakes there)");
         assert!(step(2.5, true), "held: stays under 3 km/h");
         assert!(!step(3.1, true), "lets go over 3 km/h");
         // Pushed around 2 km/h on a slope once held: no alternation (the brake would flip LT / RB each tick).

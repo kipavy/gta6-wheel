@@ -177,10 +177,12 @@ pub fn hold_with_handbrake(
     gear: Option<i32>,
     mode: GearMode,
     measured_kmh: Option<f32>,
+    predicted_kmh: f32,
     throttle: f32,
     brake: f32,
     held: bool,
 ) -> bool {
+    let _ = predicted_kmh;
     let limit = if held { HOLD_RELEASE_KMH } else { HOLD_ENGAGE_KMH };
     gear.is_some()
         && mode != GearMode::Automatic
@@ -198,12 +200,19 @@ mod tests {
 
     #[test]
     fn the_brake_at_a_stop_holds_with_the_handbrake() {
-        let hold = |gear, mode, v: Option<f32>, throttle, brake, held| hold_with_handbrake(gear, mode, v, throttle, brake, held);
+        // Steady speeds: the prediction is the measured speed.
+        let hold = |gear, mode, v: Option<f32>, throttle, brake, held| {
+            hold_with_handbrake(gear, mode, v, v.unwrap_or(0.0), throttle, brake, held)
+        };
         for gear in [-1, 0, 1, 3] {
             assert!(hold(Some(gear), H, Some(0.0), 0.0, 0.8, false), "gear {gear}");
             assert!(hold(Some(gear), SEQ, Some(-1.4), 0.0, 0.3, false), "gear {gear}");
         }
-        assert!(!hold(Some(1), H, Some(1.5), 0.0, 0.8, false), "engages only under 1.5 km/h");
+        // Stopped as the brake pedal counts it: the hold takes over where the brake lets go (2 km/h).
+        assert!(hold(Some(2), H, Some(1.8), 0.0, 0.8, false), "1.8 km/h: the brake sends nothing, the hold holds");
+        assert!(hold(Some(2), SEQ, Some(STOPPED_KMH), 0.0, 1.0, false), "at 2 km/h exactly");
+        assert!(hold(Some(-1), H, Some(-2.0), 0.0, 1.0, false), "reverse, at 2 km/h backward");
+        assert!(!hold(Some(1), H, Some(2.01), 0.0, 0.8, false), "over 2 km/h the brake brakes (LT)");
         assert!(!hold(Some(1), H, Some(5.0), 0.0, 0.8, false), "rolling: the brake brakes");
         assert!(!hold(Some(-1), H, Some(-2.5), 0.0, 0.8, false));
         assert!(!hold(Some(1), H, None, 0.0, 0.8, false), "no measured speed (gearbox estimate): never");
@@ -214,22 +223,78 @@ mod tests {
         assert!(!hold(Some(1), GearMode::Automatic, Some(0.0), 0.0, 0.8, false), "automatic: stock");
         assert!(!hold(None, H, Some(0.0), 0.0, 0.8, false), "no gearbox: stock");
         assert!(!hold(Some(1), H, Some(f32::NAN), 0.0, 0.8, true), "unknown speed");
+        // Braking: the prediction reads the stop before the measured speed does. Under 3 km/h measured it holds
+        // (the brake already let go); braking hard faster than that (or an impact), never.
+        assert!(hold_with_handbrake(Some(2), H, Some(2.6), predicted_kmh(2.6, -30.0), 0.0, 1.0, false));
+        assert!(hold_with_handbrake(Some(-1), H, Some(-2.9), predicted_kmh(-2.9, 20.0), 0.0, 1.0, false));
+        assert!(!hold_with_handbrake(Some(2), H, Some(3.6), predicted_kmh(3.6, -100.0), 0.0, 1.0, false));
+        assert!(!hold_with_handbrake(Some(2), H, Some(20.0), predicted_kmh(20.0, -2000.0), 0.0, 1.0, false));
+        assert!(!hold_with_handbrake(Some(2), H, Some(2.6), f32::NAN, 0.0, 1.0, false), "unknown prediction");
+    }
+
+    /// Whether the brake pedal (fully pressed) acts this tick, braking through a trigger or holding with the
+    /// handbrake, and whether it holds.
+    fn brake_acts(gear: i32, mode: GearMode, v: f32, a: f32, held: bool) -> (bool, bool) {
+        let predicted = predicted_kmh(v, a);
+        let (lt, rt) = map_pedals(Some(gear), mode, predicted, 0.0, 1.0);
+        let hold = hold_with_handbrake(Some(gear), mode, Some(v), predicted, 0.0, 1.0, held);
+        (lt > 0.0 || rt > 0.0 || hold, hold)
+    }
+
+    #[test]
+    fn the_brake_pedal_held_at_a_stop_never_lets_the_car_creep() {
+        // Every speed under 3 km/h, steady or braking: the brake pedal held either brakes or holds, never nothing
+        // (in-game run: the brake let go under 2 km/h, the hold engaged only under 1.5, the car crept in 2nd).
+        for mode in [H, SEQ] {
+            for (gear, sign) in [(1, 1.0f32), (2, 1.0), (0, 1.0), (-1, -1.0)] {
+                for a in [0.0f32, 5.0, 15.0, 29.0] {
+                    for i in 0..300 {
+                        let v = sign * i as f32 * 0.01;
+                        // Slowing down: the acceleration against the motion.
+                        let (acts, _) = brake_acts(gear, mode, v, -sign * a, false);
+                        assert!(acts, "{mode:?} gear {gear}: {v:+.2} km/h slowing by {a} km/h/s, the brake does nothing");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_pilot_step_c_trace_holds_then_lets_go() {
+        // Step c of the in-game run: 2.06 down to 1.12 km/h in 2nd, the brake held (then released).
+        let trace = [2.06f32, 1.95, 1.52, 1.80, 2.06, 1.70, 1.40, 1.12];
+        let mut held = false;
+        let mut prev = 2.06f32;
+        for (i, v) in trace.into_iter().enumerate() {
+            let a = (v - prev) / 0.016;
+            prev = v;
+            let (acts, now) = brake_acts(2, SEQ, v, a, held);
+            assert!(acts, "tick {i}: {v} km/h, the brake does nothing");
+            if i > 0 {
+                assert!(now, "tick {i}: {v} km/h, the handbrake holds from the first tick at or under 2 km/h");
+            }
+            held = now;
+        }
+        assert!(held);
+        // Released: let go at once.
+        assert!(!hold_with_handbrake(Some(2), SEQ, Some(1.12), 1.12, 0.0, 0.0, held));
     }
 
     #[test]
     fn the_handbrake_has_hysteresis() {
+        let hold = |gear, v: f32, held| hold_with_handbrake(Some(gear), H, Some(v), v, 0.0, 0.8, held);
         // Held: stays up to 3 km/h (pushed on a slope, noise), lets go over it.
-        assert!(hold_with_handbrake(Some(1), H, Some(2.9), 0.0, 0.8, true));
-        assert!(hold_with_handbrake(Some(-1), H, Some(-2.5), 0.0, 0.8, true));
-        assert!(!hold_with_handbrake(Some(1), H, Some(3.0), 0.0, 0.8, true));
+        assert!(hold(1, 2.9, true));
+        assert!(hold(-1, -2.5, true));
+        assert!(!hold(1, 3.0, true));
         // A speed wandering around 2 km/h: one engagement, no alternation.
         let mut held = false;
         let mut changes = 0;
-        for (i, v) in [2.4, 1.9, 1.4, 2.1, 1.8, 2.6, 2.2, 1.7, 2.5, 1.0, 0.0].into_iter().enumerate() {
-            let now = hold_with_handbrake(Some(2), H, Some(v), 0.0, 1.0, held);
+        for (i, v) in [2.4, 2.1, 1.9, 1.4, 2.1, 1.8, 2.6, 2.2, 1.7, 2.5, 1.0, 0.0].into_iter().enumerate() {
+            let now = hold(2, v, held);
             if now != held {
                 changes += 1;
-                assert!(now && v < HOLD_ENGAGE_KMH, "tick {i}: only engages, under 1.5 km/h");
+                assert!(now && v <= STOPPED_KMH, "tick {i}: only engages, at or under 2 km/h");
             }
             held = now;
         }

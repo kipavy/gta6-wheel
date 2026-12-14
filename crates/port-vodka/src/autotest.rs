@@ -820,6 +820,9 @@ mod tests {
         no_first: bool,
         wrong_first: bool,
         no_drive: bool,
+        /// In a forward gear with nothing holding it (no brake trigger, no handbrake), the car creeps at idle (in-game
+        /// run: 1-2 km/h in 2nd once the brake let go).
+        creeps: bool,
         /// What the box allows (the sample's forward gears).
         forward_gears: Option<i32>,
     }
@@ -845,6 +848,7 @@ mod tests {
                 no_first: false,
                 wrong_first: false,
                 no_drive: false,
+                creeps: false,
                 forward_gears: Some(6),
             }
         }
@@ -932,6 +936,9 @@ mod tests {
             if self.rolls_back && self.v.abs() < 2.0 {
                 self.v -= 3.0 * dt;
             }
+            if self.creeps && self.gear > 0 && lt == 0.0 && !handbrake && self.v.abs() < 3.0 {
+                self.v += 2.0 * dt;
+            }
             self.toward_zero(1.0);
             if self.lurch && !self.lurched && self.gear < 0 && before != 0.0 && self.v == 0.0 {
                 self.lurched = true;
@@ -1004,9 +1011,10 @@ mod tests {
                 GearCommand::Hold(0),
                 GearCommand::Hold(1),
                 GearCommand::Hold(-1),
+                GearCommand::Hold(1),
                 GearCommand::Hold(0)
             ],
-            "1st, 2nd (and braking in it), neutral, 1st, reverse (and braking in it), neutral"
+            "1st, 2nd (and braking in it), neutral, 1st, reverse (and braking in it), 1st then neutral (a real N)"
         );
         assert!(lines.iter().any(|l| l == "autotest: done; normal control restored"));
         // Each step is announced before its verdict, in order.
@@ -1041,9 +1049,11 @@ mod tests {
         assert_eq!(controls(4, true), Controls { command: GearCommand::Hold(1), throttle: 0.0, brake: 0.0 });
         assert_eq!(controls(5, true), Controls { command: GearCommand::Hold(-1), throttle: 0.4, brake: 0.0 });
         assert_eq!(controls(6, true), Controls { command: GearCommand::Hold(-1), throttle: 0.0, brake: 1.0 });
+        // h: 1st until it is shown (so N leaves 1st engaged under it, not R), then neutral; never any throttle.
+        assert_eq!(controls(7, false), Controls { command: GearCommand::Hold(1), throttle: 0.0, brake: 0.0 });
         assert_eq!(controls(7, true), Controls { command: GearCommand::Hold(0), throttle: 0.0, brake: 0.0 });
         // Until the step's gear is shown: no throttle (the brake and the command stay).
-        for step in 0..STEPS {
+        for step in 0..STEPS - 1 {
             let (shown, waiting) = (controls(step, true), controls(step, false));
             assert_eq!(waiting, Controls { throttle: 0.0, ..shown }, "step {step}");
         }
@@ -1245,8 +1255,8 @@ mod tests {
         assert!(lines.last().is_some_and(|l| l.starts_with("autotest: summary 7/8 PASS (failed: g)")), "{lines:#?}");
     }
 
-    #[test]
-    fn step_h_needs_neutral_shown_then_lets_go() {
+    /// A pilot at step h, every earlier step passed, the car stopped in R (as step g leaves it).
+    fn at_step_h() -> Pilot {
         let mut p = started();
         // Straight to h, through the private state: every earlier step done.
         if let Some(r) = p.run.as_mut() {
@@ -1254,15 +1264,61 @@ mod tests {
             r.passed = 7;
             r.track = Track::new(0, 0.0, 800.0, Some(-1));
         }
+        p
+    }
+
+    #[test]
+    fn step_h_ends_in_a_real_neutral_through_first_then_lets_go() {
+        let mut p = at_step_h();
+        // From R: 1st first, so neutral leaves 1st engaged under it (our neutral keeps the engaged gear), not R.
+        let first = Controls { command: GearCommand::Hold(1), throttle: 0.0, brake: 0.0 };
         let out = p.tick(&sample(100, 0.0, -1, 800.0), None);
-        assert_eq!(out.controls, Some(controls(7, false)));
-        let out = p.tick(&sample(500, 0.0, -1, 800.0), None);
-        assert_eq!(out.lines.first().map(String::as_str), Some("autotest: step h FAIL (gear R)"));
-        assert_eq!(out.lines.last().map(String::as_str), Some("autotest: summary 7/8 PASS (failed: h)"));
+        assert_eq!(out.controls, Some(first));
+        let out = p.tick(&sample(600, 0.0, -1, 800.0), None);
+        assert!(out.lines.is_empty(), "no verdict while R is shown: {:?}", out.lines);
+        assert_eq!(out.controls, Some(first));
+        // 1st shown: neutral.
+        let neutral = Controls { command: GearCommand::Hold(0), throttle: 0.0, brake: 0.0 };
+        let out = p.tick(&sample(800, 0.0, 1, 800.0), None);
+        assert_eq!((out.controls, out.lines.is_empty()), (Some(neutral), true));
+        let out = p.tick(&sample(900, 0.0, 0, 800.0), None);
+        assert_eq!((out.controls, out.lines.is_empty()), (Some(neutral), true));
+        let out = p.tick(&sample(1396, 0.0, 0, 800.0), None);
+        assert_eq!((out.controls, out.lines.is_empty()), (Some(neutral), true), "{:?}", out.lines);
+        // N shown for 0.5 s: passed, control back to the driver.
+        let out = p.tick(&sample(1400, 0.0, 0, 800.0), None);
+        assert_eq!(
+            out.lines.first().map(String::as_str),
+            Some("autotest: step h PASS (gear N, 1st engaged under it: 1 shown after 800 ms, N 100 ms later)")
+        );
+        assert_eq!(out.lines.last().map(String::as_str), Some("autotest: summary 8/8 PASS"));
         assert_eq!((out.controls, out.ended), (None, true));
         assert!(!p.active());
         // Not running: nothing.
-        assert_eq!(p.tick(&sample(600, 0.0, 0, 800.0), None), Out::default());
+        assert_eq!(p.tick(&sample(1500, 0.0, 0, 800.0), None), Out::default());
+    }
+
+    #[test]
+    fn step_h_never_passes_on_neutral_over_reverse() {
+        // N shown while 1st never was (our cut with R still engaged under it): not a real N, the step times out.
+        let mut p = at_step_h();
+        for t in (4..8000).step_by(4) {
+            let out = p.tick(&sample(t, 0.0, 0, 800.0), None);
+            assert!(out.lines.is_empty(), "{t} ms: {:?}", out.lines);
+        }
+        let out = p.tick(&sample(8000, 0.0, 0, 800.0), None);
+        let first = out.lines.first().cloned().unwrap_or_default();
+        assert!(first.starts_with("autotest: step h FAIL (timeout after 8.0 s"), "{first}");
+        assert_eq!(out.lines.last().map(String::as_str), Some("autotest: summary 7/8 PASS (failed: h)"));
+        assert_eq!((out.controls, out.ended), (None, true));
+    }
+
+    #[test]
+    fn step_c_stops_a_car_that_creeps_in_gear() {
+        // In-game run: the brake let go under 2 km/h but the handbrake held only under 1.5; the car crept in 2nd.
+        let (lines, _) = run(Sim { creeps: true, ..Sim::new() });
+        all_pass(&lines);
+        assert!(step_line(&lines, 'c').contains("end +0.00 km/h"), "{}", step_line(&lines, 'c'));
     }
 
     #[test]

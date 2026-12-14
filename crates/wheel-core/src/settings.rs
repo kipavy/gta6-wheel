@@ -608,6 +608,22 @@ mod tests {
     }
 
     #[test]
+    fn a_non_utf8_ini_still_loads_its_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "gta6wheel-test-latin1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gta6_wheel.ini");
+        // Saved as Latin-1 by an old editor: "é" is the single byte 0xE9 (not UTF-8).
+        std::fs::write(&path, b"# r\xe9glages\nspring = 70\n").unwrap();
+        let (_, s) = Watcher::new(path);
+        assert_eq!(s.spring, 70, "one bad byte in a comment must not drop every setting");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn fake_mode_key_parses_key_names() {
         assert_eq!(Settings::default().fake_mode_key, VK_INSERT, "Insert by default, not F11 (Kerosene's noclip)");
         for (name, vk) in [
