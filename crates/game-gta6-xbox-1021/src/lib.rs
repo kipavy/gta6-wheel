@@ -8,6 +8,7 @@ pub mod gearbox;
 pub mod image;
 mod impacts;
 pub mod player;
+mod autodrive_scan;
 mod research;
 mod slowmo;
 mod timescale;
@@ -21,5 +22,5 @@ pub use gearbox::{
 pub use player::{game_in_play, player_vehicle, vehicle_motion, PlayerVehicle, VehicleKind};
 pub use impacts::{latest_jolt, retracted_jolt, set_impacts};
 pub use slowmo::slow_motion_within;
-pub use research::set_research;
+pub use research::{set_commanded, set_research};
 pub use vehicle::{player_linked, player_mass, player_steer_lock};

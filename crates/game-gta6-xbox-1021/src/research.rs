@@ -10,7 +10,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use crate::player::{drivetrain_of, ptr_ok, veh_comp, Drivetrain, Mem, GB_GEARS};
 
@@ -23,6 +23,26 @@ pub fn set_research(on: bool) {
 
 pub(crate) fn on() -> bool {
     ON.load(Relaxed)
+}
+
+/// What the mod last sent the game (packed by [`pack_cmd`]; 0: nothing sent).
+static CMD: AtomicU64 = AtomicU64::new(0);
+
+/// The runtime, every tick: the virtual pad's LX and triggers as sent to the game (`None`: no input sent). One
+/// relaxed store, for the research line.
+pub fn set_commanded(sent: Option<(i16, u8, u8)>) {
+    CMD.store(pack_cmd(sent), Relaxed);
+}
+
+/// `(lx, lt, rt)` in one word: bit 63 sent, LX in bits 16..32, LT in 8..16, RT in 0..8.
+pub(crate) fn pack_cmd(sent: Option<(i16, u8, u8)>) -> u64 {
+    todo!()
+}
+
+/// `cmd_steer=+0.500 cmd_gas=1.00 cmd_brake=0.00` from a packed word: LX normalised to -1..1, the game's
+/// throttle (RT) and brake (LT) to 0..1; `?` when nothing was sent.
+pub(crate) fn cmd_text(word: u64) -> String {
+    todo!()
 }
 
 /// In S: D (the per-model steering/handling block), the wheel count (i32) and list, steering and desired steering.
@@ -526,6 +546,18 @@ mod tests {
         let (found, unreadable) = scan_region(&Mem(&read), base);
         assert_eq!(found, vec![(0x8, 1600.0), (0x3fc, 12_000.0)]);
         assert_eq!(unreadable, vec![0x100]);
+    }
+
+    #[test]
+    fn the_commanded_inputs_round_trip_normalised() {
+        assert_eq!(cmd_text(pack_cmd(None)), "cmd_steer=? cmd_gas=? cmd_brake=?");
+        assert_eq!(cmd_text(pack_cmd(Some((16384, 0, 255)))), "cmd_steer=+0.500 cmd_gas=1.00 cmd_brake=0.00");
+        assert_eq!(cmd_text(pack_cmd(Some((-32768, 128, 0)))), "cmd_steer=-1.000 cmd_gas=0.00 cmd_brake=0.50");
+        assert_eq!(cmd_text(pack_cmd(Some((0, 0, 0)))), "cmd_steer=+0.000 cmd_gas=0.00 cmd_brake=0.00");
+        assert_eq!(cmd_text(pack_cmd(Some((32767, 255, 255)))), "cmd_steer=+1.000 cmd_gas=1.00 cmd_brake=1.00");
+        set_commanded(Some((-16384, 0, 0)));
+        assert_eq!(cmd_text(CMD.load(Relaxed)), "cmd_steer=-0.500 cmd_gas=0.00 cmd_brake=0.00");
+        set_commanded(None);
     }
 
     #[test]
