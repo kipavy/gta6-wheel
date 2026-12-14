@@ -2,6 +2,7 @@
 
 pub mod dinput;
 pub mod ffb;
+pub mod impact;
 pub mod log;
 pub mod pedals;
 pub mod settings;

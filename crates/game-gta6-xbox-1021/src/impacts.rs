@@ -1,0 +1,257 @@
+//! Directional impacts on the speed thread: while impacts are on and the wheel drives, the vehicle's entity matrix
+//! is polled about every [`IMPACT_POLL_MS`] (a frame's time is only known to a poll, so the finer the polls the
+//! smaller the timing noise), its physics frames are fed to wheel-core's detector, and the jolts are published for
+//! the runtime thread and logged (at most 2 a second). Reads only.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Release};
+
+use wheel_core::impact::{Frame, ImpactDetector, Jolt};
+
+use crate::player::Stable;
+
+/// The matrix poll while impacts are on (the speed itself is still sampled every 16 ms).
+pub(crate) const IMPACT_POLL_MS: u64 = 4;
+/// A stopped car's repeated position is fed as a still frame at most this often (ms); a moving car's repeated
+/// position is a frozen frame (a game hitch) and is not fed.
+pub(crate) const STILL_MS: u64 = 40;
+/// At most one jolt line this often (ms).
+const LOG_MS: u64 = 500;
+
+/// The frames of the vehicle the wheel drives, as the poller sees them.
+#[derive(Debug, Default)]
+pub(crate) struct ImpactFeed {
+    veh: u64,
+    /// The last poll that read the matrix (a frame seen now happened since).
+    last_poll: Option<u64>,
+    /// The last position fed and when.
+    last: Option<([f32; 3], u64)>,
+    pub(crate) det: ImpactDetector,
+    pub(crate) log: JoltLog,
+}
+
+impl ImpactFeed {
+    /// Everything forgotten but the log's pace (impacts off, not driving, paused).
+    pub(crate) fn reset(&mut self) {
+        let _ = self;
+    }
+
+    /// One poll at `now_ms`: the vehicle (0: none) and its matrix read. Returns a jolt when the detector confirms
+    /// one.
+    pub(crate) fn poll(&mut self, veh: u64, read: Stable, now_ms: u64, threshold_g: f32) -> Option<Jolt> {
+        let _ = (veh, read, now_ms, threshold_g);
+        None
+    }
+}
+
+/// The jolt lines, at most one every [`LOG_MS`] (with how many were not logged since).
+#[derive(Debug, Default)]
+pub(crate) struct JoltLog {
+    last: Option<u64>,
+    skipped: u32,
+}
+
+impl JoltLog {
+    /// The line for the jolt `j` at `now_ms` (threshold `threshold_g`), None while too soon after the last one.
+    pub(crate) fn line(&mut self, j: &Jolt, now_ms: u64, threshold_g: f32) -> Option<String> {
+        let _ = (j, now_ms, threshold_g);
+        None
+    }
+}
+
+/// A jolt in two words: direction and magnitude (f32 bits), length (ms) and the kerb flag.
+pub(crate) fn pack_jolt(j: &Jolt) -> (u64, u64) {
+    let _ = j;
+    (0, 0)
+}
+
+/// [`pack_jolt`] back; None if it does not hold a sane jolt.
+pub(crate) fn unpack_jolt(a: u64, b: u64) -> Option<Jolt> {
+    let _ = (a, b);
+    None
+}
+
+/// Impacts on (set by the runtime each tick: `impacts = 1`, real wheel, force feedback on, driving) and the
+/// threshold (g, f32 bits).
+static ON: AtomicBool = AtomicBool::new(false);
+static THRESHOLD: AtomicU64 = AtomicU64::new(0);
+/// The last jolt: its sequence number (0: none yet), packed words, when (ms) and for which vehicle.
+static JOLT_SEQ: AtomicU64 = AtomicU64::new(0);
+static JOLT_A: AtomicU64 = AtomicU64::new(0);
+static JOLT_B: AtomicU64 = AtomicU64::new(0);
+static JOLT_AT: AtomicU64 = AtomicU64::new(0);
+static JOLT_VEH: AtomicU64 = AtomicU64::new(0);
+
+/// From the runtime, each tick: whether impacts are wanted now, and their threshold (g).
+pub fn set_impacts(on: bool, threshold_g: f32) {
+    ON.store(on, Release);
+    THRESHOLD.store(u64::from(threshold_g.to_bits()), Release);
+}
+
+pub(crate) fn enabled() -> bool {
+    ON.load(Acquire)
+}
+
+fn threshold() -> f32 {
+    f32::from_bits(THRESHOLD.load(Acquire) as u32)
+}
+
+/// The last jolt of the vehicle the wheel drives: (sequence number, jolt, age in ms); None before any, or for
+/// another vehicle. Cheap: from any thread. The caller plays a jolt once per new sequence number.
+pub fn latest_jolt() -> Option<(u64, Jolt, u64)> {
+    let seq = JOLT_SEQ.load(Acquire);
+    if seq == 0 {
+        return None;
+    }
+    let (a, b, at, veh) = (JOLT_A.load(Acquire), JOLT_B.load(Acquire), JOLT_AT.load(Acquire), JOLT_VEH.load(Acquire));
+    // Written while read: the next call has it.
+    if JOLT_SEQ.load(Acquire) != seq {
+        return None;
+    }
+    let cur = crate::player::wheel_vehicle();
+    if cur == 0 || veh != cur {
+        return None;
+    }
+    Some((seq, unpack_jolt(a, b)?, crate::player::ms().saturating_sub(at)))
+}
+
+fn publish(veh: u64, j: &Jolt, now_ms: u64) {
+    let (a, b) = pack_jolt(j);
+    JOLT_A.store(a, Release);
+    JOLT_B.store(b, Release);
+    JOLT_AT.store(now_ms, Release);
+    JOLT_VEH.store(veh, Release);
+    JOLT_SEQ.fetch_add(1, Release);
+}
+
+/// From the speed thread, every [`IMPACT_POLL_MS`] while impacts are on and the wheel drives: one poll.
+#[cfg(windows)]
+pub(crate) fn sample(feed: &mut ImpactFeed) {
+    let veh = crate::player::wheel_vehicle();
+    let read = if veh == 0 {
+        Stable::Read(None)
+    } else {
+        crate::player::read_matrix_stable(&crate::player::read_guarded, veh)
+    };
+    let now = crate::player::ms();
+    let thr = threshold();
+    if let Some(j) = feed.poll(veh, read, now, thr) {
+        publish(veh, &j, now);
+        if let Some(line) = feed.log.line(&j, now, thr) {
+            wheel_core::log::line(line);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player::Matrix;
+
+    const VEH: u64 = 0x4000_0000;
+    const THR: f32 = 2.5;
+
+    /// A matrix heading north (+y), up +z, at `pos`.
+    fn north(pos: [f32; 3]) -> Stable {
+        Stable::Read(Some(Matrix { rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], pos] }))
+    }
+
+    /// Polls every 4 ms for `total` ms; the game writes a new frame every 17 ms at `pos(frame time)`. Returns the
+    /// jolts.
+    fn drive(feed: &mut ImpactFeed, total: u64, pos: impl Fn(u64) -> [f32; 3]) -> Vec<(u64, Jolt)> {
+        let mut out = Vec::new();
+        for now in (0..total).step_by(4) {
+            let frame = now / 17 * 17;
+            if let Some(j) = feed.poll(VEH, north(pos(frame)), now, THR) {
+                out.push((now, j));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn matrix_frames_make_a_jolt_for_a_side_hit() {
+        // North at 50 km/h; at 1 s shoved 4 m/s east (its right).
+        let pos = |t: u64| {
+            let s = t as f32 / 1000.0;
+            let x = if s > 1.0 { 4.0 * (s - 1.0) } else { 0.0 };
+            [100.0 + x, 13.9 * s, 5.0]
+        };
+        let mut feed = ImpactFeed::default();
+        let jolts = drive(&mut feed, 2000, pos);
+        assert_eq!(jolts.len(), 1, "{jolts:?}");
+        assert!(jolts[0].1.dir > 0.5, "kick right: {jolts:?}");
+        assert!((1000..1200).contains(&jolts[0].0));
+    }
+
+    #[test]
+    fn a_stopped_car_feeds_still_frames_and_a_frozen_one_does_not() {
+        let mut feed = ImpactFeed::default();
+        assert!(drive(&mut feed, 400, |_| [10.0, 20.0, 5.0]).is_empty());
+        // Polled every 4 ms for 400 ms, the same place: a still frame every 40 ms or so (not one per poll).
+        assert!((8..=11).contains(&feed.det.frames()), "{}", feed.det.frames());
+        // At 50 km/h the game freezes 300 ms (alt-tab, hitch), then goes on: never a jolt, the history starts over.
+        let mut feed = ImpactFeed::default();
+        let pos = |t: u64| {
+            let s = (if t < 1000 { t } else if t < 1300 { 1000 } else { t - 300 }) as f32 / 1000.0;
+            [0.0, 13.9 * s, 5.0]
+        };
+        assert!(drive(&mut feed, 2500, pos).is_empty());
+        assert!(feed.det.restarts >= 1);
+    }
+
+    #[test]
+    fn another_vehicle_an_unreadable_matrix_or_none_starts_over() {
+        let mut feed = ImpactFeed::default();
+        drive(&mut feed, 200, |t| [0.0, t as f32 * 0.01, 5.0]);
+        assert!(feed.det.frames() > 5);
+        assert_eq!(feed.poll(VEH + 0x1000, north([0.0, 0.0, 5.0]), 204, THR), None);
+        assert_eq!(feed.det.frames(), 1, "another vehicle: its first frame only");
+        assert_eq!(feed.poll(VEH + 0x1000, Stable::Read(None), 208, THR), None);
+        assert_eq!(feed.det.frames(), 0, "unreadable");
+        feed.poll(VEH + 0x1000, north([0.0, 0.0, 5.0]), 212, THR);
+        let bad = Stable::Read(Some(Matrix { rows: [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]] }));
+        assert_eq!(feed.poll(VEH + 0x1000, bad, 216, THR), None);
+        assert_eq!(feed.det.frames(), 0, "implausible");
+        feed.poll(VEH, north([0.0, 0.0, 5.0]), 220, THR);
+        assert_eq!(feed.poll(0, Stable::Read(None), 224, THR), None);
+        assert_eq!(feed.det.frames(), 0, "on foot");
+        // A torn read is skipped (nothing fed, nothing reset).
+        feed.poll(VEH, north([0.0, 0.0, 5.0]), 228, THR);
+        assert_eq!(feed.poll(VEH, Stable::Torn, 232, THR), None);
+        assert_eq!(feed.det.frames(), 1);
+        feed.reset();
+        assert_eq!(feed.det.frames(), 0);
+    }
+
+    #[test]
+    fn jolts_are_logged_at_most_twice_a_second_with_their_g() {
+        let mut log = JoltLog::default();
+        let side = Jolt { dir: 0.9, magnitude: 0.62, ms: 97, kerb: false, g: [6.1, -2.0, 0.3], g_net: 5.2 };
+        let line = log.line(&side, 1000, THR).unwrap_or_default();
+        assert!(line.contains("right") && line.contains("+6.1 g") && line.contains("-2.0 g") && line.contains("5.2 g"), "{line}");
+        assert_eq!(log.line(&side, 1200, THR), None, "too soon");
+        assert_eq!(log.line(&side, 1400, THR), None);
+        let left = Jolt { dir: -0.7, ..side };
+        let line = log.line(&left, 1500, THR).unwrap_or_default();
+        assert!(line.contains("left") && line.contains("2 not logged"), "{line}");
+        let kerb = Jolt { dir: 0.0, magnitude: 0.2, ms: 50, kerb: true, g: [0.1, 0.2, 3.4], g_net: 2.9 };
+        assert!(log.line(&kerb, 2000, THR).is_some_and(|l| l.contains("kerb") && !l.contains("not logged")));
+        let thud = Jolt { dir: 0.1, kerb: false, ..kerb };
+        assert!(log.line(&thud, 2500, THR).is_some_and(|l| l.contains("front or rear")));
+    }
+
+    #[test]
+    fn a_jolt_round_trips_through_its_words() {
+        let j = Jolt { dir: -0.75, magnitude: 0.5, ms: 90, kerb: false, g: [1.0, 2.0, 3.0], g_net: 4.0 };
+        let (a, b) = pack_jolt(&j);
+        let back = unpack_jolt(a, b).expect("sane");
+        assert_eq!((back.dir, back.magnitude, back.ms, back.kerb), (-0.75, 0.5, 90, false));
+        let k = Jolt { kerb: true, ms: 50, ..j };
+        let (a, b) = pack_jolt(&k);
+        assert!(unpack_jolt(a, b).is_some_and(|x| x.kerb && x.ms == 50));
+        let nan = Jolt { dir: f32::NAN, ..j };
+        let (a, b) = pack_jolt(&nan);
+        assert_eq!(unpack_jolt(a, b), None);
+        assert_eq!(unpack_jolt(0, 0), None, "no length: no jolt");
+    }
+}

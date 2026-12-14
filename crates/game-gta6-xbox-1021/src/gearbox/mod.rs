@@ -403,6 +403,7 @@ pub fn player_car() -> Option<CarState> {
         refused: REFUSED.swap(false, Relaxed),
         past_lock_deg: 0.0,
         mass_kg: None,
+        jolt: None,
     })
 }
 

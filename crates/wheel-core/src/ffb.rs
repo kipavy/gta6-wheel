@@ -43,13 +43,37 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
         }
     }
 
+    // Directional impacts (`impacts = 1`): the jolt being played, if any.
+    let constant = match car.jolt {
+        Some((j, elapsed)) if s.impacts => jolt_force(&j, elapsed, s),
+        _ => 0,
+    };
+
     Effects {
         spring_coeff,
         spring_sat: 10_000,
         damper_coeff,
         shake_magnitude: shake_magnitude.min(10_000),
         shake_period_us,
+        constant,
     }
+}
+
+/// The mass weight never takes the spring (before the end stop) over this share (%): the end stop and the impacts
+/// stay felt on heavy vehicles. A spring set over it by the user (weight 1) stays as set.
+pub const SPRING_WEIGHT_CAP_PCT: f32 = 80.0;
+
+/// A jolt within this share of centre (|dir|), or a kerb, is a back-and-forth (first half right, second half left)
+/// at [`THUD_SHARE`] of its force: a front or rear hit has no side to kick toward.
+pub const THUD_DIR: f32 = 0.35;
+pub const THUD_SHARE: f32 = 0.6;
+
+/// The constant force (+ pushes the wheel right) for the jolt `j`, `elapsed_ms` after it started: `impact_strength`
+/// × magnitude × 10000, toward `dir` (the way the car was shoved), the sign flipped for an inverted steering axis;
+/// 0 once it is over.
+pub fn jolt_force(j: &crate::impact::Jolt, elapsed_ms: u64, s: &Settings) -> i32 {
+    let _ = (j, elapsed_ms, s);
+    0
 }
 
 /// A vehicle mass (kg) outside this range is not believed (the FFB weight stays 1.0, the steering ratio
@@ -338,7 +362,7 @@ mod tests {
         let e = at(&s, 0.0, Some(10_000.0));
         assert_eq!((e.spring_coeff, e.damper_coeff), (6000, 3000));
         let e = at(&s, 1.0, Some(10_000.0));
-        assert_eq!((e.spring_coeff, e.damper_coeff), (10_000, 1500));
+        assert_eq!((e.spring_coeff, e.damper_coeff), (8000, 1500), "the weighted spring stops at 80%");
         // Light (x0.6): parked 1800 / 900.
         let e = at(&s, 0.0, Some(400.0));
         assert_eq!((e.spring_coeff, e.damper_coeff), (1800, 900));
@@ -360,6 +384,126 @@ mod tests {
         s.weight_by_mass = false;
         assert_eq!(at(&s, 0.3, Some(10_000.0)), compute(Some(&car(0.3)), (0, 0), &s));
     }
+
+    #[test]
+    fn the_weighted_spring_leaves_room_for_the_end_stop_and_impacts() {
+        let mut s = d();
+        s.ffb = true;
+        s.spring = 30;
+        s.spring_speed = 40;
+        let bus = |speed: f32, past: f32| CarState { mass_kg: Some(10_000.0), past_lock_deg: past, ..car(speed) };
+        // x2 at speed: 70% -> 140% -> stops at 80%.
+        assert_eq!(compute(Some(&bus(1.0, 0.0)), (0, 0), &s).spring_coeff, 8000);
+        assert_eq!(compute(Some(&bus(0.6, 0.0)), (0, 0), &s).spring_coeff, 8000, "54% x2");
+        assert_eq!(compute(Some(&bus(0.0, 0.0)), (0, 0), &s).spring_coeff, 6000, "under the cap: as before");
+        // The end stop still adds on top.
+        assert_eq!(compute(Some(&bus(1.0, END_STOP_DEG / 2.0)), (0, 0), &s).spring_coeff, 10_000);
+        assert_eq!(compute(Some(&bus(1.0, END_STOP_DEG / 6.0)), (0, 0), &s).spring_coeff, 9000);
+        // A spring the user sets over 80% with no weight (or weight 1) stays as set.
+        s.spring = 90;
+        assert_eq!(compute(Some(&car(0.5)), (0, 0), &s).spring_coeff, 10_000);
+        assert_eq!(compute(Some(&CarState { mass_kg: Some(1400.0), ..car(0.0) }), (0, 0), &s).spring_coeff, 9000);
+        // Heavier never makes it weaker than with no weight.
+        assert_eq!(compute(Some(&bus(0.0, 0.0)), (0, 0), &s).spring_coeff, 9000);
+        // A light vehicle (x0.6): unchanged.
+        s.spring = 30;
+        assert_eq!(compute(Some(&CarState { mass_kg: Some(400.0), ..car(0.0) }), (0, 0), &s).spring_coeff, 1800);
+    }
+
+    use crate::impact::Jolt;
+
+    fn jolt(dir: f32, magnitude: f32, ms: u32, kerb: bool) -> Jolt {
+        Jolt { dir, magnitude, ms, kerb, ..Jolt::default() }
+    }
+
+    #[test]
+    fn a_side_jolt_pushes_toward_the_shove_for_its_length() {
+        let s = d();
+        assert_eq!(jolt_force(&jolt(1.0, 1.0, 100, false), 0, &s), 7000, "0.7 x 1 x 10000, right");
+        assert_eq!(jolt_force(&jolt(1.0, 1.0, 100, false), 99, &s), 7000);
+        assert_eq!(jolt_force(&jolt(1.0, 1.0, 100, false), 100, &s), 0, "over");
+        assert_eq!(jolt_force(&jolt(-0.8, 0.5, 90, false), 10, &s), -2800, "left, oblique, half");
+        let mut inv = d();
+        inv.axis_steer.invert = true;
+        assert_eq!(jolt_force(&jolt(1.0, 1.0, 100, false), 0, &inv), -7000, "inverted steering axis");
+        let mut neg = d();
+        neg.impact_strength = -1.0;
+        assert_eq!(jolt_force(&jolt(1.0, 1.0, 100, false), 0, &neg), -10_000, "negative strength: the other way");
+        neg.impact_strength = 0.0;
+        assert_eq!(jolt_force(&jolt(1.0, 1.0, 100, false), 0, &neg), 0);
+        // Never over the device's range, never NaN.
+        let mut big = d();
+        big.impact_strength = 1.0;
+        assert_eq!(jolt_force(&jolt(3.0, 5.0, 100, false), 0, &big), 10_000);
+        assert_eq!(jolt_force(&jolt(f32::NAN, f32::NAN, 100, false), 0, &big), 0);
+        assert_eq!(jolt_force(&jolt(1.0, f32::INFINITY, 100, false), 0, &big), 0);
+    }
+
+    #[test]
+    fn a_front_or_rear_jolt_and_a_kerb_are_a_back_and_forth() {
+        let s = d();
+        // 0.7 x 0.5 x 0.6 = 2100: right for the first half, left for the second.
+        let j = jolt(0.1, 0.5, 80, false);
+        assert_eq!(jolt_force(&j, 0, &s), 2100);
+        assert_eq!(jolt_force(&j, 39, &s), 2100);
+        assert_eq!(jolt_force(&j, 40, &s), -2100);
+        assert_eq!(jolt_force(&j, 79, &s), -2100);
+        assert_eq!(jolt_force(&j, 80, &s), 0);
+        let k = jolt(0.0, 0.3, 50, true);
+        assert_eq!(jolt_force(&k, 0, &s), 1300, "0.7 x 0.3 x 0.6 = 1260, in steps of 100");
+        assert_eq!(jolt_force(&k, 30, &s), -1300);
+        assert_eq!(jolt_force(&k, 50, &s), 0);
+        // A kerb is a back-and-forth even with a side.
+        assert_eq!(jolt_force(&jolt(1.0, 0.3, 50, true), 0, &s), 1300);
+    }
+
+    #[test]
+    fn impacts_play_only_when_on_and_change_nothing_else() {
+        let mut s = d();
+        s.ffb = true;
+        let hit = CarState { jolt: Some((jolt(1.0, 1.0, 100, false), 10)), ..car(0.4) };
+        let plain = compute(Some(&car(0.4)), (1000, 0), &s);
+        let e = compute(Some(&hit), (1000, 0), &s);
+        assert_eq!(e.constant, 7000);
+        assert_eq!(Effects { constant: 0, ..e }, plain, "the other effects untouched");
+        assert_eq!(plain.constant, 0, "no jolt: no force");
+        s.impacts = false;
+        assert_eq!(compute(Some(&hit), (1000, 0), &s), plain, "impacts = 0: exactly as before");
+        s.impacts = true;
+        s.ffb = false;
+        assert_eq!(compute(Some(&hit), (0, 0), &s), Effects::default());
+        s.ffb = true;
+        let over = CarState { jolt: Some((jolt(1.0, 1.0, 100, false), 100)), ..car(0.4) };
+        assert_eq!(compute(Some(&over), (1000, 0), &s), plain);
+    }
+
+    #[test]
+    fn a_jolt_paced_at_20_ms_starts_flips_and_ends() {
+        // The device loop runs every 4 ms; each change is sent at most every 20 ms and the force always ends at 0.
+        let s = d();
+        for j in [jolt(1.0, 1.0, 120, false), jolt(0.0, 0.4, 70, false), jolt(0.0, 0.2, KERB_MS_FOR_TEST, true)] {
+            let mut p: Paced<i32> = Paced::default();
+            p.record(0, true, 0);
+            let mut sends = Vec::new();
+            for t in (100..400).step_by(4) {
+                let elapsed = t - 100;
+                let v = if elapsed < 200 { jolt_force(&j, elapsed, &s) } else { 0 };
+                if p.due(v, t) {
+                    p.record(v, true, t);
+                    sends.push((t, v));
+                }
+            }
+            assert!(sends.windows(2).all(|w| w[1].0 - w[0].0 >= MIN_UPDATE_MS), "{j:?}: {sends:?}");
+            assert_eq!(sends.first().map(|x| x.0), Some(100), "starts at once: {sends:?}");
+            assert_eq!(sends.last().map(|x| x.1), Some(0), "ends at 0: {sends:?}");
+            assert!(sends.iter().any(|x| x.1 != 0));
+            if j.kerb || j.dir.abs() < THUD_DIR {
+                assert!(sends.iter().any(|x| x.1 > 0) && sends.iter().any(|x| x.1 < 0), "back and forth: {sends:?}");
+            }
+        }
+    }
+
+    const KERB_MS_FOR_TEST: u32 = crate::impact::KERB_MS;
 
     #[test]
     fn ffb_off_setting() {

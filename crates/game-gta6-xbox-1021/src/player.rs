@@ -691,20 +691,43 @@ pub(crate) fn start(base: usize) {
         let mut news = SpeedNews::default();
         let mut period = Timing::default();
         let mut last: Option<Instant> = None;
+        let mut feed = crate::impacts::ImpactFeed::default();
+        let mut impacts_were_on = false;
         loop {
             let driving = IN_PLAY.load(Acquire) && wheel_vehicle() != 0;
-            if driving {
-                sample_speed(&mut track, &mut news);
-                // The real sampling period while driving, measured once over 120 samples.
-                let now = Instant::now();
-                if let Some(at) = last {
-                    if let Some((avg, max)) = period.add(now.duration_since(at).as_micros() as u64) {
-                        wheel_core::log::line(format!(
-                            "speed: sampling every {avg:.1} ms while driving (max {max:.1} ms, measured)"
-                        ));
-                    }
+            // Impacts (real wheel, impacts = 1): the matrix every 4 ms on top; off: exactly the old 16 ms loop.
+            let impacts = driving && crate::impacts::enabled();
+            if impacts {
+                crate::impacts::sample(&mut feed);
+            } else if impacts_were_on {
+                feed.reset();
+            }
+            if impacts != impacts_were_on {
+                impacts_were_on = impacts;
+                if impacts {
+                    wheel_core::log::line(format!(
+                        "impacts: on (vehicle matrix polled every {} ms while driving)",
+                        crate::impacts::IMPACT_POLL_MS
+                    ));
                 }
-                last = Some(now);
+            }
+            // With impacts the loop turns every 4 ms: the speed is still sampled about every 16 ms.
+            let speed_due = !impacts
+                || last.is_none_or(|at| at.elapsed() >= Duration::from_millis(SPEED_POLL_MS.saturating_sub(1)));
+            if driving {
+                if speed_due {
+                    sample_speed(&mut track, &mut news);
+                    // The real sampling period while driving, measured once over 120 samples.
+                    let now = Instant::now();
+                    if let Some(at) = last {
+                        if let Some((avg, max)) = period.add(now.duration_since(at).as_micros() as u64) {
+                            wheel_core::log::line(format!(
+                                "speed: sampling every {avg:.1} ms while driving (max {max:.1} ms, measured)"
+                            ));
+                        }
+                    }
+                    last = Some(now);
+                }
             } else {
                 last = None;
                 period.restart();
@@ -714,7 +737,14 @@ pub(crate) fn start(base: usize) {
                     sample_speed(&mut track, &mut news);
                 }
             }
-            std::thread::sleep(Duration::from_millis(if driving { SPEED_POLL_MS } else { POLL_MS }));
+            let pause = if impacts {
+                crate::impacts::IMPACT_POLL_MS
+            } else if driving {
+                SPEED_POLL_MS
+            } else {
+                POLL_MS
+            };
+            std::thread::sleep(Duration::from_millis(pause));
         }
     });
     match speed {
@@ -1211,7 +1241,7 @@ fn far(a: &[f32; 3], b: &[f32; 3], limit: f32) -> bool {
     a.iter().zip(b).any(|(x, y)| (x - y).abs() > limit)
 }
 
-fn same_place(a: &[f32; 3], b: &[f32; 3]) -> bool {
+pub(crate) fn same_place(a: &[f32; 3], b: &[f32; 3]) -> bool {
     a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 

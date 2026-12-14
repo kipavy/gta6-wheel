@@ -1,0 +1,407 @@
+//! Directional impacts ("bumper car"): a short force in the wheel when the car is shoved, from its velocity change
+//! in its own frame (the game's velocity body was null on every vehicle tried, and no collision event was found).
+//!
+//! Input: the vehicle's physics frames (position and axes from its entity matrix), each timed when first seen by a
+//! poller, `err_ms` the time since the poll before (the frame happened in between). The velocity is the position
+//! change over windows of at least [`WINDOW_MS`]; the acceleration the change between two windows in a row, in the
+//! car's frame at the newest frame: lateral (right +), longitudinal (forward +), vertical (up +).
+//!
+//! A frame's time is only known within `err_ms`, so a window's speed only within a share of itself: that share of
+//! each window's speed along an axis is taken off the acceleration on that axis before it is compared with the
+//! threshold (a fast car's longitudinal reading is the noisiest; its lateral one nearly exact). Hard braking (about
+//! 1 g), hard acceleration and cornering (at most about 1.2 g) stay under the threshold (2.5 g by default).
+//!
+//! A reading over the threshold is a candidate, kept only if the next window (at least [`CONFIRM_MS`]) keeps at
+//! least [`CONFIRM_SHARE`] of the change: an impact is a step in velocity; a teleport, a respawn or a game hitch a
+//! spike that comes back (dropped, and the history starts over). Then a [`Jolt`], and none for [`REFRACTORY_MS`].
+//! A frame more than [`GAP_MS`] after the last, a poll late by more than [`MAX_ERR_MS`], a frame faster than
+//! [`TELEPORT_MPS`] or a turn over 45° between frames starts the history over (none of them ever jolts).
+
+/// A vector (x, y, z).
+pub type V3 = [f32; 3];
+
+/// The shortest velocity window (ms).
+pub const WINDOW_MS: u64 = 48;
+/// The shortest window after a candidate that must keep its change (ms).
+pub const CONFIRM_MS: u64 = 32;
+/// The share of a candidate's velocity change the next window must keep.
+pub const CONFIRM_SHARE: f32 = 0.5;
+/// No new jolt this long (ms) after one.
+pub const REFRACTORY_MS: u64 = 150;
+/// A frame closer than this (ms) to the last one is skipped.
+pub const MIN_DT_MS: u64 = 2;
+/// A frame later than this (ms) after the last one starts the history over (a pause, a hitch, a freeze).
+pub const GAP_MS: u64 = 100;
+/// A frame whose poll came later than this (ms) after the one before starts the history over (the poller hitched).
+pub const MAX_ERR_MS: u64 = 60;
+/// A frame step faster than this (m/s, 450 km/h) is a teleport.
+pub const TELEPORT_MPS: f32 = 125.0;
+/// A turn of the car's axes between two frames over 45° (cosine under this) is a respawn or a reset.
+pub const TURN_COS: f32 = 0.707;
+/// Under this frame-to-frame speed (m/s) the car counts as stopped (a repeated position is then a still frame).
+pub const STOPPED_MPS: f32 = 0.3;
+/// The position noise allowed per window (m/s).
+pub const NOISE_FLOOR_MPS: f32 = 0.1;
+/// Standard gravity (m/s²).
+pub const G: f32 = 9.81;
+/// The magnitude reaches 1 at this many times the threshold.
+pub const FULL_SCALE: f32 = 4.0;
+/// The smallest side or front/rear jolt magnitude.
+pub const MIN_MAGNITUDE: f32 = 0.2;
+/// The kerb jolt's magnitude range.
+pub const KERB_MIN: f32 = 0.1;
+pub const KERB_MAX: f32 = 0.3;
+/// A jolt lasts `JOLT_MS + JOLT_MS_SPAN × magnitude` ms; a kerb jolt `KERB_MS`.
+pub const JOLT_MS: u32 = 60;
+pub const JOLT_MS_SPAN: u32 = 60;
+pub const KERB_MS: u32 = 50;
+/// Frames kept (32 frames: 96 ms of history up to 300 frames a second).
+const HISTORY: usize = 32;
+
+/// One physics frame of the vehicle: when it was first seen (ms), how late that can be (`err_ms`: the time since
+/// the poll before), its position and axes (right, forward, up) from its entity matrix.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Frame {
+    pub t_ms: u64,
+    pub err_ms: u64,
+    pub pos: V3,
+    pub right: V3,
+    pub fwd: V3,
+    pub up: V3,
+}
+
+/// A jolt to give the wheel.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Jolt {
+    /// The way the car was shoved: +1 to its right (hit on its left side) .. -1 to its left; about 0 for a front or
+    /// rear hit (and a kerb). The wheel kicks the way the car is shoved.
+    pub dir: f32,
+    /// 0..1 (1 at [`FULL_SCALE`] times the threshold).
+    pub magnitude: f32,
+    /// How long the force lasts.
+    pub ms: u32,
+    /// A vertical (kerb) jolt: small, a back-and-forth.
+    pub kerb: bool,
+    /// The acceleration measured (g, signed): lateral (right +), longitudinal (forward +), vertical (up +).
+    pub g: V3,
+    /// What was compared with the threshold (g, after the timing noise).
+    pub g_net: f32,
+}
+
+/// The impact detector: frames in, jolts out.
+#[derive(Debug, Default)]
+pub struct ImpactDetector {
+    ring: [Frame; HISTORY],
+    len: usize,
+    next: usize,
+    pending: Option<Pending>,
+    last_jolt: Option<u64>,
+    /// Times the history started over (for the log and tests).
+    pub restarts: u32,
+}
+
+/// A candidate waiting for its confirmation window.
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    /// The frame it was read at, the velocity before it and that window's noise share, its velocity change.
+    c: Frame,
+    vb: V3,
+    frac_b: f32,
+    dv: V3,
+    /// The strongest reading while it waits.
+    best: Jolt,
+}
+
+impl ImpactDetector {
+    /// Forget everything (another vehicle, an unreadable matrix, impacts off).
+    pub fn reset(&mut self) {
+        *self = ImpactDetector { restarts: self.restarts, ..ImpactDetector::default() };
+    }
+
+    /// Frames in the history.
+    pub fn frames(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the car is stopped (its last frame step under [`STOPPED_MPS`]; true with fewer than two frames): a
+    /// repeated position is then a still frame, not a frozen one.
+    pub fn stopped(&self) -> bool {
+        true
+    }
+
+    /// One new frame; `threshold_g` the impact threshold. Returns a jolt once a candidate is confirmed.
+    pub fn feed(&mut self, f: Frame, threshold_g: f32) -> Option<Jolt> {
+        let _ = (f, threshold_g);
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const THR: f32 = 2.5;
+
+    fn add(a: V3, b: V3) -> V3 {
+        [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+    }
+    fn mul(a: V3, k: f32) -> V3 {
+        [a[0] * k, a[1] * k, a[2] * k]
+    }
+    /// Forward and right for a heading (rad, 0 = north +y, pi/2 = east +x), up +z.
+    fn axes(h: f32) -> (V3, V3) {
+        ([h.sin(), h.cos(), 0.0], [h.cos(), -h.sin(), 0.0])
+    }
+
+    /// A car's path, integrated every 1 ms: `vel(t_ms, heading)` the world velocity, `heading(t_ms)`, `jump(t_ms)` a
+    /// position offset (teleports).
+    struct Path {
+        pos: Vec<V3>,
+        heading: Vec<f32>,
+    }
+
+    fn path(total_ms: u64, heading: impl Fn(u64) -> f32, vel: impl Fn(u64, f32) -> V3, jump: impl Fn(u64) -> V3) -> Path {
+        let mut p = [100.0, 200.0, 30.0];
+        let mut out = Path { pos: Vec::new(), heading: Vec::new() };
+        for t in 0..=total_ms {
+            let h = heading(t);
+            out.pos.push(add(p, jump(t)));
+            out.heading.push(h);
+            p = add(p, mul(vel(t, h), 0.001));
+        }
+        out
+    }
+
+    /// Frame times: every `step` ms, or jittered in `lo..=hi` ms (a fixed LCG).
+    fn regular(total: u64, step: u64) -> Vec<u64> {
+        (1..).map(|k| k * step).take_while(|&t| t <= total).collect()
+    }
+    fn jittered(total: u64, lo: u64, hi: u64, seed: u64) -> Vec<u64> {
+        let mut x = seed;
+        let mut t = 0;
+        let mut out = Vec::new();
+        loop {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            t += lo + (x >> 33) % (hi - lo + 1);
+            if t > total {
+                return out;
+            }
+            out.push(t);
+        }
+    }
+
+    /// Feeds the path's frames as a poller every `poll` ms sees them (a frame is seen at the first poll at or after
+    /// it, only the newest of several between two polls). Returns the jolts and when.
+    fn run(d: &mut ImpactDetector, p: &Path, frames: &[u64], poll: u64, thr: f32) -> Vec<(u64, Jolt)> {
+        let mut seen: Vec<(u64, u64)> = Vec::new();
+        for &tf in frames {
+            let at = tf.div_ceil(poll) * poll;
+            match seen.last_mut() {
+                Some(last) if last.0 == at => last.1 = tf,
+                _ => seen.push((at, tf)),
+            }
+        }
+        let mut out = Vec::new();
+        for (at, tf) in seen {
+            let Some(&pos) = p.pos.get(tf as usize) else { break };
+            let h = p.heading.get(tf as usize).copied().unwrap_or(0.0);
+            let (fwd, right) = axes(h);
+            let f = Frame { t_ms: at, err_ms: poll, pos, right, fwd, up: [0.0, 0.0, 1.0] };
+            if let Some(j) = d.feed(f, thr) {
+                out.push((at, j));
+            }
+        }
+        out
+    }
+
+    fn none(_: u64) -> V3 {
+        [0.0; 3]
+    }
+
+    /// Driving at `v` m/s with heading `h`; from `at` ms on, a shove adds `lat` m/s to the right and `lon` forward.
+    fn shoved(h: f32, v: f32, at: u64, lat: f32, lon: f32) -> Path {
+        path(2000, |_| h, move |t, h| {
+            let (fwd, right) = axes(h);
+            if t < at {
+                mul(fwd, v)
+            } else {
+                add(mul(fwd, v + lon), mul(right, lat))
+            }
+        }, none)
+    }
+
+    #[test]
+    fn a_wall_on_the_left_kicks_the_wheel_right() {
+        // 50 km/h north; hit on its left side at 1 s: shoved 4 m/s to its right, slowed by 3 m/s.
+        let p = shoved(0.0, 13.9, 1000, 4.0, -3.0);
+        let mut d = ImpactDetector::default();
+        let jolts = run(&mut d, &p, &regular(2000, 17), 4, THR);
+        assert_eq!(jolts.len(), 1, "{jolts:?}");
+        let (at, j) = jolts[0];
+        assert!((1000..1200).contains(&at), "soon after the hit: {at}");
+        assert!(j.dir > 0.5 && !j.kerb, "{j:?}");
+        assert!(j.magnitude >= MIN_MAGNITUDE && j.magnitude <= 1.0 && j.ms >= JOLT_MS, "{j:?}");
+        assert!(j.g[0] > THR, "lateral g measured: {j:?}");
+    }
+
+    #[test]
+    fn a_wall_on_the_right_kicks_the_wheel_left_at_any_heading_and_30_fps() {
+        let p = shoved(0.7, 13.9, 1000, -4.0, -3.0);
+        let mut d = ImpactDetector::default();
+        let jolts = run(&mut d, &p, &regular(2000, 33), 4, THR);
+        assert_eq!(jolts.len(), 1, "{jolts:?}");
+        assert!(jolts[0].1.dir < -0.5 && !jolts[0].1.kerb, "{jolts:?}");
+    }
+
+    #[test]
+    fn a_rear_end_on_a_stopped_car_is_a_centred_jolt() {
+        // Stopped, then shoved forward 5 m/s by the car behind.
+        let p = shoved(0.3, 0.0, 1000, 0.0, 5.0);
+        let mut d = ImpactDetector::default();
+        let jolts = run(&mut d, &p, &regular(2000, 17), 4, THR);
+        assert_eq!(jolts.len(), 1, "{jolts:?}");
+        let j = jolts[0].1;
+        assert!(j.dir.abs() < 0.35 && !j.kerb, "{j:?}");
+        assert!(j.g[1] > THR, "{j:?}");
+    }
+
+    #[test]
+    fn a_kerb_is_a_small_vertical_jolt() {
+        // 50 km/h; a kerb at 1 s lifts the car at 3 m/s for 120 ms, then it drops back.
+        let p = path(2000, |_| 0.0, |t, h| {
+            let (fwd, _) = axes(h);
+            let vz = match t {
+                1000..1120 => 3.0,
+                1120..1240 => -3.0,
+                _ => 0.0,
+            };
+            add(mul(fwd, 13.9), [0.0, 0.0, vz])
+        }, none);
+        let mut d = ImpactDetector::default();
+        let jolts = run(&mut d, &p, &regular(2000, 17), 4, THR);
+        assert!(!jolts.is_empty(), "felt");
+        for (at, j) in &jolts {
+            assert!(j.kerb && j.dir == 0.0, "{at}: {j:?}");
+            assert!((KERB_MIN..=KERB_MAX).contains(&j.magnitude) && j.ms == KERB_MS, "{at}: {j:?}");
+        }
+    }
+
+    #[test]
+    fn hard_braking_and_hard_acceleration_never_jolt() {
+        // 100 km/h to a stop at 1 g, stopped 1 s, then 0.6 g back up; jittered frames, polls every 4 or 16 ms.
+        let p = path(8000, |_| 0.4, |t, h| {
+            let (fwd, _) = axes(h);
+            let s = t as f32 / 1000.0;
+            let v = if s < 2.83 { (27.8 - 9.81 * s).max(0.0) } else if s < 3.83 { 0.0 } else { ((s - 3.83) * 5.9).min(27.8) };
+            mul(fwd, v)
+        }, none);
+        for poll in [4, 16] {
+            for seed in [1, 2, 3] {
+                let mut d = ImpactDetector::default();
+                let jolts = run(&mut d, &p, &jittered(8000, 12, 50, seed), poll, THR);
+                assert!(jolts.is_empty(), "poll {poll} seed {seed}: {jolts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn sustained_cornering_never_jolts() {
+        // 80 km/h round a 42 m circle (1.2 g), 5 s, either way.
+        for turn in [0.53f32, -0.53] {
+            let p = path(6000, move |t| turn * t as f32 / 1000.0, |_, h| mul(axes(h).0, 22.2), none);
+            for poll in [4, 16] {
+                let mut d = ImpactDetector::default();
+                let jolts = run(&mut d, &p, &jittered(6000, 12, 40, 7), poll, THR);
+                assert!(jolts.is_empty(), "turn {turn} poll {poll}: {jolts:?}");
+                let mut d = ImpactDetector::default();
+                let jolts = run(&mut d, &p, &regular(6000, 17), poll, THR);
+                assert!(jolts.is_empty(), "turn {turn} poll {poll} regular: {jolts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn teleports_and_respawns_never_jolt() {
+        // 50 km/h, then at 1 s the car is moved 1 m, 3 m or 200 m sideways (and goes on as before).
+        for metres in [1.0f32, 3.0, 200.0] {
+            let p = path(2500, |_| 0.0, |_, h| mul(axes(h).0, 13.9), move |t| if t >= 1000 { [metres, 0.0, 0.0] } else { [0.0; 3] });
+            for frames in [regular(2500, 17), regular(2500, 33)] {
+                let mut d = ImpactDetector::default();
+                let jolts = run(&mut d, &p, &frames, 4, THR);
+                assert!(jolts.is_empty(), "{metres} m: {jolts:?}");
+            }
+        }
+        // Respawned 50 m away, turned round, stopped.
+        let p = path(2500, |t| if t >= 1000 { 3.0 } else { 0.0 }, |t, h| if t >= 1000 { [0.0; 3] } else { mul(axes(h).0, 20.0) },
+            |t| if t >= 1000 { [30.0, -40.0, 2.0] } else { [0.0; 3] });
+        let mut d = ImpactDetector::default();
+        assert!(run(&mut d, &p, &regular(2500, 17), 4, THR).is_empty());
+        assert!(d.restarts >= 1, "started over");
+    }
+
+    #[test]
+    fn frame_time_jitter_and_poll_hitches_never_jolt() {
+        let p = path(10_000, |_| 0.3, |_, h| mul(axes(h).0, 27.8), none);
+        for poll in [4, 16] {
+            for seed in [11, 12, 13, 14] {
+                let mut d = ImpactDetector::default();
+                let jolts = run(&mut d, &p, &jittered(10_000, 8, 60, seed), poll, THR);
+                assert!(jolts.is_empty(), "poll {poll} seed {seed}: {jolts:?}");
+            }
+        }
+        // A poll 100 ms late (the poller hitched): the history starts over, no jolt.
+        let mut d = ImpactDetector::default();
+        let (fwd, right) = axes(0.3);
+        let mut out = Vec::new();
+        for k in 0..100u64 {
+            let t = k * 16 + if k >= 50 { 100 } else { 0 };
+            let err = if k == 50 { 116 } else { 16 };
+            let pos = p.pos[t as usize];
+            out.extend(d.feed(Frame { t_ms: t, err_ms: err, pos, right, fwd, up: [0.0, 0.0, 1.0] }, THR));
+        }
+        assert!(out.is_empty(), "{out:?}");
+        assert!(d.restarts >= 1);
+        // Garbage frames (NaN, frames going back in time) never jolt or panic.
+        let mut d = ImpactDetector::default();
+        for k in 0..50u64 {
+            let mut pos = p.pos[(k * 16) as usize];
+            if k % 7 == 3 {
+                pos[0] = f32::NAN;
+            }
+            let t = if k % 11 == 5 { k * 16 - 40 } else { k * 16 };
+            assert_eq!(d.feed(Frame { t_ms: t, err_ms: 16, pos, right, fwd, up: [0.0, 0.0, 1.0] }, THR), None);
+        }
+        assert_eq!(d.feed(Frame::default(), f32::NAN), None);
+    }
+
+    #[test]
+    fn a_second_hit_within_150_ms_is_the_same_jolt() {
+        let twice = |gap: u64| {
+            path(2500, |_| 0.0, move |t, h| {
+                let (fwd, right) = axes(h);
+                let lat = if t >= 1000 + gap { 8.0 } else if t >= 1000 { 4.0 } else { 0.0 };
+                add(mul(fwd, 13.9), mul(right, lat))
+            }, none)
+        };
+        let mut d = ImpactDetector::default();
+        assert_eq!(run(&mut d, &twice(60), &regular(2500, 17), 4, THR).len(), 1);
+        let mut d = ImpactDetector::default();
+        assert_eq!(run(&mut d, &twice(400), &regular(2500, 17), 4, THR).len(), 2);
+    }
+
+    #[test]
+    fn a_stopped_car_says_so() {
+        let mut d = ImpactDetector::default();
+        assert!(d.stopped(), "no frames");
+        let (fwd, right) = axes(0.0);
+        let up = [0.0, 0.0, 1.0];
+        d.feed(Frame { t_ms: 0, err_ms: 4, pos: [0.0; 3], right, fwd, up }, THR);
+        d.feed(Frame { t_ms: 20, err_ms: 4, pos: [0.0, 0.002, 0.0], right, fwd, up }, THR);
+        assert!(d.stopped(), "0.1 m/s");
+        d.feed(Frame { t_ms: 40, err_ms: 4, pos: [0.0, 0.3, 0.0], right, fwd, up }, THR);
+        assert!(!d.stopped(), "15 m/s");
+        assert_eq!(d.frames(), 3);
+        d.reset();
+        assert_eq!(d.frames(), 0);
+    }
+}

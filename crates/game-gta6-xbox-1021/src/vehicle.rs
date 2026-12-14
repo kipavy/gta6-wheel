@@ -382,8 +382,9 @@ mod mass_tests {
         assert_eq!(t.feed(&Mem(&read), VEH, HANDLE), (0, None));
         let city = car(1580.0);
         let read_city = |at, len| city.read(at, len);
+        assert_eq!(t.feed(&Mem(&read_city), VEH, HANDLE), (0, None), "one reading: not kept yet");
         let (w, line) = t.feed(&Mem(&read_city), VEH, HANDLE);
-        assert_eq!(unpack_lock(w, HANDLE), Some(1580.0));
+        assert_eq!(unpack_lock(w, HANDLE), Some(1580.0), "two equal readings in a row: kept");
         assert!(line.is_some_and(|l| l.contains("1580")), "the mass read is told once");
         // Kept for this vehicle, even if the memory changes or turns unreadable.
         let bus = car(10_000.0);
@@ -392,6 +393,7 @@ mod mass_tests {
         assert_eq!(t.feed(&Mem(&read), VEH, HANDLE).0, w);
         // Another vehicle at the same address (new handle): read again; the old word never matches it.
         assert_eq!(unpack_lock(w, HANDLE + 0x10_0000), None, "stale: not this vehicle's mass");
+        assert_eq!(t.feed(&Mem(&read_bus), VEH, HANDLE + 0x10_0000).0, 0);
         let (w2, _) = t.feed(&Mem(&read_bus), VEH, HANDLE + 0x10_0000);
         assert_eq!(unpack_lock(w2, HANDLE + 0x10_0000), Some(10_000.0));
         // Out of the car: nothing.
@@ -416,10 +418,33 @@ mod mass_tests {
         // The game fills it in: kept from then on.
         let sedan = car(2205.0);
         let read_sedan = |at, len| sedan.read(at, len);
+        assert_eq!(t.feed(&Mem(&read_sedan), VEH, HANDLE).0, 0);
         let (w, _) = t.feed(&Mem(&read_sedan), VEH, HANDLE);
         assert_eq!(unpack_lock(w, HANDLE), Some(2205.0));
         assert_eq!(t.feed(&Mem(&read_zero), VEH, HANDLE).0, w);
         // A new vehicle out of range is told again.
         assert!(t.feed(&Mem(&read_zero), VEH, HANDLE + 1).1.is_some_and(|l| l.contains("out of range")));
+    }
+
+    #[test]
+    fn a_mass_is_kept_only_after_two_equal_readings_in_a_row() {
+        // A recycled physics instance still holding another vehicle's mass for one poll is not kept.
+        let mut t = MassTrack::default();
+        let (city, sedan, zero, empty) = (car(1580.0), car(2205.0), car(0.0), Fake::default());
+        let read_city = |at, len| city.read(at, len);
+        let read_sedan = |at, len| sedan.read(at, len);
+        let read_zero = |at, len| zero.read(at, len);
+        let read_none = |at, len| empty.read(at, len);
+        assert_eq!(t.feed(&Mem(&read_city), VEH, HANDLE).0, 0);
+        assert_eq!(t.feed(&Mem(&read_sedan), VEH, HANDLE).0, 0, "changed: not kept");
+        // Broken by an out-of-range or unreadable reading: starts over.
+        assert_eq!(t.feed(&Mem(&read_zero), VEH, HANDLE).0, 0);
+        assert_eq!(t.feed(&Mem(&read_sedan), VEH, HANDLE).0, 0);
+        assert_eq!(t.feed(&Mem(&read_none), VEH, HANDLE).0, 0);
+        assert_eq!(t.feed(&Mem(&read_sedan), VEH, HANDLE).0, 0);
+        let (w, line) = t.feed(&Mem(&read_sedan), VEH, HANDLE);
+        assert_eq!(unpack_lock(w, HANDLE), Some(2205.0));
+        assert!(line.is_some_and(|l| l.contains("2205")));
+        assert_eq!(t.feed(&Mem(&read_city), VEH, HANDLE).0, w, "kept for the vehicle's life");
     }
 }

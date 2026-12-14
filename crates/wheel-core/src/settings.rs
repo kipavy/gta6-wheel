@@ -75,6 +75,12 @@ pub struct Settings {
     pub weight_by_mass: bool,
     /// The largest mass weight factor (1..4).
     pub weight_max: f32,
+    /// Directional impacts (real wheel): a short kick the way the car is shoved; 0 = off (FFB as before).
+    pub impacts: bool,
+    /// The kick's strength (-1..1 of the wheel's maximum force; negative: the other way round).
+    pub impact_strength: f32,
+    /// The acceleration (g, in the car's frame, over the timing noise) that counts as an impact (1..20).
+    pub impact_threshold_g: f32,
     pub probe: bool,
     pub probe_env: bool,
     pub fake_wheel: bool,
@@ -131,6 +137,9 @@ fn builtin() -> Settings {
         rumble: 50,
         weight_by_mass: true,
         weight_max: 2.0,
+        impacts: true,
+        impact_strength: 0.7,
+        impact_threshold_g: 2.5,
         probe: false,
         probe_env: false,
         fake_wheel: false,
@@ -432,6 +441,14 @@ rumble = 50
 # weight_max (1..4), still stronger when parked as above. Until the mass is read: x1. 0 = off.
 weight_by_mass = 1
 weight_max = 2
+# Directional impacts (real wheel): when the car is shoved (side hit, rear-end, kerb) the wheel gives a short kick
+# the way the car is shoved (hit on its left: kick to the right); a front or rear hit and a kerb a short
+# back-and-forth. impact_strength -1..1 (negative: the other way round, if the kick goes toward the hit);
+# impact_threshold_g 1..20 (hard braking is about 1 g, cornering up to about 1.2 g). Each kick is logged with its
+# g values (at most 2 a second). 0 = off.
+impacts = 1
+impact_strength = 0.7
+impact_threshold_g = 2.5
 
 [debug]
 probe = 0
@@ -709,6 +726,23 @@ mod tests {
         assert_eq!(w.len(), 3, "{w:?}");
         assert_eq!(s, Settings::default());
         for key in ["weight_by_mass = 1", "weight_max = 2"] {
+            assert!(Settings::DEFAULT_INI.contains(&format!("\n{key}\n")), "{key} documented in the default ini");
+        }
+    }
+
+    #[test]
+    fn impact_keys_parse_with_ranges() {
+        let d = Settings::default();
+        assert!(d.impacts);
+        assert_eq!((d.impact_strength, d.impact_threshold_g), (0.7, 2.5));
+        let (s, w) = Settings::parse("impacts = 0\nimpact_strength = -0.5\nimpact_threshold_g = 4");
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!s.impacts);
+        assert_eq!((s.impact_strength, s.impact_threshold_g), (-0.5, 4.0));
+        let (s, w) = Settings::parse("impacts = x\nimpact_strength = 1.5\nimpact_threshold_g = 0.5\nimpact_threshold_g = 25");
+        assert_eq!(w.len(), 4, "{w:?}");
+        assert_eq!(s, Settings::default());
+        for key in ["impacts = 1", "impact_strength = 0.7", "impact_threshold_g = 2.5"] {
             assert!(Settings::DEFAULT_INI.contains(&format!("\n{key}\n")), "{key} documented in the default ini");
         }
     }

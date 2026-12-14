@@ -87,6 +87,8 @@ pub struct CarState {
     /// The vehicle's mass (kg) as the game reads it (real wheel, in the sanity range); None while not read: the FFB
     /// weight is then 1.0 (as before).
     pub mass_kg: Option<f32>,
+    /// A directional impact being played (real wheel, `impacts = 1`): the jolt and the ms since it started.
+    pub jolt: Option<(crate::impact::Jolt, u64)>,
 }
 
 /// Force-feedback effect parameters, DirectInput units (0..=10000).
@@ -97,4 +99,6 @@ pub struct Effects {
     pub damper_coeff: i32,
     pub shake_magnitude: u32,
     pub shake_period_us: u32,
+    /// The constant force (impacts), -10000..10000, + pushes the wheel right (clockwise); 0 with no impact.
+    pub constant: i32,
 }
