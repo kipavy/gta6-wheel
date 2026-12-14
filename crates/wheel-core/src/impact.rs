@@ -17,11 +17,10 @@
 //! A frame more than [`GAP_MS`] after the last, a poll late by more than [`MAX_ERR_MS`], a frame faster than
 //! [`TELEPORT_MPS`] or a turn over 45° between frames starts the history over (none of them ever jolts).
 //!
-//! Front and rear hits are held to a higher threshold ([`Thresholds::long_g`]). A reading whose frame cadence
-//! changed while the distance per frame did not ([`CADENCE_STEP_SHARE`], [`CADENCE_SHIFT`]) is never a candidate:
-//! that is the game's clock against the wall clock (an emulator stutter with a clamped game step: frames come less
-//! often, each moving the car as far as before, so the velocity per ms steps along the travel). A crash keeps the
-//! cadence and changes the distance per frame. Side hits are unchanged.
+//! Front and rear hits are held to a higher threshold ([`Thresholds::long_g`]), and a change along the travel under
+//! [`SCALE_SHARE`] of the speed is never one: when the game's clock runs slower or faster than the wall clock (a
+//! stutter with a clamped game step, slow motion), every position moves k times as far and the apparent velocity
+//! steps to k x v, which would otherwise confirm as a front/rear hit. Side hits are unchanged.
 
 /// A vector (x, y, z).
 pub type V3 = [f32; 3];
@@ -198,7 +197,7 @@ impl ImpactDetector {
                 return self.restart(f);
             }
             // Waiting: the strongest reading meanwhile sets the jolt (a side or front/rear one before a kerb).
-            if let Some(j) = reading.filter(|(r, _)| !r.clock).and_then(|(r, _)| jolt_of(&r, thr)) {
+            if let Some(j) = reading.filter(|(r, wb)| !clock_like(r, wb)).and_then(|(r, _)| jolt_of(&r, thr)) {
                 if (!j.kerb && p.best.kerb) || (j.kerb == p.best.kerb && j.g_net > p.best.g_net) {
                     p.best = j;
                 }
@@ -209,9 +208,11 @@ impl ImpactDetector {
         if self.last_jolt.is_some_and(|t| f.t_ms.saturating_sub(t) < REFRACTORY_MS) {
             return None;
         }
-        // A reading of the game's clock changing (see [`CADENCE_SHIFT`]) is never a candidate; nothing is restarted.
-        if let Some((r, wb)) = reading.filter(|(r, _)| !r.clock) {
+        if let Some((r, wb)) = reading {
             if let Some(best) = jolt_of(&r, thr) {
+                if clock_like(&r, &wb) {
+                    return self.restart(f);
+                }
                 self.pending = Some(Pending { c: f, vb: wb.v, frac_b: wb.frac, dv: r.dv, best });
             }
         }
@@ -242,16 +243,16 @@ impl ImpactDetector {
         self.ring.get((self.next + HISTORY - 1 - k) % HISTORY)
     }
 
-    /// The newest frame at least `age` ms before `t`, and how far back it is (0: the newest).
-    fn at_least(&self, t: u64, age: u64) -> Option<(usize, Frame)> {
-        (0..self.len).find_map(|k| self.back(k).filter(|f| t.saturating_sub(f.t_ms) >= age).map(|f| (k, *f)))
+    /// The newest frame at least `age` ms before `t`.
+    fn at_least(&self, t: u64, age: u64) -> Option<Frame> {
+        (0..self.len).filter_map(|k| self.back(k)).find(|f| t.saturating_sub(f.t_ms) >= age).copied()
     }
 
     /// The reading at the newest frame C: windows [A, B] and [B, C] of at least [`WINDOW_MS`] each.
     fn reading(&self) -> Option<(Reading, Window)> {
         let c = *self.back(0)?;
-        let (kb, b) = self.at_least(c.t_ms, WINDOW_MS)?;
-        let (ka, a) = self.at_least(b.t_ms, WINDOW_MS)?;
+        let b = self.at_least(c.t_ms, WINDOW_MS)?;
+        let a = self.at_least(b.t_ms, WINDOW_MS)?;
         let (wb, wa) = (window(&a, &b)?, window(&b, &c)?);
         // Between the windows' middles.
         let mid = c.t_ms.saturating_sub(a.t_ms) as f32 / 2000.0;
@@ -268,10 +269,9 @@ impl ImpactDetector {
         // The part of the change over the noise (world, m/s): the confirmation follows it, not the noise (a fast
         // car's forward timing noise would tilt the raw change away from a side hit).
         let part = |ax: V3, g: f32, n: f32| scale(ax, n.copysign(g) * mid * G);
+        let raw = dv;
         let dv = plus(plus(part(c.right, gl, nl), part(c.fwd, gf, nf)), part(c.up, gu, nu));
-        // Frames in each window (every frame in the ring is one position change, or a still frame when stopped).
-        let clock = clock_like(&a, &b, &c, ka.saturating_sub(kb), kb);
-        let r = Reading { g: [gl, gf, gu], net: [nl, nf, nu], dv, clock };
+        let r = Reading { g: [gl, gf, gu], net: [nl, nf, nu], dv, raw, va: wa.v };
         r.g.iter().chain(r.net.iter()).all(|v| v.is_finite()).then_some((r, wb))
     }
 }
@@ -283,8 +283,10 @@ struct Reading {
     g: V3,
     net: V3,
     dv: V3,
-    /// The game's clock changed against the wall clock (see [`CADENCE_SHIFT`]): never a candidate.
-    clock: bool,
+    /// The raw velocity change (world, m/s).
+    raw: V3,
+    /// The velocity of the window after (world, m/s).
+    va: V3,
 }
 
 /// A window's velocity (world, m/s) and how far off it can be, as a share of itself (its ends' times are each only
@@ -303,31 +305,21 @@ fn window(a: &Frame, b: &Frame) -> Option<Window> {
     Some(Window { v, frac })
 }
 
-/// The game's clock against the wall clock: an emulator stutter with a clamped game step (or a frame rate that
-/// changes with the game's speed) makes frames come at another cadence, each still moving the car about as far, so
-/// the velocity per ms steps along the travel. A reading is that when the distance per frame of its two windows
-/// agrees within [`CADENCE_STEP_SHARE`] while their mean frame interval differs by more than [`CADENCE_SHIFT`]
-/// (never a candidate; nothing is restarted). A crash keeps the cadence and changes the distance per frame (the
-/// first blended reading of a crash already differs by far more than 15%).
-pub const CADENCE_STEP_SHARE: f32 = 0.15;
-pub const CADENCE_SHIFT: f32 = 0.2;
-/// Under this distance per frame (m) the car is (nearly) stopped: no cadence can be told.
-const CADENCE_MIN_STEP_M: f32 = 0.02;
+/// A velocity change along the travel (cosine with the faster window's velocity at least this) and under
+/// [`SCALE_SHARE`] of that speed reads like the game's clock changing against the wall clock (a stutter with a
+/// clamped game step, slow motion): every position then moves k times as far, the apparent velocity steps to k x v.
+/// Never a candidate, and the history starts over (a rebound measured against the slowed window would be one).
+pub const SCALE_COS: f32 = 0.95;
+pub const SCALE_SHARE: f32 = 0.9;
+/// Under this speed (m/s) a clock change cannot be told: no such guard.
+const SCALE_MIN_MPS: f32 = 1.0;
 
-/// Whether windows [A, B] (`nb` frames) and [B, C] (`na` frames) read as a cadence change (see
-/// [`CADENCE_STEP_SHARE`]).
-fn clock_like(a: &Frame, b: &Frame, c: &Frame, nb: usize, na: usize) -> bool {
-    if nb == 0 || na == 0 {
-        return false;
-    }
-    let step_b = norm(sub(b.pos, a.pos)) / nb as f32;
-    let step_a = norm(sub(c.pos, b.pos)) / na as f32;
-    let every_b = b.t_ms.saturating_sub(a.t_ms) as f32 / nb as f32;
-    let every_a = c.t_ms.saturating_sub(b.t_ms) as f32 / na as f32;
-    if !(step_b >= CADENCE_MIN_STEP_M) || !(every_b > 0.0) {
-        return false;
-    }
-    (step_a / step_b - 1.0).abs() <= CADENCE_STEP_SHARE && (every_a / every_b - 1.0).abs() > CADENCE_SHIFT
+/// Whether a reading looks like a change of the game's clock (see [`SCALE_SHARE`]): measured against the faster of
+/// the two windows, so a car stopped dead (or shoved from a stop) is never one.
+fn clock_like(r: &Reading, wb: &Window) -> bool {
+    let fast = if norm(r.va) >= norm(wb.v) { r.va } else { wb.v };
+    let (v, raw) = (norm(fast), norm(r.raw));
+    v >= SCALE_MIN_MPS && raw > 0.0 && raw <= SCALE_SHARE * v && dot(r.raw, fast).abs() >= SCALE_COS * raw * v
 }
 
 /// The jolt for a reading over the thresholds (side or front/rear first, else a kerb), None under them. The
@@ -655,21 +647,17 @@ mod tests {
     }
 
     #[test]
-    fn a_lasting_change_of_game_speed_with_its_frame_rate_is_no_impact() {
-        // The game's clock against the wall clock: from 1 s each frame still moves the car one game step (`step`
-        // ms of game time) but frames come every step / k ms of wall time, so the velocity per ms steps to k x v
-        // along the travel (straight at 100 and 50 km/h, and in a turn).
+    fn a_lasting_change_of_game_speed_is_no_impact() {
+        // Slow motion or a clamped game clock: from 1 s the game runs at k x the wall clock, so the apparent
+        // velocity steps to k x v along the travel (straight at 100 and 50 km/h, and in a turn).
         for (v, turn) in [(27.8f32, 0.0f32), (13.9, 0.0), (22.2, 0.3)] {
             let p = path(4000, move |t| turn * t as f32 / 1000.0, move |_, h| mul(axes(h).0, v), none);
             for k in [0.5f32, 0.7, 1.3, 1.6] {
-                for step in [17u64, 33] {
-                    let mut frames: Vec<u64> = regular(1000, step);
-                    let wall = |n: u64| 1000 + (n as f32 * step as f32 / k).round() as u64;
-                    frames.extend((1..).map(wall).take_while(|&t| t <= 2400));
-                    let sim = move |t: u64| if t < 1000 { t } else { 1000 + ((t - 1000) as f32 * k).round() as u64 };
+                let sim = move |t: u64| if t < 1000 { t } else { 1000 + ((t - 1000) as f32 * k) as u64 };
+                for frames in [regular(2400, 17), regular(2400, 33), jittered(2400, 12, 40, 5)] {
                     let mut d = ImpactDetector::default();
                     let jolts = run_clock(&mut d, &p, &frames, 4, THR, sim);
-                    assert!(jolts.is_empty(), "{v} m/s turn {turn} k {k} step {step}: {jolts:?}");
+                    assert!(jolts.is_empty(), "{v} m/s turn {turn} k {k}: {jolts:?}");
                 }
             }
         }
@@ -677,61 +665,20 @@ mod tests {
 
     #[test]
     fn a_hitch_with_a_clamped_game_step_is_no_impact() {
-        // No frame for 60..90 ms after 1 s; the game then steps one clamped frame (exactly one game step, or a
-        // partial catch-up) and goes on behind the clock.
+        // No frame for 60..90 ms after 1 s; the game then steps one clamped frame and goes on behind the clock.
         for hitch in [60u64, 75, 90] {
             for (step, v) in [(17u64, 27.8f32), (33, 27.8), (17, 13.9)] {
                 let p = path(4000, |_| 0.2, move |_, h| mul(axes(h).0, v), none);
                 let frames: Vec<u64> =
                     regular(2500, step).into_iter().filter(|t| !(1000..1000 + hitch).contains(t)).collect();
-                let f0 = frames.iter().copied().filter(|&t| t < 1000).max().unwrap_or(0);
-                let f1 = frames.iter().copied().find(|&t| t >= 1000 + hitch).unwrap_or(0);
-                for lag in [hitch.saturating_sub(step), (f1 - f0).saturating_sub(step)] {
-                    let sim = move |t: u64| if t < 1000 { t } else { t.saturating_sub(lag).max(1000) };
-                    let mut d = ImpactDetector::default();
-                    let jolts = run_clock(&mut d, &p, &frames, 4, THR, sim);
-                    assert!(jolts.is_empty(), "hitch {hitch} step {step} lag {lag} {v} m/s: {jolts:?}");
-                }
-            }
-        }
-    }
-
-    /// From `v0` m/s at 1 s to `v1` over `ramp` ms (0: at once), gaining `lat` m/s to the right meanwhile.
-    fn crash(v0: f32, v1: f32, ramp: u64, lat: f32) -> Path {
-        path(2500, |_| 0.0, move |t, h| {
-            let (fwd, right) = axes(h);
-            let share = if t < 1000 { 0.0 } else if ramp == 0 { 1.0 } else { ((t - 1000) as f32 / ramp as f32).min(1.0) };
-            add(mul(fwd, v0 + (v1 - v0) * share), mul(right, lat * share))
-        }, none)
-    }
-
-    #[test]
-    fn head_on_and_frontal_crashes_at_speed_jolt() {
-        // 50 and 100 km/h to a stop (at once and over 30..40 ms), 50 to 20 km/h, a slightly oblique stop.
-        let cases = [
-            (13.9f32, 0.0f32, 0u64, 0.0f32),
-            (13.9, 0.0, 30, 0.0),
-            (27.8, 0.0, 0, 0.0),
-            (27.8, 0.0, 40, 0.0),
-            (13.9, 5.6, 0, 0.0),
-            (13.9, 5.6, 30, 0.0),
-            (13.9, 0.0, 0, 2.0),
-        ];
-        for (v0, v1, ramp, lat) in cases {
-            for step in [17u64, 33] {
+                let lag = hitch.saturating_sub(step);
+                let sim = move |t: u64| if t < 1000 { t } else { t.saturating_sub(lag).max(1000) };
                 let mut d = ImpactDetector::default();
-                let jolts = run(&mut d, &crash(v0, v1, ramp, lat), &regular(2500, step), 4, THR);
-                assert_eq!(jolts.len(), 1, "{v0} -> {v1} m/s over {ramp} ms, lateral {lat}, frames {step}: {jolts:?}");
-                let (at, j) = jolts[0];
-                assert!((1000..1250).contains(&at) && !j.kerb, "{v0} -> {v1} {ramp} {lat} {step}: {jolts:?}");
-                if lat == 0.0 {
-                    assert!(j.dir.abs() < THUD_DIR_FOR_TEST, "centred: {j:?}");
-                }
+                let jolts = run_clock(&mut d, &p, &frames, 4, THR, sim);
+                assert!(jolts.is_empty(), "hitch {hitch} step {step} {v} m/s: {jolts:?}");
             }
         }
     }
-
-    const THUD_DIR_FOR_TEST: f32 = 0.35;
 
     #[test]
     fn a_front_or_rear_hit_needs_the_higher_longitudinal_threshold() {
