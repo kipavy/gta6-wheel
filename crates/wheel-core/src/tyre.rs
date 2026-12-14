@@ -1,0 +1,540 @@
+//! Phase-2 force feedback from the tyres, the surface and tyre damage (research-run18.md): the per-wheel signals the
+//! seat poller reads every 50 ms, their filtering, and the effect maths. Pure: no I/O, no game knowledge beyond the
+//! meaning of the signals.
+//!
+//! Wheel map (run 18): w0 = FL, w1 = FR, w2 = RL, w3 = RR. vlat > 0 = to the right (wheel frame), vlong > 0 =
+//! forward; slip angle α = atan2(vlat, |vlong|).
+
+use crate::settings::Settings;
+
+/// The wheels read: FL, FR, RL, RR.
+pub const WHEELS: usize = 4;
+/// Their names, in index order.
+pub const NAMES: [&str; WHEELS] = ["FL", "FR", "RL", "RR"];
+
+/// The loads' (and the slip angles') low-pass time constant (s): the 5-20 Hz samples carry the suspension bounce.
+pub const LOAD_TAU_S: f32 = 0.15;
+/// The static front-axle load estimate: a slow average of the front load (s).
+pub const STATIC_TAU_S: f32 = 5.0;
+/// A wheel rolling slower than this (m/s) gives no slip angle and no slip ratio (garbage near a standstill).
+pub const MIN_VLONG: f32 = 1.0;
+/// A flat tyre: W+0x12d0 under this (1.0 intact, 0.0 burst).
+pub const FLAT_BELOW: f32 = 0.5;
+
+/// Self-aligning torque: the curve peaks at this front slip angle (degrees; run 18 has no estimate: 7).
+pub const SAT_PEAK_DEG: f32 = 7.0;
+/// Past the peak it falls toward this share of the peak (the wheel goes light when the fronts slide).
+pub const SAT_FLOOR: f32 = 0.3;
+/// The aligning torque at the peak, static load, `tyre_feel = 100`: this share of the wheel's full force.
+pub const SAT_MAX: f32 = 0.25;
+/// The front load ratio (to static) is capped here (hard braking reads 1.3-1.5).
+pub const LOAD_RATIO_MAX: f32 = 1.6;
+/// At full blend (`tyre_feel = 100`, full speed) the speed spring keeps this share; the aligning torque does the rest.
+pub const SPRING_KEEP: f32 = 0.4;
+/// The tyre effects fade in from 0 at this speed (km/h) to full at [`FADE_FULL_KMH`].
+pub const FADE_FROM_KMH: f32 = 5.0;
+pub const FADE_FULL_KMH: f32 = 30.0;
+
+/// Surface texture (off-road): up to this share of the full force (`surface_feel = 100`), reached at
+/// [`TEXTURE_FULL_KMH`]; its frequency from [`TEXTURE_HZ`].0 standing to .1 at [`TEXTURE_HZ_FULL_KMH`].
+pub const TEXTURE_MAX: f32 = 0.06;
+pub const TEXTURE_FULL_KMH: f32 = 50.0;
+pub const TEXTURE_HZ: (f32, f32) = (8.0, 25.0);
+pub const TEXTURE_HZ_FULL_KMH: f32 = 100.0;
+/// The texture's random jitter changes every this many game ms.
+pub const JITTER_MS: u64 = 60;
+
+/// A front flat pulls toward its side at this share of the full force (`damage_feel = 100`, full speed).
+pub const FLAT_PULL: f32 = 0.08;
+/// Any flat vibrates at the wheel's rotation frequency (clamped to [`FLAT_HZ`]) at this share.
+pub const FLAT_VIB: f32 = 0.04;
+pub const FLAT_HZ: (f32, f32) = (2.0, 20.0);
+
+/// Wheelspin: a wheel's slip ratio from this, or the burnout bits.
+pub const SPIN_SLIPK: f32 = 2.0;
+/// Its rumble: this share of the full force × `rumble`, at this period.
+pub const SPIN_SHARE: f32 = 0.2;
+pub const SPIN_PERIOD_US: u32 = 40_000;
+/// Oversteer (logged): the rears' slip angle past the fronts' by this much (degrees).
+pub const OVERSTEER_DEG: f32 = 4.0;
+
+/// One wheel as read (guarded reads; the wheel is `None` when a core field is unreadable).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WheelRead {
+    /// In contact (Y+0x1428+i).
+    pub on: bool,
+    /// Load (N, W+0xbbc); filtered in a [`TyreState`].
+    pub load: f32,
+    /// Contact-patch velocities (m/s, W+0xb90 / W+0xb94), wheel frame: vlat > 0 right, vlong > 0 forward.
+    pub vlat: f32,
+    pub vlong: f32,
+    /// Longitudinal slip ratio (W+0xb64): -1 locked, up to 10 spinning.
+    pub slipk: f32,
+    /// Tyre integrity (W+0x12d0): 1.0 intact, 0.0 burst.
+    pub integrity: f32,
+    /// On a soft/off-road surface (W+0x13c = 1) and the material id (W+0x128, u16).
+    pub offroad: bool,
+    pub material: u16,
+    /// Rotation (rad/s, W+0x14) and radius (m, W+0x1290).
+    pub omega: f32,
+    pub radius: f32,
+}
+
+impl WheelRead {
+    pub fn flat(&self) -> bool {
+        false
+    }
+}
+
+/// One poll's raw reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TyreSample {
+    pub wheels: [Option<WheelRead>; WHEELS],
+    /// W+0x1190 bit 2 or 3 on any wheel (the game's burnout state).
+    pub burnout: bool,
+}
+
+/// The filtered state published to the runtime.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TyreState {
+    /// As read, the loads low-passed.
+    pub wheels: [Option<WheelRead>; WHEELS],
+    pub burnout: bool,
+    /// The fronts' and rears' slip angles (degrees, load-weighted, low-passed); None with no wheel rolling.
+    pub alpha_f_deg: Option<f32>,
+    pub alpha_r_deg: Option<f32>,
+    /// The static front-axle load estimate (N); 0 while unknown.
+    pub static_front_n: f32,
+}
+
+impl TyreState {
+    /// The speed (km/h): the mean |vlong| of the wheels read.
+    pub fn speed_kmh(&self) -> f32 {
+        0.0
+    }
+
+    /// The front-axle load against its static estimate (0 airborne), capped at [`LOAD_RATIO_MAX`]; 1 while unknown.
+    pub fn front_load_ratio(&self) -> f32 {
+        1.0
+    }
+
+    /// The material of the first wheel in contact on an off-road surface; None on road.
+    pub fn offroad(&self) -> Option<u16> {
+        None
+    }
+
+    /// Which tyres are flat.
+    pub fn flats(&self) -> [bool; WHEELS] {
+        [false; WHEELS]
+    }
+
+    /// Wheelspin: a wheel rolling faster than [`MIN_VLONG`] with a slip ratio of [`SPIN_SLIPK`] or more, or the
+    /// burnout bits.
+    pub fn spinning(&self) -> bool {
+        false
+    }
+
+    /// The rears slide more than the fronts by [`OVERSTEER_DEG`].
+    pub fn oversteer(&self) -> bool {
+        false
+    }
+}
+
+/// What the force feedback gets from the tyres: the state, the game's clock (ms, slowed in slow motion) and the
+/// game's time factor (1 normal, under 1 in slow motion: the vibrations slow down with it).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TyreFeel {
+    pub state: TyreState,
+    pub game_ms: u64,
+    pub time_factor: f32,
+}
+
+/// A car rolling straight at `kmh` on road, static loads (1955 kg, front 45%), fronts at the slip angle `alpha_f`
+/// (degrees), intact tyres (for the tests here and in `ffb`).
+#[cfg(test)]
+pub(crate) fn test_state(kmh: f32, alpha_f: f32) -> TyreState {
+    let v = kmh / 3.6;
+    let lat = v * alpha_f.to_radians().tan();
+    let w = |load: f32, vlat: f32| WheelRead {
+        on: true,
+        load,
+        vlat,
+        vlong: v,
+        slipk: 0.0,
+        integrity: 1.0,
+        offroad: false,
+        material: 0xad,
+        omega: v / 0.3925,
+        radius: 0.3925,
+    };
+    TyreState {
+        wheels: [Some(w(4350.0, lat)), Some(w(4350.0, lat)), Some(w(5250.0, 0.0)), Some(w(5250.0, 0.0))],
+        burnout: false,
+        alpha_f_deg: Some(alpha_f),
+        alpha_r_deg: Some(0.0),
+        static_front_n: 8700.0,
+    }
+}
+
+/// `x` low-passed toward `target` over `dt_s` with time constant `tau_s` (the first value as is).
+pub fn low_pass(prev: Option<f32>, target: f32, dt_s: f32, tau_s: f32) -> f32 {
+    let _ = (prev, dt_s, tau_s);
+    target
+}
+
+/// The filters across polls (one vehicle).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TyreFilter {
+    loads: [Option<f32>; WHEELS],
+    alpha_f: Option<f32>,
+    alpha_r: Option<f32>,
+    static_front: Option<f32>,
+}
+
+impl TyreFilter {
+    /// One poll, `dt_s` after the last.
+    pub fn feed(&mut self, raw: &TyreSample, dt_s: f32) -> TyreState {
+        let _ = dt_s;
+        TyreState { wheels: raw.wheels, burnout: raw.burnout, ..TyreState::default() }
+    }
+}
+
+/// The aligning-torque curve for a front slip angle (degrees): odd, sin(2·atan(α/α_peak)) up to the peak (1.0 at
+/// [`SAT_PEAK_DEG`]), then falling toward [`SAT_FLOOR`]. + for α > 0 (the patch sliding right): it pushes the wheel
+/// right, back toward the centre.
+pub fn sat_curve(alpha_deg: f32) -> f32 {
+    let _ = alpha_deg;
+    0.0
+}
+
+/// 0 at [`FADE_FROM_KMH`] and below, 1 at [`FADE_FULL_KMH`] and above, linear between.
+pub fn speed_fade(kmh: f32) -> f32 {
+    let _ = kmh;
+    0.0
+}
+
+/// A 32-bit mix (the material's "random" character).
+pub fn mix(x: u32) -> u32 {
+    x
+}
+
+/// The off-road texture for `material` at `kmh`, `game_ms` on the game's clock: (share of full force, Hz).
+pub fn texture(kmh: f32, material: u16, game_ms: u64, surface_feel: u32) -> (f32, f32) {
+    let _ = (kmh, material, game_ms, surface_feel);
+    (0.0, 0.0)
+}
+
+/// The steady pull of front flats (share of full force, + right): toward the flat side.
+pub fn flat_pull(flats: [bool; WHEELS], fade: f32, damage_feel: u32) -> f32 {
+    let _ = (flats, fade, damage_feel);
+    0.0
+}
+
+/// The rotation frequency (Hz) of a wheel turning at `omega` rad/s, clamped to [`FLAT_HZ`].
+pub fn rotation_hz(omega: f32) -> f32 {
+    let _ = omega;
+    0.0
+}
+
+/// What the tyres add this tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TyreOut {
+    /// The share of the speed spring handed over to the aligning torque (0..1).
+    pub blend: f32,
+    /// The aligning torque and the flat pull (share of full force, + right, before the device's direction).
+    pub sat: f32,
+    pub pull: f32,
+    /// Off-road texture and flat vibration: (share of full force, Hz in game time).
+    pub texture: Option<(f32, f32)>,
+    pub flat_vib: Option<(f32, f32)>,
+    /// Wheelspin or burnout.
+    pub spin: bool,
+}
+
+/// The tyre effects for `t` at `game_ms` (the game's clock) with `s`'s `tyre_feel`, `surface_feel` and
+/// `damage_feel`.
+pub fn effects(t: &TyreState, game_ms: u64, s: &Settings) -> TyreOut {
+    let _ = (t, game_ms, s);
+    TyreOut::default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wheel(load: f32, vlat: f32, vlong: f32) -> WheelRead {
+        WheelRead {
+            on: true,
+            load,
+            vlat,
+            vlong,
+            slipk: 0.0,
+            integrity: 1.0,
+            offroad: false,
+            material: 0xad,
+            omega: vlong / 0.3925,
+            radius: 0.3925,
+        }
+    }
+
+    fn state(kmh: f32, alpha_f: f32) -> TyreState {
+        test_state(kmh, alpha_f)
+    }
+
+    #[test]
+    fn the_sat_curve_is_odd_peaks_at_7_degrees_and_falls_to_30_percent() {
+        assert_eq!(sat_curve(0.0), 0.0);
+        for a in [0.5f32, 3.0, 7.0, 15.0, 40.0, 85.0] {
+            assert!(sat_curve(a) > 0.0, "{a}: right slip pushes right (toward the centre)");
+            assert_eq!(sat_curve(-a), -sat_curve(a), "{a}: odd");
+        }
+        // The peak: 1.0 at 7°, the largest value anywhere.
+        assert!((sat_curve(SAT_PEAK_DEG) - 1.0).abs() < 1e-6);
+        let (mut best, mut at) = (0.0f32, 0.0f32);
+        for i in 0..=900 {
+            let a = i as f32 * 0.1;
+            let v = sat_curve(a);
+            assert!(v <= 1.0 + 1e-6, "{a}: {v}");
+            if v > best {
+                (best, at) = (v, a);
+            }
+        }
+        assert!((at - 7.0).abs() <= 0.2, "peak at {at}");
+        // sin(2·atan) on the way up: 0.8 at 3.5°.
+        assert!((sat_curve(3.5) - 0.8).abs() < 1e-4, "{}", sat_curve(3.5));
+        // Past it: monotone down, light when sliding, never under the floor.
+        let mut last = 1.0f32;
+        for i in 70..=900 {
+            let v = sat_curve(i as f32 * 0.1);
+            assert!(v <= last + 1e-6 && v >= SAT_FLOOR - 1e-6, "{}: {v}", i as f32 * 0.1);
+            last = v;
+        }
+        assert!(sat_curve(20.0) < 0.6, "{}", sat_curve(20.0));
+        assert!((sat_curve(60.0) - SAT_FLOOR).abs() < 0.05, "{}", sat_curve(60.0));
+        assert_eq!(sat_curve(f32::NAN), 0.0);
+        assert_eq!(sat_curve(f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn the_effects_fade_in_from_5_to_30_kmh() {
+        assert_eq!(speed_fade(0.0), 0.0);
+        assert_eq!(speed_fade(5.0), 0.0);
+        assert!((speed_fade(17.5) - 0.5).abs() < 1e-6);
+        assert_eq!(speed_fade(30.0), 1.0);
+        assert_eq!(speed_fade(200.0), 1.0);
+        assert_eq!(speed_fade(-40.0), 0.0);
+        assert_eq!(speed_fade(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn the_texture_grows_to_6_percent_at_50_kmh_at_8_to_25_hz() {
+        let (a50, h50) = texture(50.0, 0x15, 0, 100);
+        assert!(a50 <= TEXTURE_MAX + 1e-6 && a50 >= TEXTURE_MAX * 0.5, "{a50}");
+        assert_eq!(texture(120.0, 0x15, 0, 100).0, a50, "capped from 50 km/h");
+        let (a25, _) = texture(25.0, 0x15, 0, 100);
+        assert!((a25 - a50 / 2.0).abs() < 1e-6, "linear below 50 km/h: {a25} vs {a50}");
+        assert_eq!(texture(0.0, 0x15, 0, 100).0, 0.0);
+        // Half the setting, half the force.
+        assert!((texture(50.0, 0x15, 0, 50).0 - a50 / 2.0).abs() < 1e-6);
+        assert_eq!(texture(50.0, 0x15, 0, 0).0, 0.0, "surface_feel = 0: none");
+        // 8 to 25 Hz, rising with speed.
+        for kmh in [0.0f32, 10.0, 40.0, 80.0, 150.0] {
+            for m in [0x15u16, 0x30, 0xb9, 0xcf] {
+                let (_, hz) = texture(kmh, m, 0, 100);
+                assert!((TEXTURE_HZ.0..=TEXTURE_HZ.1).contains(&hz), "{kmh} {m:#x}: {hz}");
+            }
+        }
+        assert!(texture(90.0, 0x15, 0, 100).1 > texture(10.0, 0x15, 0, 100).1 + 5.0, "{h50}");
+        // Grass and dirt feel different (keyed on the material id), and it jitters over (game) time.
+        let grass = texture(50.0, 0x15, 0, 100);
+        let dirt = texture(50.0, 0xb9, 0, 100);
+        assert_ne!(grass, dirt);
+        let amps: Vec<f32> = (0..20).map(|k| texture(50.0, 0x15, k * JITTER_MS, 100).0).collect();
+        assert!(amps.iter().any(|&a| a != amps[0]), "jitter: {amps:?}");
+        assert!(amps.iter().all(|&a| a > 0.0 && a <= TEXTURE_MAX + 1e-6), "{amps:?}");
+        assert_eq!(texture(50.0, 0x15, 5, 100), texture(50.0, 0x15, 6, 100), "steady within a jitter step");
+        assert_ne!(mix(0x15), mix(0xb9));
+    }
+
+    #[test]
+    fn a_front_flat_pulls_toward_its_side() {
+        let fl = [true, false, false, false];
+        let fr = [false, true, false, false];
+        assert!((flat_pull(fl, 1.0, 100) + FLAT_PULL).abs() < 1e-6, "FL: left");
+        assert!((flat_pull(fr, 1.0, 100) - FLAT_PULL).abs() < 1e-6, "FR: right");
+        assert_eq!(flat_pull([true, true, false, false], 1.0, 100), 0.0, "both: no side");
+        assert_eq!(flat_pull([false, false, true, true], 1.0, 100), 0.0, "rears: no pull");
+        assert!((flat_pull(fl, 0.5, 60) + FLAT_PULL * 0.3).abs() < 1e-6, "scaled by speed and damage_feel");
+        assert_eq!(flat_pull(fl, 1.0, 0), 0.0);
+        assert_eq!(flat_pull(fl, 0.0, 100), 0.0, "stopped: none");
+    }
+
+    #[test]
+    fn a_flat_vibrates_at_the_wheels_rotation_frequency() {
+        let tau = std::f32::consts::TAU;
+        assert!((rotation_hz(tau * 10.0) - 10.0).abs() < 1e-4);
+        assert!((rotation_hz(-tau * 10.0) - 10.0).abs() < 1e-4, "reversing too");
+        assert_eq!(rotation_hz(0.0), FLAT_HZ.0);
+        assert_eq!(rotation_hz(1000.0), FLAT_HZ.1);
+        assert_eq!(rotation_hz(f32::NAN), FLAT_HZ.0);
+        let mut t = state(60.0, 0.0);
+        if let Some(w) = t.wheels[2].as_mut() {
+            w.integrity = 0.0;
+            w.omega = tau * 12.0;
+        }
+        let s = Settings { damage_feel: 100, ..Settings::default() };
+        let out = effects(&t, 0, &s);
+        let (amp, hz) = out.flat_vib.unwrap_or_default();
+        assert!((amp - FLAT_VIB).abs() < 1e-6 && (hz - 12.0).abs() < 1e-3, "{out:?}");
+        assert_eq!(out.pull, 0.0, "a rear flat does not pull");
+        assert_eq!(t.flats(), [false, false, true, false]);
+        assert!(effects(&t, 0, &Settings { damage_feel: 0, ..s.clone() }).flat_vib.is_none());
+        assert!(effects(&state(60.0, 0.0), 0, &s).flat_vib.is_none(), "intact: none");
+    }
+
+    #[test]
+    fn the_filter_low_passes_the_loads_and_gates_the_slip_angle() {
+        let mut f = TyreFilter::default();
+        let mut raw = TyreSample::default();
+        for w in raw.wheels.iter_mut() {
+            *w = Some(wheel(4000.0, 0.0, 10.0));
+        }
+        let st = f.feed(&raw, 0.05);
+        assert_eq!(st.wheels[0].map(|w| w.load), Some(4000.0), "the first value as is");
+        for w in raw.wheels.iter_mut().flatten() {
+            w.load = 6000.0;
+        }
+        let mut st = st;
+        for _ in 0..3 {
+            st = f.feed(&raw, 0.05);
+        }
+        // 0.15 s at tau 0.15 s: 1 - 1/e of the step.
+        let l = st.wheels[0].map_or(0.0, |w| w.load);
+        assert!((l - (4000.0 + 2000.0 * (1.0 - (-1.0f32).exp()))).abs() < 1.0, "{l}");
+        assert!((low_pass(Some(0.0), 1.0, 0.15, 0.15) - (1.0 - (-1.0f32).exp())).abs() < 1e-5);
+        assert_eq!(low_pass(None, 3.0, 0.05, 0.15), 3.0);
+        assert_eq!(low_pass(Some(1.0), 3.0, 0.0, 0.15), 1.0, "no time: unchanged");
+        // The slip angle: atan2(vlat, |vlong|), only from wheels rolling faster than 1 m/s.
+        let mut f = TyreFilter::default();
+        let mut raw = TyreSample::default();
+        raw.wheels = [Some(wheel(4000.0, 1.0, 10.0)), Some(wheel(4000.0, 1.0, -10.0)), Some(wheel(5000.0, 0.0, 10.0)), Some(wheel(5000.0, 0.0, 10.0))];
+        let st = f.feed(&raw, 0.05);
+        let want = (1.0f32).atan2(10.0).to_degrees();
+        assert!((st.alpha_f_deg.unwrap_or(0.0) - want).abs() < 1e-3, "{st:?}");
+        assert_eq!(st.alpha_r_deg, Some(0.0));
+        let mut f = TyreFilter::default();
+        raw.wheels = [Some(wheel(4000.0, 0.5, 0.5)), Some(wheel(4000.0, 0.5, 0.2)), None, None];
+        assert_eq!(f.feed(&raw, 0.05).alpha_f_deg, None, "near a standstill: none");
+        // Load-weighted: the loaded wheel counts more.
+        let mut f = TyreFilter::default();
+        raw.wheels = [Some(wheel(6000.0, 10.0f32.to_radians().tan() * 10.0, 10.0)), Some(wheel(2000.0, 0.0, 10.0)), None, None];
+        let a = f.feed(&raw, 0.05).alpha_f_deg.unwrap_or(0.0);
+        assert!((a - 7.5).abs() < 0.01, "{a}");
+        // The static front load: the front sum at first, then a slow average.
+        assert!((f.feed(&raw, 0.05).static_front_n - 8000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn the_state_reads_speed_load_surface_flats_and_spin() {
+        let t = state(72.0, 0.0);
+        assert!((t.speed_kmh() - 72.0).abs() < 1e-3);
+        assert!((t.front_load_ratio() - 1.0).abs() < 1e-6);
+        assert_eq!(TyreState::default().speed_kmh(), 0.0);
+        assert_eq!(TyreState::default().front_load_ratio(), 1.0, "unknown static: 1");
+        let mut air = t;
+        for w in air.wheels.iter_mut().flatten() {
+            w.on = false;
+            w.load = 0.0;
+        }
+        assert_eq!(air.front_load_ratio(), 0.0, "airborne");
+        let mut braking = t;
+        for w in braking.wheels[..2].iter_mut().flatten() {
+            w.load = 7000.0;
+        }
+        assert_eq!(braking.front_load_ratio(), LOAD_RATIO_MAX);
+        // Off-road: the first wheel in contact on it.
+        let mut off = t;
+        if let Some(w) = off.wheels[3].as_mut() {
+            w.offroad = true;
+            w.material = 0xb9;
+        }
+        assert_eq!(off.offroad(), Some(0xb9));
+        assert_eq!(t.offroad(), None);
+        if let Some(w) = off.wheels[3].as_mut() {
+            w.on = false;
+        }
+        assert_eq!(off.offroad(), None, "in the air over grass: nothing");
+        // Flats: integrity under 0.5.
+        let mut flat = t;
+        if let Some(w) = flat.wheels[0].as_mut() {
+            w.integrity = 0.0;
+        }
+        assert_eq!(flat.flats(), [true, false, false, false]);
+        assert!(!WheelRead { integrity: 0.5, ..WheelRead::default() }.flat());
+        assert!(WheelRead { integrity: 0.49, ..WheelRead::default() }.flat());
+        // Spin: slipk >= 2 while rolling, or the burnout bits.
+        let mut spin = t;
+        if let Some(w) = spin.wheels[2].as_mut() {
+            w.slipk = 2.0;
+        }
+        assert!(spin.spinning());
+        if let Some(w) = spin.wheels[2].as_mut() {
+            w.vlong = 0.5;
+        }
+        assert!(!spin.spinning(), "garbage near a standstill");
+        assert!(TyreState { burnout: true, ..t }.spinning());
+        assert!(!t.spinning());
+        // Oversteer: rears past the fronts by 4 degrees.
+        assert!(TyreState { alpha_r_deg: Some(-9.0), alpha_f_deg: Some(2.0), ..t }.oversteer());
+        assert!(!TyreState { alpha_r_deg: Some(5.0), alpha_f_deg: Some(2.0), ..t }.oversteer());
+    }
+
+    #[test]
+    fn the_tyre_effects_scale_with_their_settings() {
+        let s = Settings { tyre_feel: 100, surface_feel: 100, damage_feel: 100, ..Settings::default() };
+        // At speed, at the peak slip angle, static load: SAT_MAX, the spring fully handed over.
+        let out = effects(&state(80.0, SAT_PEAK_DEG), 0, &s);
+        assert!((out.sat - SAT_MAX).abs() < 1e-5, "{out:?}");
+        assert_eq!(out.blend, 1.0);
+        assert!(effects(&state(80.0, -3.0), 0, &s).sat < 0.0, "left slip: pushes left");
+        // tyre_feel scales both.
+        let half = effects(&state(80.0, SAT_PEAK_DEG), 0, &Settings { tyre_feel: 50, ..s.clone() });
+        assert!((half.sat - SAT_MAX / 2.0).abs() < 1e-5 && (half.blend - 0.5).abs() < 1e-6, "{half:?}");
+        // Faded in with speed.
+        let slow = effects(&state(17.5, SAT_PEAK_DEG), 0, &s);
+        assert!((slow.blend - 0.5).abs() < 1e-5 && (slow.sat - SAT_MAX / 2.0).abs() < 1e-5, "{slow:?}");
+        assert_eq!(effects(&state(4.0, SAT_PEAK_DEG), 0, &s), TyreOut::default(), "under 5 km/h: nothing");
+        // Heavier front axle, heavier torque.
+        let mut heavy = state(80.0, SAT_PEAK_DEG);
+        for w in heavy.wheels[..2].iter_mut().flatten() {
+            w.load *= 1.2;
+        }
+        assert!((effects(&heavy, 0, &s).sat - SAT_MAX * 1.2).abs() < 1e-4);
+        // Understeer: past the peak, lighter.
+        assert!(effects(&state(80.0, 25.0), 0, &s).sat < 0.6 * SAT_MAX);
+        // Oversteer: the fronts' sign is kept (the counter-steer cue), not cancelled.
+        let over = TyreState { alpha_r_deg: Some(-15.0), ..state(80.0, -5.0) };
+        assert!(over.oversteer());
+        assert_eq!(effects(&over, 0, &s).sat, effects(&state(80.0, -5.0), 0, &s).sat);
+        // Off-road: the texture; on road none.
+        let mut off = state(80.0, 0.0);
+        if let Some(w) = off.wheels[0].as_mut() {
+            w.offroad = true;
+            w.material = 0x15;
+        }
+        assert_eq!(effects(&off, 0, &s).texture, Some(texture(off.speed_kmh(), 0x15, 0, 100)));
+        assert_eq!(effects(&state(80.0, 0.0), 0, &s).texture, None);
+        // A front flat pulls; spin flagged.
+        let mut fl = state(80.0, 0.0);
+        if let Some(w) = fl.wheels[0].as_mut() {
+            w.integrity = 0.0;
+        }
+        assert!((effects(&fl, 0, &s).pull + FLAT_PULL).abs() < 1e-6);
+        assert!(effects(&TyreState { burnout: true, ..state(80.0, 0.0) }, 0, &s).spin);
+        // All three at 0: nothing but the spin flag (scaled by `rumble` in the mix).
+        let zero = Settings { tyre_feel: 0, surface_feel: 0, damage_feel: 0, ..Settings::default() };
+        for t in [state(80.0, SAT_PEAK_DEG), off, fl] {
+            assert_eq!(effects(&t, 0, &zero), TyreOut::default(), "{t:?}");
+        }
+    }
+}

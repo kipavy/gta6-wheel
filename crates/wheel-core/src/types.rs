@@ -89,6 +89,9 @@ pub struct CarState {
     pub mass_kg: Option<f32>,
     /// A directional impact being played (real wheel, `impacts = 1`): the jolt and the ms since it started.
     pub jolt: Option<(crate::impact::Jolt, u64)>,
+    /// The tyres, the surface and damage (phase 2, real wheel, while driving, not in auto-drive); None: no tyre
+    /// effects (as before).
+    pub tyres: Option<crate::tyre::TyreFeel>,
 }
 
 /// Force-feedback effect parameters, DirectInput units (0..=10000).

@@ -9,4 +9,5 @@ pub mod pedals;
 pub mod settings;
 pub mod shaping;
 pub mod shifter;
+pub mod tyre;
 pub mod types;
