@@ -627,18 +627,30 @@ mod tests {
     #[test]
     fn heavy_vehicles_use_the_heavy_ratio_once_their_mass_is_read() {
         let s = Settings::default();
-        let ratio = |mass: Option<f32>| vehicle_mapping(Some(0.6981), mass, &s).map(|(_, v, _)| v.ratio);
+        let ratio = |mass: Option<f32>| vehicle_mapping(Some(0.6981), true, mass, &s).map(|(_, v, _)| v.ratio);
         assert_eq!(ratio(None), Some(15.0), "mass unknown: steer_ratio, as before");
         assert_eq!(ratio(Some(1580.0)), Some(15.0), "city car");
         assert_eq!(ratio(Some(2205.0)), Some(15.0), "sports sedan");
         assert_eq!(ratio(Some(3500.0)), Some(22.0), "from heavy_kg");
         assert_eq!(ratio(Some(10_000.0)), Some(22.0), "bus");
-        assert_eq!(vehicle_mapping(None, Some(10_000.0), &s), None, "no lock: the phase-1 mapping");
-        let m = vehicle_mapping(Some(0.6981), Some(10_000.0), &s);
+        assert_eq!(vehicle_mapping(None, false, Some(10_000.0), &s), None, "no linked car: the phase-1 mapping");
+        let m = vehicle_mapping(Some(0.6981), true, Some(10_000.0), &s);
         assert!(m.is_some_and(|(r, v, u)| r == 0.6981 && (v.lock_deg - 40.0).abs() < 0.01 && u == LockUnit::Radians));
         let mut off = s.clone();
         off.steer_ratio = 0.0;
-        assert_eq!(vehicle_mapping(Some(0.6981), Some(10_000.0), &off), None, "per-vehicle lock off");
+        assert_eq!(vehicle_mapping(Some(0.6981), true, Some(10_000.0), &off), None, "per-vehicle lock off");
+    }
+
+    #[test]
+    fn a_linked_car_without_a_valid_lock_uses_the_default_lock() {
+        let s = Settings::default();
+        let d = |raw: Option<f32>| vehicle_mapping(raw, true, None, &s).map(|(_, v, u)| (v.lock_deg, u));
+        assert_eq!(d(None), Some((40.0, LockUnit::Default)), "unreadable");
+        assert_eq!(d(Some(7.0)), Some((40.0, LockUnit::Default)), "out of range");
+        let mut off = s.clone();
+        off.steer_ratio = 0.0;
+        assert_eq!(vehicle_mapping(None, true, None, &off), None, "per-vehicle lock off: phase 1");
+        assert_eq!(vehicle_mapping(None, false, None, &s), None, "no linked car: phase 1");
     }
 
     #[test]

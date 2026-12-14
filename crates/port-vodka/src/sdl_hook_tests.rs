@@ -503,3 +503,27 @@ fn real_pads_are_never_masked_while_our_pad_cannot_be_in_the_game() {
         }
     }
 }
+
+#[test]
+fn health_in_auto_says_too_late_after_30_focused_seconds_with_no_sdl_and_no_xinput_calls() {
+    let t0 = Instant::now();
+    let mut h = Health::default();
+    assert_eq!(h.update(0, 0, ms(t0, 0), false, true), None);
+    assert_eq!(h.update(0, 0, ms(t0, 60_000), false, true), None, "unfocused time does not count");
+    for s in 1..30 {
+        assert_eq!(h.update(0, 0, ms(t0, 60_000 + s * 1000), true, true), None);
+    }
+    assert_eq!(h.update(0, 0, ms(t0, 90_000), true, true), Some(HealthNews::TooLate));
+    assert_eq!(h.update(0, 0, ms(t0, 120_000), true, true), None, "told once");
+}
+
+#[test]
+fn health_in_auto_stays_quiet_when_xinput_is_called_or_sdl_is_used() {
+    let t0 = Instant::now();
+    let mut h = Health::default();
+    assert_eq!(h.update(0, 3, ms(t0, 0), true, true), None);
+    assert_eq!(h.update(0, 3, ms(t0, 40_000), true, true), None, "XInput calls seen: not too late");
+    let mut h = Health::default();
+    assert_eq!(h.update(2, 0, ms(t0, 0), true, true), Some(HealthNews::Sdl(2)));
+    assert_eq!(h.update(2, 0, ms(t0, 40_000), true, true), None);
+}
