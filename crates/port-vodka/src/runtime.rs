@@ -591,7 +591,7 @@ pub fn run(dir: &Path) {
         // Directional impacts: the speed thread polls the matrix finely only while they can be felt (real wheel,
         // force feedback on, driving); impacts = 0 leaves it exactly as before.
         let impacts_on = !user.fake_wheel && s.ffb && s.impacts && in_car;
-        game::set_impacts(impacts_on, s.impact_threshold_g);
+        game::set_impacts(impacts_on, s.impact_threshold_g, s.impact_threshold_long_g);
         if !user.fake_wheel {
             let now = Instant::now();
             // A new jolt (each one once, only if fresh): played from when the game crate saw it.

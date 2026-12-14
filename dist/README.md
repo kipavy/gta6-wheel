@@ -86,6 +86,7 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `impacts` | 1 | 1 : chocs directionnels (vrai volant) : quand la voiture est poussée (choc latéral, choc arrière, bordure), le volant donne un bref coup dans le sens où la voiture est poussée (choc sur son flanc gauche → coup vers la droite) ; un choc avant ou arrière et une bordure donnent un bref aller-retour. Détectés d'après le changement de vitesse de la voiture (position lue toutes les 4 ms environ). 0 = désactivé (retour de force exactement comme avant) |
 | `impact_strength` | 0.7 | -1 à 1 : force du coup (1 = force maximale du volant). Négatif : sens inversé, si le coup part vers le côté du choc au lieu de l'opposé |
 | `impact_threshold_g` | 2.5 | 1 à 20 : accélération (en g, dans le repère de la voiture) qui compte comme un choc ; un freinage fort (environ 1 g) et les virages (jusqu'à environ 1,2 g) restent en dessous. Chaque coup est écrit dans `gta6_wheel.log` avec ses g (au plus 2 par seconde) pour régler ce seuil |
+| `impact_threshold_long_g` | 4 | 1 à 30 : seuil (en g) d'un choc avant ou arrière, plus haut (environ 1,6 × `impact_threshold_g`) : une saccade ou un ralenti du jeu ressemble à un choc avant/arrière ; un changement de vitesse dans l'axe du déplacement inférieur à 90 % de la vitesse n'est jamais pris pour un choc. Les chocs latéraux n'en dépendent pas |
 | `probe` | 0 | 1 : journalise chaque axe et bouton (mode sonde) |
 | `probe_env` | 0 | 1 : sonde d'environnement (développement) |
 | `fake_wheel` | 0 | 1 : faux volant pour tester sans volant (manette + clavier) |
@@ -207,6 +208,7 @@ To start, only touch `probe`; everything else has defaults.
 | `impacts` | 1 | 1: directional impacts (real wheel): when the car is shoved (side hit, rear-end, kerb) the wheel gives a short kick the way the car is shoved (hit on its left side → kick to the right); a front or rear hit and a kerb give a short back-and-forth. Found from the car's velocity change (its position read about every 4 ms). 0 = off (force feedback exactly as before) |
 | `impact_strength` | 0.7 | -1 to 1: the kick's strength (1 = the wheel's maximum force). Negative: the other way round, if the kick goes toward the hit instead of away |
 | `impact_threshold_g` | 2.5 | 1 to 20: the acceleration (g, in the car's frame) that counts as an impact; hard braking (about 1 g) and cornering (up to about 1.2 g) stay under it. Each kick is written to `gta6_wheel.log` with its g values (at most 2 a second) to tune this threshold |
+| `impact_threshold_long_g` | 4 | 1 to 30: the threshold (g) for a front or rear hit, higher (about 1.6 × `impact_threshold_g`): a stutter or slow motion in the game looks like a front/rear change; a change of speed along the travel under 90% of the speed is never taken for a hit. Side hits do not depend on it |
 | `probe` | 0 | 1: log every axis and button (probe mode) |
 | `probe_env` | 0 | 1: environment probe (development) |
 | `fake_wheel` | 0 | 1: fake wheel to test without a wheel (pad + keyboard) |

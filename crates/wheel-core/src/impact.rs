@@ -88,6 +88,23 @@ pub struct Jolt {
     pub g_net: f32,
 }
 
+/// The longitudinal threshold's default share of the side one (`impact_threshold_long_g` = 1.6 x 2.5 g).
+pub const LONG_SHARE: f32 = 1.6;
+
+/// The impact thresholds (g, over the timing noise): side, and front/rear (higher: a change of the game's speed
+/// against the wall clock reads as a front/rear change).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Thresholds {
+    pub side_g: f32,
+    pub long_g: f32,
+}
+
+impl From<f32> for Thresholds {
+    fn from(side_g: f32) -> Self {
+        Thresholds { side_g, long_g: side_g * LONG_SHARE }
+    }
+}
+
 /// The impact detector: frames in, jolts out.
 #[derive(Debug, Default)]
 pub struct ImpactDetector {
@@ -136,14 +153,16 @@ impl ImpactDetector {
         }
     }
 
-    /// One new frame; `threshold_g` the impact threshold. Returns a jolt once a candidate is confirmed.
-    pub fn feed(&mut self, f: Frame, threshold_g: f32) -> Option<Jolt> {
+    /// One new frame; `thresholds` the impact thresholds (a bare `f32` is the side one, the longitudinal one then
+    /// [`LONG_SHARE`] times it). Returns a jolt once a candidate is confirmed.
+    pub fn feed(&mut self, f: Frame, thresholds: impl Into<Thresholds>) -> Option<Jolt> {
         if !frame_ok(&f) {
             self.reset();
             return None;
         }
         // A threshold that is not a number never jolts.
-        let thr = if threshold_g.is_finite() && threshold_g > 0.0 { threshold_g.max(0.5) } else { f32::INFINITY };
+        let thr = thresholds.into().side_g;
+        let thr = if thr.is_finite() && thr > 0.0 { thr.max(0.5) } else { f32::INFINITY };
         if let Some(last) = self.back(0).copied() {
             let Some(dt) = f.t_ms.checked_sub(last.t_ms) else { return self.restart(f) };
             if dt < MIN_DT_MS {
@@ -384,7 +403,19 @@ mod tests {
 
     /// Feeds the path's frames as a poller every `poll` ms sees them (a frame is seen at the first poll at or after
     /// it, only the newest of several between two polls). Returns the jolts and when.
-    fn run(d: &mut ImpactDetector, p: &Path, frames: &[u64], poll: u64, thr: f32) -> Vec<(u64, Jolt)> {
+    fn run(d: &mut ImpactDetector, p: &Path, frames: &[u64], poll: u64, thr: impl Into<Thresholds> + Copy) -> Vec<(u64, Jolt)> {
+        run_clock(d, p, frames, poll, thr, |t| t)
+    }
+
+    /// As [`run`], the path read on the game's clock: `sim(t)` the game time (ms) of the frame at wall time t.
+    fn run_clock(
+        d: &mut ImpactDetector,
+        p: &Path,
+        frames: &[u64],
+        poll: u64,
+        thr: impl Into<Thresholds> + Copy,
+        sim: impl Fn(u64) -> u64,
+    ) -> Vec<(u64, Jolt)> {
         let mut seen: Vec<(u64, u64)> = Vec::new();
         for &tf in frames {
             let at = tf.div_ceil(poll) * poll;
@@ -395,8 +426,8 @@ mod tests {
         }
         let mut out = Vec::new();
         for (at, tf) in seen {
-            let Some(&pos) = p.pos.get(tf as usize) else { break };
-            let h = p.heading.get(tf as usize).copied().unwrap_or(0.0);
+            let Some(&pos) = p.pos.get(sim(tf) as usize) else { break };
+            let h = p.heading.get(sim(tf) as usize).copied().unwrap_or(0.0);
             let (fwd, right) = axes(h);
             let f = Frame { t_ms: at, err_ms: poll, pos, right, fwd, up: [0.0, 0.0, 1.0] };
             if let Some(j) = d.feed(f, thr) {
@@ -579,6 +610,53 @@ mod tests {
         assert_eq!(run(&mut d, &twice(60), &regular(2500, 17), 4, THR).len(), 1);
         let mut d = ImpactDetector::default();
         assert_eq!(run(&mut d, &twice(400), &regular(2500, 17), 4, THR).len(), 2);
+    }
+
+    #[test]
+    fn a_lasting_change_of_game_speed_is_no_impact() {
+        // Slow motion or a clamped game clock: from 1 s the game runs at k x the wall clock, so the apparent
+        // velocity steps to k x v along the travel (straight at 100 and 50 km/h, and in a turn).
+        for (v, turn) in [(27.8f32, 0.0f32), (13.9, 0.0), (22.2, 0.3)] {
+            let p = path(4000, move |t| turn * t as f32 / 1000.0, move |_, h| mul(axes(h).0, v), none);
+            for k in [0.5f32, 0.7, 1.3, 1.6] {
+                let sim = move |t: u64| if t < 1000 { t } else { 1000 + ((t - 1000) as f32 * k) as u64 };
+                for frames in [regular(2400, 17), regular(2400, 33), jittered(2400, 12, 40, 5)] {
+                    let mut d = ImpactDetector::default();
+                    let jolts = run_clock(&mut d, &p, &frames, 4, THR, sim);
+                    assert!(jolts.is_empty(), "{v} m/s turn {turn} k {k}: {jolts:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hitch_with_a_clamped_game_step_is_no_impact() {
+        // No frame for 60..90 ms after 1 s; the game then steps one clamped frame and goes on behind the clock.
+        for hitch in [60u64, 75, 90] {
+            for (step, v) in [(17u64, 27.8f32), (33, 27.8), (17, 13.9)] {
+                let p = path(4000, |_| 0.2, move |_, h| mul(axes(h).0, v), none);
+                let frames: Vec<u64> =
+                    regular(2500, step).into_iter().filter(|t| !(1000..1000 + hitch).contains(t)).collect();
+                let lag = hitch.saturating_sub(step);
+                let sim = move |t: u64| if t < 1000 { t } else { t.saturating_sub(lag).max(1000) };
+                let mut d = ImpactDetector::default();
+                let jolts = run_clock(&mut d, &p, &frames, 4, THR, sim);
+                assert!(jolts.is_empty(), "hitch {hitch} step {step} {v} m/s: {jolts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_front_or_rear_hit_needs_the_higher_longitudinal_threshold() {
+        // Stopped, shoved 2 m/s (about 3.3 g): forward it is under 1.6 x 2.5 g, to the side over 2.5 g.
+        let ahead = shoved(0.0, 0.0, 1000, 0.0, 2.0);
+        let side = shoved(0.0, 0.0, 1000, 2.0, 0.0);
+        assert!(run(&mut ImpactDetector::default(), &ahead, &regular(2000, 17), 4, THR).is_empty());
+        assert_eq!(run(&mut ImpactDetector::default(), &side, &regular(2000, 17), 4, THR).len(), 1, "side hits unchanged");
+        let same = Thresholds { side_g: THR, long_g: THR };
+        assert_eq!(run(&mut ImpactDetector::default(), &ahead, &regular(2000, 17), 4, same).len(), 1);
+        let t: Thresholds = THR.into();
+        assert_eq!((t.side_g, t.long_g), (THR, THR * LONG_SHARE));
     }
 
     #[test]

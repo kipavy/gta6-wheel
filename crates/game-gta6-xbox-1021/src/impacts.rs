@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Release};
 
-use wheel_core::impact::{Frame, ImpactDetector, Jolt};
+use wheel_core::impact::{Frame, ImpactDetector, Jolt, Thresholds};
 
 use crate::player::Stable;
 
@@ -38,7 +38,7 @@ impl ImpactFeed {
 
     /// One poll at `now_ms`: the vehicle (0: none) and its matrix read. Returns a jolt when the detector confirms
     /// one.
-    pub(crate) fn poll(&mut self, veh: u64, read: Stable, now_ms: u64, threshold_g: f32) -> Option<Jolt> {
+    pub(crate) fn poll(&mut self, veh: u64, read: Stable, now_ms: u64, thresholds: impl Into<Thresholds>) -> Option<Jolt> {
         if veh != self.veh || veh == 0 {
             self.reset();
             self.veh = veh;
@@ -63,7 +63,7 @@ impl ImpactFeed {
             }
         }
         self.last = Some((pos, now_ms));
-        self.det.feed(Frame { t_ms: now_ms, err_ms: err, pos, right, fwd, up }, threshold_g)
+        self.det.feed(Frame { t_ms: now_ms, err_ms: err, pos, right, fwd, up }, thresholds)
     }
 }
 
@@ -75,8 +75,9 @@ pub(crate) struct JoltLog {
 }
 
 impl JoltLog {
-    /// The line for the jolt `j` at `now_ms` (threshold `threshold_g`), None while too soon after the last one.
-    pub(crate) fn line(&mut self, j: &Jolt, now_ms: u64, threshold_g: f32) -> Option<String> {
+    /// The line for the jolt `j` at `now_ms` (with the thresholds), None while too soon after the last one.
+    pub(crate) fn line(&mut self, j: &Jolt, now_ms: u64, thresholds: impl Into<Thresholds>) -> Option<String> {
+        let thr = thresholds.into();
         if self.last.is_some_and(|t| now_ms.saturating_sub(t) < LOG_MS) {
             self.skipped = self.skipped.saturating_add(1);
             return None;
@@ -92,8 +93,8 @@ impl JoltLog {
         let [lat, lon, vert] = j.g;
         let mut line = format!(
             "impact: {what} {:.2} for {} ms (lateral {lat:+.1} g, longitudinal {lon:+.1} g, vertical {vert:+.1} g; \
-             {:.1} g over the timing noise, threshold {threshold_g:.1} g)",
-            j.magnitude, j.ms, j.g_net
+             {:.1} g over the timing noise; thresholds {:.1} g side, {:.1} g front/rear)",
+            j.magnitude, j.ms, j.g_net, thr.side_g, thr.long_g
         );
         if self.skipped > 0 {
             line.push_str(&format!(" ({} not logged since)", std::mem::take(&mut self.skipped)));
@@ -119,56 +120,67 @@ pub(crate) fn unpack_jolt(a: u64, b: u64) -> Option<Jolt> {
 }
 
 /// Impacts on (set by the runtime each tick: `impacts = 1`, real wheel, force feedback on, driving) and the
-/// threshold (g, f32 bits).
+/// thresholds (g, f32 bits: side, front/rear).
 static ON: AtomicBool = AtomicBool::new(false);
 static THRESHOLD: AtomicU64 = AtomicU64::new(0);
-/// The last jolt: its sequence number (0: none yet), packed words, when (ms) and for which vehicle.
+static THRESHOLD_LONG: AtomicU64 = AtomicU64::new(0);
+/// The last jolt, a seqlock: the sequence is odd while it is written, even when whole (0: none yet, then 2 per
+/// jolt); packed words, when (ms) and for which vehicle.
 static JOLT_SEQ: AtomicU64 = AtomicU64::new(0);
 static JOLT_A: AtomicU64 = AtomicU64::new(0);
 static JOLT_B: AtomicU64 = AtomicU64::new(0);
 static JOLT_AT: AtomicU64 = AtomicU64::new(0);
 static JOLT_VEH: AtomicU64 = AtomicU64::new(0);
 
-/// From the runtime, each tick: whether impacts are wanted now, and their threshold (g).
-pub fn set_impacts(on: bool, threshold_g: f32) {
-    ON.store(on, Release);
+/// From the runtime, each tick: whether impacts are wanted now, and their thresholds (g: side, front/rear).
+pub fn set_impacts(on: bool, threshold_g: f32, threshold_long_g: f32) {
     THRESHOLD.store(u64::from(threshold_g.to_bits()), Release);
+    THRESHOLD_LONG.store(u64::from(threshold_long_g.to_bits()), Release);
+    ON.store(on, Release);
 }
 
 pub(crate) fn enabled() -> bool {
     ON.load(Acquire)
 }
 
-fn threshold() -> f32 {
-    f32::from_bits(THRESHOLD.load(Acquire) as u32)
+fn thresholds() -> Thresholds {
+    Thresholds {
+        side_g: f32::from_bits(THRESHOLD.load(Acquire) as u32),
+        long_g: f32::from_bits(THRESHOLD_LONG.load(Acquire) as u32),
+    }
 }
 
-/// The last jolt of the vehicle the wheel drives: (sequence number, jolt, age in ms); None before any, or for
-/// another vehicle. Cheap: from any thread. The caller plays a jolt once per new sequence number.
+/// The last jolt's words, read whole: (jolt number from 1, word a, word b, when, vehicle); None before any or while
+/// it is being written (the next call has it).
+fn read_words() -> Option<(u64, u64, u64, u64, u64)> {
+    let s1 = JOLT_SEQ.load(Acquire);
+    if s1 == 0 {
+        return None;
+    }
+    let words = (JOLT_A.load(Acquire), JOLT_B.load(Acquire), JOLT_AT.load(Acquire), JOLT_VEH.load(Acquire));
+    let s2 = JOLT_SEQ.load(Acquire);
+    (s1 == s2).then_some((s1 / 2, words.0, words.1, words.2, words.3))
+}
+
+/// The last jolt of the vehicle the wheel drives: (jolt number, jolt, age in ms); None before any, or for another
+/// vehicle. Cheap: from any thread. The caller plays a jolt once per new number.
 pub fn latest_jolt() -> Option<(u64, Jolt, u64)> {
-    let seq = JOLT_SEQ.load(Acquire);
-    if seq == 0 {
-        return None;
-    }
-    let (a, b, at, veh) = (JOLT_A.load(Acquire), JOLT_B.load(Acquire), JOLT_AT.load(Acquire), JOLT_VEH.load(Acquire));
-    // Written while read: the next call has it.
-    if JOLT_SEQ.load(Acquire) != seq {
-        return None;
-    }
+    let (n, a, b, at, veh) = read_words()?;
     let cur = crate::player::wheel_vehicle();
     if cur == 0 || veh != cur {
         return None;
     }
-    Some((seq, unpack_jolt(a, b)?, crate::player::ms().saturating_sub(at)))
+    Some((n, unpack_jolt(a, b)?, crate::player::ms().saturating_sub(at)))
 }
 
+/// The only writer (the speed thread).
 fn publish(veh: u64, j: &Jolt, now_ms: u64) {
     let (a, b) = pack_jolt(j);
     JOLT_A.store(a, Release);
     JOLT_B.store(b, Release);
     JOLT_AT.store(now_ms, Release);
     JOLT_VEH.store(veh, Release);
-    JOLT_SEQ.fetch_add(1, Release);
+    JOLT_SEQ.fetch_add(2, Release);
 }
 
 /// From the speed thread, every [`IMPACT_POLL_MS`] while impacts are on and the wheel drives: one poll.
@@ -181,7 +193,7 @@ pub(crate) fn sample(feed: &mut ImpactFeed) {
         crate::player::read_matrix_stable(&crate::player::read_guarded, veh)
     };
     let now = crate::player::ms();
-    let thr = threshold();
+    let thr = thresholds();
     if let Some(j) = feed.poll(veh, read, now, thr) {
         publish(veh, &j, now);
         if let Some(line) = feed.log.line(&j, now, thr) {
@@ -286,6 +298,24 @@ mod tests {
         assert!(log.line(&kerb, 2000, THR).is_some_and(|l| l.contains("kerb") && !l.contains("not logged")));
         let thud = Jolt { dir: 0.1, kerb: false, ..kerb };
         assert!(log.line(&thud, 2500, THR).is_some_and(|l| l.contains("front or rear")));
+    }
+
+    #[test]
+    fn the_jolt_is_read_only_when_written_whole() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let j = Jolt { dir: 0.5, magnitude: 0.4, ms: 80, ..Jolt::default() };
+        publish(VEH, &j, 1234);
+        let (n, a, b, at, veh) = read_words().expect("whole");
+        assert!(n >= 1);
+        let (pa, pb) = pack_jolt(&j);
+        assert_eq!((a, b, at, veh), (pa, pb, 1234, VEH));
+        // Half written (odd sequence): nothing until it is whole.
+        JOLT_SEQ.fetch_add(1, SeqCst);
+        assert_eq!(read_words(), None);
+        JOLT_SEQ.fetch_add(1, SeqCst);
+        assert_eq!(read_words().map(|w| w.0), Some(n + 1));
+        publish(VEH, &j, 1300);
+        assert_eq!(read_words().map(|w| (w.0, w.3)), Some((n + 2, 1300)), "one number per jolt");
     }
 
     #[test]

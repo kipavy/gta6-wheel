@@ -483,11 +483,11 @@ mod tests {
     fn impacts_play_only_when_on_and_change_nothing_else() {
         let mut s = d();
         s.ffb = true;
-        let hit = CarState { jolt: Some((jolt(1.0, 1.0, 100, false), 10)), ..car(0.4) };
-        let plain = compute(Some(&car(0.4)), (1000, 0), &s);
+        let hit = CarState { jolt: Some((jolt(1.0, 1.0, 100, false), 10)), ..car(0.0) };
+        let plain = compute(Some(&car(0.0)), (1000, 0), &s);
         let e = compute(Some(&hit), (1000, 0), &s);
         assert_eq!(e.constant, 7000);
-        assert_eq!(Effects { constant: 0, ..e }, plain, "the other effects untouched");
+        assert_eq!(Effects { constant: 0, shake_magnitude: plain.shake_magnitude, ..e }, plain, "the spring and damper untouched");
         assert_eq!(plain.constant, 0, "no jolt: no force");
         s.impacts = false;
         assert_eq!(compute(Some(&hit), (1000, 0), &s), plain, "impacts = 0: exactly as before");
@@ -495,8 +495,33 @@ mod tests {
         s.ffb = false;
         assert_eq!(compute(Some(&hit), (0, 0), &s), Effects::default());
         s.ffb = true;
-        let over = CarState { jolt: Some((jolt(1.0, 1.0, 100, false), 100)), ..car(0.4) };
+        let over = CarState { jolt: Some((jolt(1.0, 1.0, 100, false), 100)), ..car(0.0) };
         assert_eq!(compute(Some(&over), (1000, 0), &s), plain);
+    }
+
+    #[test]
+    fn a_jolt_silences_the_shake_and_fits_with_the_spring() {
+        let mut s = d();
+        s.ffb = true;
+        s.spring = 30;
+        s.spring_speed = 40;
+        s.rumble = 100;
+        let with = |speed: f32, past: f32, j: Jolt| CarState { jolt: Some((j, 0)), past_lock_deg: past, ..car(speed) };
+        // Parked: spring 3000, the jolt's 7000 fits; the game's rumble is silenced while it plays.
+        let e = compute(Some(&with(0.0, 0.0, jolt(1.0, 1.0, 100, false))), (65535, 65535), &s);
+        assert_eq!((e.spring_coeff, e.constant, e.shake_magnitude), (3000, 7000, 0));
+        // At speed: spring 7000, the jolt is cut to 3000 (the sum stays within the device's 10000), either way.
+        let e = compute(Some(&with(1.0, 0.0, jolt(-1.0, 1.0, 100, false))), (0, 0), &s);
+        assert_eq!((e.spring_coeff, e.constant), (7000, -3000));
+        // At the end stop (spring 10000): no room, no jolt force.
+        let e = compute(Some(&with(1.0, END_STOP_DEG, jolt(1.0, 1.0, 100, false))), (0, 0), &s);
+        assert_eq!((e.spring_coeff, e.constant), (10_000, 0));
+        // A back-and-forth is cut the same way.
+        let e = compute(Some(&with(1.0, 0.0, jolt(0.0, 1.0, 100, false))), (0, 0), &s);
+        assert_eq!(e.constant, 3000);
+        // Over: the shake is back.
+        let over = CarState { jolt: Some((jolt(1.0, 1.0, 100, false), 100)), ..car(0.0) };
+        assert_eq!(compute(Some(&over), (65535, 0), &s).shake_magnitude, 10_000);
     }
 
     #[test]

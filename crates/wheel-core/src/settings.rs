@@ -81,6 +81,8 @@ pub struct Settings {
     pub impact_strength: f32,
     /// The acceleration (g, in the car's frame, over the timing noise) that counts as an impact (1..20).
     pub impact_threshold_g: f32,
+    /// The front/rear threshold (g, 1..30; higher: a change of the game's speed reads as a front/rear change).
+    pub impact_threshold_long_g: f32,
     pub probe: bool,
     pub probe_env: bool,
     pub fake_wheel: bool,
@@ -140,6 +142,7 @@ fn builtin() -> Settings {
         impacts: true,
         impact_strength: 0.7,
         impact_threshold_g: 2.5,
+        impact_threshold_long_g: 4.0,
         probe: false,
         probe_env: false,
         fake_wheel: false,
@@ -452,6 +455,9 @@ weight_max = 2
 impacts = 1
 impact_strength = 0.7
 impact_threshold_g = 2.5
+# Front and rear hits need impact_threshold_long_g (1..30, about 1.6 x the above): a stutter or slow motion in the
+# game reads as a front/rear change; a change of speed along the travel under 90% of the speed is never a hit.
+impact_threshold_long_g = 4
 
 [debug]
 probe = 0
@@ -763,7 +769,10 @@ mod tests {
         let (s, w) = Settings::parse("impacts = x\nimpact_strength = 1.5\nimpact_threshold_g = 0.5\nimpact_threshold_g = 25");
         assert_eq!(w.len(), 4, "{w:?}");
         assert_eq!(s, Settings::default());
-        for key in ["impacts = 1", "impact_strength = 0.7", "impact_threshold_g = 2.5"] {
+        let (s, w) = Settings::parse("impact_threshold_long_g = 6\nimpact_threshold_long_g = 0.5\nimpact_threshold_long_g = 31");
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert_eq!((d.impact_threshold_long_g, s.impact_threshold_long_g), (4.0, 6.0));
+        for key in ["impacts = 1", "impact_strength = 0.7", "impact_threshold_g = 2.5", "impact_threshold_long_g = 4"] {
             assert!(Settings::DEFAULT_INI.contains(&format!("\n{key}\n")), "{key} documented in the default ini");
         }
     }
