@@ -3,7 +3,7 @@
 
 use wheel_core::pedals;
 use wheel_core::settings::Settings;
-use wheel_core::shaping::{full_lock_wheel_deg, to_pad, LockUnit, VehicleSteer};
+use wheel_core::shaping::{self, full_lock_wheel_deg, to_pad, LockUnit, VehicleSteer};
 use wheel_core::types::{CarState, GearCommand, GearMode, PadOut, ShifterOut, WheelInput};
 
 use crate::fakewheel;
@@ -151,6 +151,31 @@ impl LockNews {
             v.lock_deg, v.ratio
         ));
         out
+    }
+}
+
+/// The vehicle's steering mapping (real wheel): the raw lock reading (None: not read, the phase-1 mapping) and the
+/// vehicle's mass (None: not read, `steer_ratio`), with the reading kept for the log.
+pub(crate) fn vehicle_mapping(
+    raw_lock: Option<f32>,
+    mass_kg: Option<f32>,
+    s: &Settings,
+) -> Option<(f32, VehicleSteer, LockUnit)> {
+    let _ = mass_kg;
+    raw_lock.and_then(|r| shaping::vehicle_steer(Some(r), None, s).map(|(v, u)| (r, v, u)))
+}
+
+/// The FFB mass weight as the log tells it: once per vehicle mass (and setting).
+#[derive(Debug, Default)]
+pub(crate) struct WeightNews {
+    told: Option<(u32, u32)>,
+}
+
+impl WeightNews {
+    /// This tick's vehicle mass (None: not read, weight 1.0). Returns the line to log.
+    pub(crate) fn update(&mut self, mass_kg: Option<f32>, s: &Settings) -> Option<String> {
+        let _ = (mass_kg, s, self.told);
+        None
     }
 }
 
@@ -544,6 +569,39 @@ mod tests {
         assert!(n.update(None, 900.0).is_empty());
         let l = n.update(Some((30.0, VehicleSteer { lock_deg: 30.0, ratio: 15.0 }, LockUnit::Degrees)), 900.0);
         assert_eq!(l.len(), 1, "{l:?}");
+    }
+
+    #[test]
+    fn heavy_vehicles_use_the_heavy_ratio_once_their_mass_is_read() {
+        let s = Settings::default();
+        let ratio = |mass: Option<f32>| vehicle_mapping(Some(0.6981), mass, &s).map(|(_, v, _)| v.ratio);
+        assert_eq!(ratio(None), Some(15.0), "mass unknown: steer_ratio, as before");
+        assert_eq!(ratio(Some(1580.0)), Some(15.0), "city car");
+        assert_eq!(ratio(Some(2205.0)), Some(15.0), "sports sedan");
+        assert_eq!(ratio(Some(3500.0)), Some(22.0), "from heavy_kg");
+        assert_eq!(ratio(Some(10_000.0)), Some(22.0), "bus");
+        assert_eq!(vehicle_mapping(None, Some(10_000.0), &s), None, "no lock: the phase-1 mapping");
+        let m = vehicle_mapping(Some(0.6981), Some(10_000.0), &s);
+        assert!(m.is_some_and(|(r, v, u)| r == 0.6981 && (v.lock_deg - 40.0).abs() < 0.01 && u == LockUnit::Radians));
+        let mut off = s.clone();
+        off.steer_ratio = 0.0;
+        assert_eq!(vehicle_mapping(Some(0.6981), Some(10_000.0), &off), None, "per-vehicle lock off");
+    }
+
+    #[test]
+    fn the_weight_is_told_once_per_mass() {
+        let s = Settings::default();
+        let mut n = WeightNews::default();
+        assert_eq!(n.update(None, &s), None, "not read: weight 1.0, nothing to tell");
+        let l = n.update(Some(10_000.0), &s);
+        assert!(l.as_deref().is_some_and(|l| l.contains("10000 kg") && l.contains("x2.00")), "{l:?}");
+        assert_eq!(n.update(Some(10_000.0), &s), None, "unchanged: quiet");
+        let mut off = s.clone();
+        off.weight_by_mass = false;
+        let l = n.update(Some(10_000.0), &off);
+        assert!(l.as_deref().is_some_and(|l| l.contains("x1.00")), "setting changed: told again {l:?}");
+        assert_eq!(n.update(None, &s), None);
+        assert!(n.update(Some(1580.0), &s).is_some_and(|l| l.contains("x1.06")), "next vehicle");
     }
 
     #[test]

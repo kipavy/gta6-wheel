@@ -57,8 +57,8 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `anti_deadzone` | 0.20 | 0 à 0.6 : saute la zone morte de direction du jeu |
 | `center_deadband_deg` | 0.5 | 0 à 5 : degrés autour du centre sans direction (masque le bruit du codeur) |
 | `steer_ratio` | 15 | Braquage par véhicule (vrai volant) : le braquage maximal du jeu arrive à (braquage du véhicule × `steer_ratio`) degrés de volant de chaque côté, comme une vraie voiture, au moins 90 et au plus la moitié de `wheel_range_deg` (avec 900°, la plupart des voitures saturent à ±450°) ; au-delà le volant sature et le retour de force durcit (butée). 0 à 40 ; 0 = désactivé (`steer_lock_deg` pour tous) |
-| `steer_ratio_heavy` | 22 | 1 à 40 : rapport pour les véhicules de `heavy_kg` et plus (utilisé dès que la masse du véhicule sera lue) |
-| `heavy_kg` | 3500 | 500 à 100000 : masse (kg) à partir de laquelle `steer_ratio_heavy` s'applique (utilisé dès que la masse du véhicule sera lue) |
+| `steer_ratio_heavy` | 22 | 1 à 40 : rapport pour les véhicules de `heavy_kg` et plus (vrai volant, dès que la masse du véhicule est lue ; avant, `steer_ratio`) |
+| `heavy_kg` | 3500 | 500 à 100000 : masse (kg) à partir de laquelle `steer_ratio_heavy` s'applique (un bus de 10 t en relève, une voiture de 1,5 à 2,2 t non) |
 | `steer_lock_default_deg` | 40 | 10 à 80 : braquage (degrés) utilisé quand la valeur lue dans le jeu est hors plage |
 | `speed_steer_reduction` | 1 | 1 : la réduction de direction du jeu avec la vitesse reste d'origine. 0 : supprimée pour votre voiture seulement (pas encore active dans cette version : acceptée, journalisée, sans effet) |
 | `steer` | X | Axe de direction : X Y Z Rx Ry Rz Slider0 Slider1 None ; un `-` final inverse (ex. `Rz-`) |
@@ -81,6 +81,8 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `spring_speed` | 40 | 0 à 100 : renforcement du rappel avec la vitesse |
 | `damper` | 15 | 0 à 100 : amortissement (plus fort à l'arrêt) |
 | `rumble` | 50 | 0 à 100 : vibrations des chocs et bordures |
+| `weight_by_mass` | 1 | 1 : volant plus lourd selon la masse du véhicule (vrai volant) : rappel et amortissement × (masse / 1400 kg)^0,5, au moins 0,6 et au plus `weight_max`, toujours plus forts à l'arrêt ; tant que la masse n'est pas lue : × 1. 0 = désactivé |
+| `weight_max` | 2 | 1 à 4 : facteur maximal de masse (un bus de 10 t l'atteint ; une voiture de 1,6 t est à environ 1,06) |
 | `probe` | 0 | 1 : journalise chaque axe et bouton (mode sonde) |
 | `probe_env` | 0 | 1 : sonde d'environnement (développement) |
 | `fake_wheel` | 0 | 1 : faux volant pour tester sans volant (manette + clavier) |
@@ -173,8 +175,8 @@ To start, only touch `probe`; everything else has defaults.
 | `anti_deadzone` | 0.20 | 0 to 0.6: skips the game's steering dead zone |
 | `center_deadband_deg` | 0.5 | 0 to 5: wheel degrees around the centre that send no steering (hides encoder noise) |
 | `steer_ratio` | 15 | Per-vehicle steering lock (real wheel): the game's full lock comes at (vehicle lock × `steer_ratio`) wheel degrees each side, as in real cars, at least 90 and at most half of `wheel_range_deg` (on a 900° wheel most cars reach it at ±450°); past it the wheel saturates and the force feedback stiffens (end stop). 0 to 40; 0 = off (`steer_lock_deg` for every vehicle) |
-| `steer_ratio_heavy` | 22 | 1 to 40: the ratio for vehicles of `heavy_kg` and more (used once vehicle mass is read) |
-| `heavy_kg` | 3500 | 500 to 100000: the mass (kg) from which `steer_ratio_heavy` applies (used once vehicle mass is read) |
+| `steer_ratio_heavy` | 22 | 1 to 40: the ratio for vehicles of `heavy_kg` and more (real wheel, once the vehicle's mass is read; until then `steer_ratio`) |
+| `heavy_kg` | 3500 | 500 to 100000: the mass (kg) from which `steer_ratio_heavy` applies (a 10 t bus does, a 1.5 to 2.2 t car does not) |
 | `steer_lock_default_deg` | 40 | 10 to 80: the lock (degrees) used when the game's reading is out of range |
 | `speed_steer_reduction` | 1 | 1: the game's own speed-sensitive steering reduction stays. 0: removed for your car only (not active yet in this build: accepted, logged, no effect) |
 | `steer` | X | Steering axis: X Y Z Rx Ry Rz Slider0 Slider1 None; a trailing `-` inverts (e.g. `Rz-`) |
@@ -197,6 +199,8 @@ To start, only touch `probe`; everything else has defaults.
 | `spring_speed` | 40 | 0 to 100: how much the spring grows with speed |
 | `damper` | 15 | 0 to 100: damping (heavier when parked) |
 | `rumble` | 50 | 0 to 100: shakes from impacts and kerbs |
+| `weight_by_mass` | 1 | 1: heavier wheel by vehicle mass (real wheel): spring and damper × (mass / 1400 kg)^0.5, at least 0.6 and at most `weight_max`, still stronger when parked; while the mass is not read: × 1. 0 = off |
+| `weight_max` | 2 | 1 to 4: the largest mass factor (a 10 t bus reaches it; a 1.6 t car is about 1.06) |
 | `probe` | 0 | 1: log every axis and button (probe mode) |
 | `probe_env` | 0 | 1: environment probe (development) |
 | `fake_wheel` | 0 | 1: fake wheel to test without a wheel (pad + keyboard) |

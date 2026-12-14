@@ -48,6 +48,26 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
     }
 }
 
+/// A vehicle mass (kg) outside this range is not believed (the FFB weight stays 1.0, the steering ratio
+/// `steer_ratio`).
+pub const MASS_MIN_KG: f32 = 300.0;
+pub const MASS_MAX_KG: f32 = 60_000.0;
+/// The mass whose weight factor is 1.0, and the factor's floor.
+pub const WEIGHT_REF_KG: f32 = 1400.0;
+pub const WEIGHT_MIN: f32 = 0.6;
+
+/// Whether `kg` is a believable vehicle mass (NaN is not).
+pub fn mass_in_range(kg: f32) -> bool {
+    (MASS_MIN_KG..=MASS_MAX_KG).contains(&kg)
+}
+
+/// The FFB weight for a vehicle of `mass_kg`: (mass / 1400)^0.5, at least [`WEIGHT_MIN`], at most `weight_max`;
+/// 1.0 (as before) with no mass, an unbelievable one, or `weight_by_mass = 0`.
+pub fn weight_factor(mass_kg: Option<f32>, s: &Settings) -> f32 {
+    let _ = (mass_kg, s);
+    1.0
+}
+
 /// End stop: past the game's full lock the spring gains up to [`END_STOP_COEFF`], reached [`END_STOP_DEG`] wheel
 /// degrees past it.
 pub const END_STOP_DEG: f32 = 30.0;
@@ -251,6 +271,84 @@ mod tests {
         // In steps of 100, like the rest of the spring.
         s.spring = 30;
         assert_eq!(compute(Some(&past(1.234)), (0, 0), &s).spring_coeff % 100, 0);
+    }
+
+    #[test]
+    fn the_weight_follows_the_square_root_of_the_mass() {
+        let s = d();
+        let w = |kg: f32| weight_factor(Some(kg), &s);
+        assert!((w(1580.0) - 1.0623).abs() < 1e-3, "city car: {}", w(1580.0));
+        assert!((w(2205.0) - 1.2550).abs() < 1e-3, "sports sedan: {}", w(2205.0));
+        assert_eq!(w(1400.0), 1.0);
+        assert_eq!(w(10_000.0), 2.0, "bus: capped at weight_max");
+        assert_eq!(w(60_000.0), 2.0);
+        assert_eq!(w(400.0), WEIGHT_MIN, "light: floored");
+        assert_eq!(w(300.0), WEIGHT_MIN);
+        let mut big = d();
+        big.weight_max = 3.0;
+        assert!((weight_factor(Some(10_000.0), &big) - 2.6726).abs() < 1e-3);
+    }
+
+    #[test]
+    fn no_believable_mass_weighs_1() {
+        let s = d();
+        for kg in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1500.0, 299.0, 60_001.0, 1e30] {
+            assert_eq!(weight_factor(Some(kg), &s), 1.0, "{kg}");
+        }
+        assert_eq!(weight_factor(None, &s), 1.0, "not read");
+        let mut off = d();
+        off.weight_by_mass = false;
+        assert_eq!(weight_factor(Some(10_000.0), &off), 1.0, "weight_by_mass = 0");
+        // A weight_max under the floor (not reachable from the ini) never panics.
+        let mut odd = d();
+        odd.weight_max = 0.1;
+        assert!(weight_factor(Some(10_000.0), &odd).is_finite());
+        odd.weight_max = f32::NAN;
+        assert!(weight_factor(Some(10_000.0), &odd).is_finite());
+        assert!(mass_in_range(1580.0) && mass_in_range(10_000.0));
+        assert!(!mass_in_range(f32::NAN) && !mass_in_range(0.0) && !mass_in_range(100_000.0));
+    }
+
+    #[test]
+    fn mass_scales_spring_and_damper_within_the_caps() {
+        let mut s = d();
+        s.ffb = true;
+        s.spring = 30;
+        s.spring_speed = 40;
+        s.damper = 15;
+        let at = |speed: f32, kg: Option<f32>| compute(Some(&CarState { mass_kg: kg, ..car(speed) }), (0, 0), &s);
+        // Mass unknown: exactly as before.
+        assert_eq!(at(0.0, None), compute(Some(&car(0.0)), (0, 0), &s));
+        assert_eq!(at(0.8, None), compute(Some(&car(0.8)), (0, 0), &s));
+        assert_eq!(at(0.0, Some(1400.0)), compute(Some(&car(0.0)), (0, 0), &s), "reference mass: x1");
+        // City car 1580 kg (x1.062): parked 30% -> 31.9% -> 3200; damper 1500 -> 1593 -> 1600.
+        let e = at(0.0, Some(1580.0));
+        assert_eq!((e.spring_coeff, e.damper_coeff), (3200, 1600));
+        // Bus (x2): parked 6000 / 3000; at speed 70% -> 100% capped; damper at speed 750 -> 1500.
+        let e = at(0.0, Some(10_000.0));
+        assert_eq!((e.spring_coeff, e.damper_coeff), (6000, 3000));
+        let e = at(1.0, Some(10_000.0));
+        assert_eq!((e.spring_coeff, e.damper_coeff), (10_000, 1500));
+        // Light (x0.6): parked 1800 / 900.
+        let e = at(0.0, Some(400.0));
+        assert_eq!((e.spring_coeff, e.damper_coeff), (1800, 900));
+        // Spring in steps of 100, damper in its old steps of 50 (750 at speed), inside the device's 0..10000.
+        s.spring = 100;
+        s.damper = 100;
+        s.weight_max = 4.0;
+        for kg in [300.0, 1580.0, 2205.0, 10_000.0, 60_000.0] {
+            for i in 0..=20 {
+                let e = at(i as f32 / 20.0, Some(kg));
+                assert!(e.spring_coeff % 100 == 0 && (0..=10_000).contains(&e.spring_coeff), "{kg} {i}: {e:?}");
+                assert!(e.damper_coeff % 50 == 0 &&(0..=10_000).contains(&e.damper_coeff), "{kg} {i}: {e:?}");
+            }
+        }
+        // The end stop still adds on top, capped.
+        let past = CarState { past_lock_deg: END_STOP_DEG, mass_kg: Some(10_000.0), ..car(0.0) };
+        assert_eq!(compute(Some(&past), (0, 0), &s).spring_coeff, 10_000);
+        // weight_by_mass = 0: as before.
+        s.weight_by_mass = false;
+        assert_eq!(at(0.3, Some(10_000.0)), compute(Some(&car(0.3)), (0, 0), &s));
     }
 
     #[test]

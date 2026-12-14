@@ -17,4 +17,4 @@ pub use gearbox::{
 };
 pub use player::{game_in_play, player_vehicle, vehicle_motion, PlayerVehicle, VehicleKind};
 pub use research::set_research;
-pub use vehicle::player_steer_lock;
+pub use vehicle::{player_mass, player_steer_lock};

@@ -71,6 +71,10 @@ pub struct Settings {
     pub spring_speed: u32,
     pub damper: u32,
     pub rumble: u32,
+    /// The spring and damper grow with the vehicle's mass (real wheel, once the mass is read); 0 = off (as before).
+    pub weight_by_mass: bool,
+    /// The largest mass weight factor (1..4).
+    pub weight_max: f32,
     pub probe: bool,
     pub probe_env: bool,
     pub fake_wheel: bool,
@@ -125,6 +129,8 @@ fn builtin() -> Settings {
         spring_speed: 40,
         damper: 15,
         rumble: 50,
+        weight_by_mass: true,
+        weight_max: 2.0,
         probe: false,
         probe_env: false,
         fake_wheel: false,
@@ -307,6 +313,8 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "spring_speed" => s.spring_speed = parse_pct(v)?,
         "damper" => s.damper = parse_pct(v)?,
         "rumble" => s.rumble = parse_pct(v)?,
+        "weight_by_mass" => s.weight_by_mass = parse_bool(v)?,
+        "weight_max" => s.weight_max = parse_f32(v, 1.0, 4.0)?,
         "probe" => s.probe = parse_bool(v)?,
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
@@ -368,7 +376,8 @@ center_deadband_deg = 0.5
 # stiffens (end stop). 0..40, 0 = off (steer_lock_deg for every vehicle, as before). Until the vehicle's lock is
 # read, steer_lock_deg applies.
 steer_ratio = 15
-# 1..40 and 500..100000 kg: the ratio for vehicles of heavy_kg and more (used once vehicle mass is read)
+# 1..40 and 500..100000 kg: the ratio for vehicles of heavy_kg and more (real wheel, once the vehicle's mass is
+# read; until then steer_ratio)
 steer_ratio_heavy = 22
 heavy_kg = 3500
 # 10..80 : the lock (degrees) used when the game's reading is out of range
@@ -419,6 +428,10 @@ spring = 30
 spring_speed = 40
 damper = 15
 rumble = 50
+# Heavier wheel by vehicle mass (real wheel): spring and damper x (mass / 1400 kg)^0.5, at least 0.6 and at most
+# weight_max (1..4), still stronger when parked as above. Until the mass is read: x1. 0 = off.
+weight_by_mass = 1
+weight_max = 2
 
 [debug]
 probe = 0
@@ -679,6 +692,23 @@ mod tests {
         assert_eq!(w.len(), 5, "{w:?}");
         assert_eq!(s, Settings::default());
         for key in ["steer_ratio = 15", "steer_ratio_heavy = 22", "heavy_kg = 3500", "steer_lock_default_deg = 40", "speed_steer_reduction = 1"] {
+            assert!(Settings::DEFAULT_INI.contains(&format!("\n{key}\n")), "{key} documented in the default ini");
+        }
+    }
+
+    #[test]
+    fn weight_keys_parse_with_ranges() {
+        let d = Settings::default();
+        assert!(d.weight_by_mass);
+        assert_eq!(d.weight_max, 2.0);
+        let (s, w) = Settings::parse("weight_by_mass = 0\nweight_max = 3.5");
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!s.weight_by_mass);
+        assert_eq!(s.weight_max, 3.5);
+        let (s, w) = Settings::parse("weight_by_mass = x\nweight_max = 0.5\nweight_max = 5");
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert_eq!(s, Settings::default());
+        for key in ["weight_by_mass = 1", "weight_max = 2"] {
             assert!(Settings::DEFAULT_INI.contains(&format!("\n{key}\n")), "{key} documented in the default ini");
         }
     }

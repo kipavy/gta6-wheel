@@ -402,6 +402,7 @@ pub fn player_car() -> Option<CarState> {
         seq_held: Some(SEQ_HELD.load(Relaxed)).filter(|&g| g != i32::MIN),
         refused: REFUSED.swap(false, Relaxed),
         past_lock_deg: 0.0,
+        mass_kg: None,
     })
 }
 

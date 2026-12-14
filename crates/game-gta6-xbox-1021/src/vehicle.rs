@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use crate::player::{ptr_ok, Mem};
-use crate::research::{D_LOCK, SIM_D};
+use crate::research::{D_LOCK, SIM_D, VEH_PHYS};
 
 /// The raw steering lock of the drivetrain sim `sim` (already walked and checked by the link): D = `*(sim+0x48)`
 /// (a checked pointer), then the `f32` at D+0x08. Its unit and range are judged by the wheel code
@@ -107,6 +107,55 @@ pub fn player_steer_lock() -> Option<f32> {
         return None;
     }
     unpack_lock(PLAYER_LOCK.load(SeqCst), handle)
+}
+
+/// The vehicle's mass: `f32` (kg) at phys+0x22c, phys = `*(V+0x38)` the physics instance (Task 1's scan, three
+/// vehicles: 1580 city car, 2205 sports sedan, 10000 six-wheel bus).
+pub(crate) const PHYS_MASS: u64 = 0x22c;
+
+/// The raw mass of the vehicle `veh`: phys = `*(veh+0x38)` (a checked pointer), then the `f32` at phys+0x22c. Its
+/// range is judged by the caller ([`wheel_core::ffb::mass_in_range`]). Err: why it could not be read.
+pub(crate) fn read_mass(m: &Mem, veh: u64) -> Result<f32, String> {
+    let _ = (m, veh, VEH_PHYS, PHYS_MASS);
+    Err("not implemented".into())
+}
+
+/// The mass's state on the poller, for the vehicle the wheel drives.
+#[derive(Debug, Default)]
+pub(crate) struct MassTrack {
+    veh: u64,
+    handle: u32,
+    /// A reading in the sanity range: kept for the vehicle's life.
+    kg: Option<f32>,
+    told_miss: bool,
+    told_range: bool,
+}
+
+impl MassTrack {
+    /// One poll: `veh`/`handle` the vehicle the wheel drives (0: none). Read until a reading in the sanity range is
+    /// kept (until then nothing is published: weight 1.0, `steer_ratio`). Returns the word to publish
+    /// ([`pack_lock`]'s layout) and a line to log (once per vehicle each: a miss, an out-of-range reading).
+    pub(crate) fn feed(&mut self, m: &Mem, veh: u64, handle: u32) -> (u64, Option<String>) {
+        let _ = (m, veh, handle, self.kg, self.told_miss, self.told_range);
+        (0, None)
+    }
+}
+
+/// The player's vehicle's mass, as [`pack_lock`] packs it.
+static PLAYER_MASS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn publish_mass(word: u64) {
+    PLAYER_MASS.store(word, SeqCst);
+}
+
+/// The mass (kg, in the sanity range) of the vehicle the wheel drives, `None` while it is not read (on foot, an
+/// unreadable chain, a reading out of range). Cheap: callable from any thread.
+pub fn player_mass() -> Option<f32> {
+    let (veh, handle) = crate::player::wheel_vehicle_and_handle();
+    if veh == 0 {
+        return None;
+    }
+    unpack_lock(PLAYER_MASS.load(SeqCst), handle)
 }
 
 #[cfg(test)]
@@ -229,5 +278,109 @@ mod tests {
         assert_eq!(unpack_lock(w2, HANDLE + 0x10_0000), Some(0.3));
         // Out of the car: nothing.
         assert_eq!(t.feed(&Mem(&read), 0, 0, 0).0, 0);
+    }
+}
+
+#[cfg(test)]
+mod mass_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Fake(BTreeMap<u64, u8>);
+
+    impl Fake {
+        fn put(&mut self, at: u64, bytes: &[u8]) {
+            for (i, b) in bytes.iter().enumerate() {
+                self.0.insert(at + i as u64, *b);
+            }
+        }
+        fn read(&self, at: u64, len: usize) -> Option<Vec<u8>> {
+            (0..len as u64).map(|i| self.0.get(&(at + i)).copied()).collect()
+        }
+    }
+
+    const VEH: u64 = 0x3_0000_0000;
+    const PHYS: u64 = 0x3_0001_0000;
+    const HANDLE: u32 = 0x0004_1234;
+
+    fn car(kg: f32) -> Fake {
+        let mut f = Fake::default();
+        f.put(VEH + 0x38, &PHYS.to_le_bytes());
+        f.put(PHYS + 0x22c, &kg.to_le_bytes());
+        f
+    }
+
+    #[test]
+    fn the_mass_is_phys_plus_0x22c_through_v_plus_0x38() {
+        let f = car(1580.0);
+        let read = |at, len| f.read(at, len);
+        assert_eq!(read_mass(&Mem(&read), VEH), Ok(1580.0));
+        let mut bad = Fake::default();
+        bad.put(VEH + 0x38, &0x10u64.to_le_bytes());
+        let read = |at, len| bad.read(at, len);
+        assert!(read_mass(&Mem(&read), VEH).is_err(), "bad phys pointer");
+        let mut no_mass = Fake::default();
+        no_mass.put(VEH + 0x38, &PHYS.to_le_bytes());
+        let read = |at, len| no_mass.read(at, len);
+        assert!(read_mass(&Mem(&read), VEH).is_err(), "unreadable mass");
+        let empty = Fake::default();
+        let read = |at, len| empty.read(at, len);
+        assert!(read_mass(&Mem(&read), VEH).is_err());
+        assert!(read_mass(&Mem(&read), 0).is_err(), "no vehicle");
+    }
+
+    #[test]
+    fn the_mass_is_read_once_per_vehicle_and_tried_again_until_it_reads() {
+        let mut t = MassTrack::default();
+        let empty = Fake::default();
+        let read = |at, len| empty.read(at, len);
+        assert_eq!(t.feed(&Mem(&read), 0, 0), (0, None), "on foot");
+        // Unreadable: one line, then quiet, tried again.
+        let (w, line) = t.feed(&Mem(&read), VEH, HANDLE);
+        assert_eq!(w, 0);
+        assert!(line.is_some_and(|l| l.contains("mass")));
+        assert_eq!(t.feed(&Mem(&read), VEH, HANDLE), (0, None));
+        let city = car(1580.0);
+        let read_city = |at, len| city.read(at, len);
+        let (w, line) = t.feed(&Mem(&read_city), VEH, HANDLE);
+        assert_eq!(unpack_lock(w, HANDLE), Some(1580.0));
+        assert!(line.is_some_and(|l| l.contains("1580")), "the mass read is told once");
+        // Kept for this vehicle, even if the memory changes or turns unreadable.
+        let bus = car(10_000.0);
+        let read_bus = |at, len| bus.read(at, len);
+        assert_eq!(t.feed(&Mem(&read_bus), VEH, HANDLE), (w, None));
+        assert_eq!(t.feed(&Mem(&read), VEH, HANDLE).0, w);
+        // Another vehicle at the same address (new handle): read again; the old word never matches it.
+        assert_eq!(unpack_lock(w, HANDLE + 0x10_0000), None, "stale: not this vehicle's mass");
+        let (w2, _) = t.feed(&Mem(&read_bus), VEH, HANDLE + 0x10_0000);
+        assert_eq!(unpack_lock(w2, HANDLE + 0x10_0000), Some(10_000.0));
+        // Out of the car: nothing.
+        assert_eq!(t.feed(&Mem(&read_bus), 0, 0).0, 0);
+    }
+
+    #[test]
+    fn an_out_of_range_mass_is_not_published_and_read_again() {
+        let mut t = MassTrack::default();
+        for junk in [0.0, f32::NAN, f32::INFINITY, 120.0, 250_000.0] {
+            let mut t2 = MassTrack::default();
+            let f = car(junk);
+            let read = |at, len| f.read(at, len);
+            let (w, line) = t2.feed(&Mem(&read), VEH, HANDLE);
+            assert_eq!(w, 0, "{junk}: weight 1.0");
+            assert!(line.is_some_and(|l| l.contains("out of range")), "{junk}");
+        }
+        let zero = car(0.0);
+        let read_zero = |at, len| zero.read(at, len);
+        assert!(t.feed(&Mem(&read_zero), VEH, HANDLE).1.is_some());
+        assert_eq!(t.feed(&Mem(&read_zero), VEH, HANDLE), (0, None), "told once per vehicle");
+        // The game fills it in: kept from then on.
+        let sedan = car(2205.0);
+        let read_sedan = |at, len| sedan.read(at, len);
+        let (w, _) = t.feed(&Mem(&read_sedan), VEH, HANDLE);
+        assert_eq!(unpack_lock(w, HANDLE), Some(2205.0));
+        assert_eq!(t.feed(&Mem(&read_zero), VEH, HANDLE).0, w);
+        // A new vehicle out of range is told again.
+        assert!(t.feed(&Mem(&read_zero), VEH, HANDLE + 1).1.is_some_and(|l| l.contains("out of range")));
     }
 }

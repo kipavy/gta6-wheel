@@ -84,6 +84,9 @@ pub struct CarState {
     /// Real wheel with a known steering lock: how far (wheel degrees) the wheel is past the game's full lock (the
     /// FFB end stop); 0 otherwise.
     pub past_lock_deg: f32,
+    /// The vehicle's mass (kg) as the game reads it (real wheel, in the sanity range); None while not read: the FFB
+    /// weight is then 1.0 (as before).
+    pub mass_kg: Option<f32>,
 }
 
 /// Force-feedback effect parameters, DirectInput units (0..=10000).

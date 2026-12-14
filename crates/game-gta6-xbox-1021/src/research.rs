@@ -44,7 +44,7 @@ const W_STEERED: u8 = 4;
 const W_ANGLE: u64 = 0x12bc;
 /// The physics instance `*(V+0x38)`: flags (0x20 = packed, no velocity there) and its body `*(+0x28)` with the
 /// linear (+0x80) and angular (+0x90) velocities, world frame.
-const VEH_PHYS: u64 = 0x38;
+pub(crate) const VEH_PHYS: u64 = 0x38;
 const PHYS_FLAGS: u64 = 0x1a;
 const PHYS_PACKED: u8 = 0x20;
 const PHYS_BODY: u64 = 0x28;
