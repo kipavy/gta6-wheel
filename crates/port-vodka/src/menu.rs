@@ -27,7 +27,7 @@ const SLOT_SCAN: Duration = Duration::from_secs(2);
 
 fn key_down(vk: i32) -> bool {
     // SAFETY: plain key-state query, no pointers.
-    unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0
+    (unsafe { GetAsyncKeyState(vk) }) as u16 & 0x8000 != 0
 }
 
 fn keyboard(menu_key: u8) -> Nav {
