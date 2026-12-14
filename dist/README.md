@@ -16,7 +16,7 @@ trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul f
 - Retour de force : rappel au centre selon la vitesse, amortissement, vibrations sur les chocs et les bordures.
 - Le volant n'est actif que lorsque vous êtes assis **au volant** d'une voiture, camionnette, camion, bus ou quad. À
   pied, en passager, en moto, en bateau ou en avion, il n'envoie rien et la manette / le clavier fonctionnent comme
-  d'habitude.
+  d'habitude (en passager, seuls les chocs se ressentent : `passenger_impacts`).
 - Les voitures électriques sont gérées (direction, pédales, retour de force) mais n'ont pas de boîte.
 
 ## Installation
@@ -84,6 +84,7 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `weight_by_mass` | 1 | 1 : volant plus lourd selon la masse du véhicule (vrai volant) : rappel et amortissement × (masse / 1400 kg)^0,5, au moins 0,6 et au plus `weight_max`, toujours plus forts à l'arrêt ; tant que la masse n'est pas lue : × 1. 0 = désactivé |
 | `weight_max` | 2 | 1 à 4 : facteur maximal de masse (un bus de 10 t l'atteint ; une voiture de 1,6 t est à environ 1,06) ; le rappel ainsi alourdi plafonne à 80 % pour laisser sentir la butée et les chocs |
 | `impacts` | 1 | 1 : chocs directionnels (vrai volant) : quand la voiture est poussée (choc latéral, choc arrière, bordure), le volant donne un bref coup dans le sens où la voiture est poussée (choc sur son flanc gauche → coup vers la droite) ; un choc avant ou arrière et une bordure donnent un bref aller-retour. Détectés d'après le changement de vitesse de la voiture (position lue toutes les 4 ms environ). Pendant les ralentis du jeu (roue des armes, visée, caméra d'accident), les secousses sont jouées au ralenti ; les fausses secousses dues au changement de vitesse du temps sont filtrées. 0 = désactivé (retour de force exactement comme avant) |
+| `passenger_impacts` | 1 | les chocs se ressentent aussi en passager (le volant ne suit pas la route). |
 | `impact_strength` | 0.7 | -1 à 1 : force du coup (1 = force maximale du volant). Négatif : sens inversé, si le coup part vers le côté du choc au lieu de l'opposé |
 | `impact_threshold_g` | 2.5 | 1 à 20 : accélération (en g, dans le repère de la voiture) qui compte comme un choc ; un freinage fort (environ 1 g) et les virages (jusqu'à environ 1,2 g) restent en dessous. Chaque coup est écrit dans `gta6_wheel.log` avec ses g (au plus 2 par seconde) pour régler ce seuil |
 | `impact_threshold_long_g` | 4 | 1 à 30 : seuil (en g) d'un choc avant ou arrière, plus haut (environ 1,6 × `impact_threshold_g`) : une saccade ou un ralenti du jeu ressemble à un choc avant/arrière ; quand les images arrivent à un autre rythme alors que chacune fait avancer la voiture d'autant, le changement de vitesse avant/arrière est ignoré (c'est l'horloge du jeu, pas un choc), alors qu'un vrai choc avant (arrêt net, ralentissement brutal) change la distance parcourue par image et compte. Les chocs latéraux n'en dépendent pas |
@@ -139,7 +140,8 @@ with clutch, paddles, force feedback. One file to copy.
   release the brake or press the throttle.
 - Force feedback: centring spring that grows with speed, damping, shakes on impacts and kerbs.
 - The wheel is active only while you are the **seated driver** of a car, van, truck, bus or quad. On foot, as a
-  passenger, on a bike, boat or aircraft it sends nothing and your pad / keyboard work as usual.
+  passenger, on a bike, boat or aircraft it sends nothing and your pad / keyboard work as usual (as a passenger only
+  the jolts are felt: `passenger_impacts`).
 - Electric cars are supported (steering, pedals, force feedback) but have no gearbox.
 
 ## Install
@@ -206,6 +208,7 @@ To start, only touch `probe`; everything else has defaults.
 | `weight_by_mass` | 1 | 1: heavier wheel by vehicle mass (real wheel): spring and damper × (mass / 1400 kg)^0.5, at least 0.6 and at most `weight_max`, still stronger when parked; while the mass is not read: × 1. 0 = off |
 | `weight_max` | 2 | 1 to 4: the largest mass factor (a 10 t bus reaches it; a 1.6 t car is about 1.06); the spring it makes heavier stops at 80% so the end stop and impacts are still felt |
 | `impacts` | 1 | 1: directional impacts (real wheel): when the car is shoved (side hit, rear-end, kerb) the wheel gives a short kick the way the car is shoved (hit on its left side → kick to the right); a front or rear hit and a kerb give a short back-and-forth. Found from the car's velocity change (its position read about every 4 ms). During the game's slow-motion (weapon wheel, aiming, crash camera) jolts play slowed; false jolts from the time-scale change are filtered. 0 = off (force feedback exactly as before) |
+| `passenger_impacts` | 1 | jolts are also felt as a passenger (the wheel does not follow the road). |
 | `impact_strength` | 0.7 | -1 to 1: the kick's strength (1 = the wheel's maximum force). Negative: the other way round, if the kick goes toward the hit instead of away |
 | `impact_threshold_g` | 2.5 | 1 to 20: the acceleration (g, in the car's frame) that counts as an impact; hard braking (about 1 g) and cornering (up to about 1.2 g) stay under it. Each kick is written to `gta6_wheel.log` with its g values (at most 2 a second) to tune this threshold |
 | `impact_threshold_long_g` | 4 | 1 to 30: the threshold (g) for a front or rear hit, higher (about 1.6 × `impact_threshold_g`): a stutter or slow motion in the game looks like a front/rear change; when frames come at another rate while each still moves the car as far, the front/rear speed change is ignored (that is the game's clock, not a hit), while a real front hit (a dead stop, a sharp slowdown) changes the distance per frame and counts. Side hits do not depend on it |

@@ -152,8 +152,7 @@ impl PlayerVehicle {
     /// Whether the player rides it: seated, not its driver, in a car or a quad (the kinds the impact path follows
     /// for the driver). Only the impact jolts are felt then (`passenger_impacts`).
     pub fn riding(&self) -> bool {
-        let _ = self;
-        false
+        !self.driver && self.kind.drivable()
     }
 }
 
@@ -554,8 +553,16 @@ pub(crate) fn impact_vehicle() -> u64 {
 
 /// [`impact_vehicle`] from the packed word and the runtime's riding flag.
 fn impact_ptr(a: u64, riding: bool) -> u64 {
-    let _ = riding;
-    wheel_ptr(a)
+    let wheel = wheel_ptr(a);
+    if wheel != 0 || !riding {
+        return wheel;
+    }
+    let kind = VehicleKind::from_code((a >> 48) as u8, 0);
+    if a & PRESENT != 0 && a & DRIVER == 0 && kind.drivable() {
+        a & PTR_MASK
+    } else {
+        0
+    }
 }
 
 /// What the speed thread does this turn: `driving` (the speed track samples the wheel vehicle, its speed published
@@ -569,8 +576,7 @@ pub(crate) struct SpeedPlan {
 
 pub(crate) fn speed_plan(a: u64, in_play: bool, riding: bool, impacts_on: bool) -> SpeedPlan {
     let driving = in_play && wheel_ptr(a) != 0;
-    let _ = riding;
-    SpeedPlan { driving, impacts: driving && impacts_on }
+    SpeedPlan { driving, impacts: in_play && impacts_on && impact_ptr(a, riding) != 0 }
 }
 
 /// [`wheel_vehicle`] from the packed word.
@@ -769,9 +775,14 @@ pub(crate) fn start(base: usize) {
             if let Some(line) = gate.long_line(now_ms, slots.lowest()) {
                 wheel_core::log::line(line);
             }
-            let driving = IN_PLAY.load(Acquire) && wheel_vehicle() != 0;
-            // Impacts (real wheel, impacts = 1): the matrix every 4 ms on top; off: exactly the old 16 ms loop.
-            let impacts = driving && crate::impacts::enabled();
+            // Driving: the speed track (for the pedals). Impacts (real wheel, impacts = 1), driving or riding as a
+            // passenger (passenger_impacts = 1): the matrix every 4 ms on top; off: exactly the old 16 ms loop.
+            let SpeedPlan { driving, impacts } = speed_plan(
+                PUBLISHED.load(Acquire),
+                IN_PLAY.load(Acquire),
+                crate::impacts::riding(),
+                crate::impacts::enabled(),
+            );
             if impacts {
                 crate::impacts::sample(&mut feed, &mut gate);
                 let now = Instant::now();

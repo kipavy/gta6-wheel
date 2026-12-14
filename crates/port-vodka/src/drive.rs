@@ -25,17 +25,15 @@ pub(crate) enum SeatState {
 pub(crate) fn seat_state(seat: Option<PlayerVehicle>, s: &Settings) -> SeatState {
     match seat {
         Some(v) if v.wheel() => SeatState::Driving,
-        _ => {
-            let _ = s;
-            SeatState::Idle
-        }
+        Some(v) if v.riding() && s.passenger_impacts && s.impacts => SeatState::Riding,
+        _ => SeatState::Idle,
     }
 }
 
 /// Whether the impact jolts are wanted this tick: (felt, detected). Felt with a real wheel read (held 2 s), force
 /// feedback and `impacts` on, driving or riding; detected too (and only logged) in fake-wheel mode.
 pub(crate) fn impacts_wanted(state: SeatState, fake_wheel: bool, wheel_read: bool, s: &Settings) -> (bool, bool) {
-    let seated = state == SeatState::Driving;
+    let seated = state != SeatState::Idle;
     let on = !fake_wheel && wheel_read && s.ffb && s.impacts && seated;
     (on, on || (fake_wheel && s.impacts && seated))
 }

@@ -78,8 +78,12 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
 /// the jolt being played, if any (`jolt_force`, the same strength settings). No spring, no damper, no end stop, no
 /// weight, no rumble: the wheel does not follow the road.
 pub fn compute_riding(jolt: Option<(crate::impact::Jolt, u64)>, s: &Settings) -> Effects {
-    let _ = (jolt, s);
-    Effects::default()
+    let constant = match jolt {
+        Some((j, elapsed)) if s.ffb && s.impacts => jolt_force(&j, elapsed, s),
+        _ => 0,
+    };
+    // The idle forces on foot (none), the jolt alone over them: the whole device range is free.
+    Effects { constant, ..compute(None, (0, 0), s) }
 }
 
 /// The mass weight never takes the spring (before the end stop) over this share (%): the end stop and the impacts

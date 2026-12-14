@@ -334,14 +334,15 @@ fn read_words() -> Option<(u64, u64, u64, u64, u64)> {
     (s1 == s2).then_some((s1 / 2, words.0, words.1, words.2, words.3))
 }
 
-/// The last jolt of the vehicle the wheel drives: (jolt number, jolt, age in ms); None before any, or for another
-/// vehicle. Cheap: from any thread. The caller plays a jolt once per new number.
+/// The last jolt of the vehicle the wheel drives (or the one ridden as a passenger, [`crate::player::impact_vehicle`]):
+/// (jolt number, jolt, age in ms); None before any, or for another vehicle. Cheap: from any thread. The caller plays
+/// a jolt once per new number.
 pub fn latest_jolt() -> Option<(u64, Jolt, u64)> {
     let (n, a, b, at, veh) = read_words()?;
     if n == retracted_jolt() {
         return None;
     }
-    let cur = crate::player::wheel_vehicle();
+    let cur = crate::player::impact_vehicle();
     if cur == 0 || veh != cur {
         return None;
     }
@@ -378,11 +379,11 @@ fn publish(veh: u64, j: &Jolt, now_ms: u64) {
     JOLT_SEQ.store(odd.wrapping_add(1), Release);
 }
 
-/// From the speed thread, every [`IMPACT_POLL_MS`] while impacts are on and the wheel drives: one poll, behind the
-/// slow-motion gate.
+/// From the speed thread, every [`IMPACT_POLL_MS`] while impacts are on and the wheel drives (or the player rides): one
+/// poll, behind the slow-motion gate.
 #[cfg(windows)]
 pub(crate) fn sample(feed: &mut ImpactFeed, gate: &mut SlowGate) {
-    let veh = crate::player::wheel_vehicle();
+    let veh = crate::player::impact_vehicle();
     let read = if veh == 0 {
         Stable::Read(None)
     } else {

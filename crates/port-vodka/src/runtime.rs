@@ -287,6 +287,8 @@ pub fn run(dir: &Path) {
     let mut was_focused = false;
     let mut was_in_car = false;
     let mut was_seat = None;
+    // The riding line told for this seating.
+    let mut riding_told = false;
     let mut had_input = false;
     // At most one line a second (run 5: the source flapped many times a second).
     let mut routing_news: Throttled<Option<SpeedSource>> = Throttled::new(None, 1000);
@@ -376,6 +378,7 @@ pub fn run(dir: &Path) {
             // Another vehicle (or none): its matrix speed is trusted until the gearbox disagrees.
             trust.reset();
             told_handbrake = false;
+            riding_told = false;
             handbrake_held = pedals::HoldState::default();
             after_pilot.clear();
             play.reset();
@@ -388,10 +391,18 @@ pub fn run(dir: &Path) {
                 None => log::line("player on foot"),
             }
         }
-        let in_car = seat.is_some_and(|v| v.wheel());
+        // Driving (`seat.wheel()`), riding as a passenger (input idle, only the impact jolts felt:
+        // `passenger_impacts = 1`), or idle.
+        let state = drive::seat_state(seat, &s);
+        let in_car = state == drive::SeatState::Driving;
+        let riding = state == drive::SeatState::Riding;
         if in_car != was_in_car {
             was_in_car = in_car;
             log::line(if in_car { "wheel active (driving)" } else { "wheel idle (not driving a car)" });
+        }
+        if riding && !riding_told {
+            riding_told = true;
+            log::line("wheel riding (passenger): impacts only");
         }
         fake.set_in_car(in_car);
 
@@ -642,8 +653,9 @@ pub fn run(dir: &Path) {
             wheel_read_at = Some(tick);
         }
         let wheel_read = wheel_read_at.is_some_and(|t| tick.saturating_duration_since(t) < WHEEL_READ_HOLD);
-        let impacts_on = !user.fake_wheel && wheel_read && s.ffb && s.impacts && in_car;
-        let impacts_detect = impacts_on || (user.fake_wheel && s.impacts && in_car);
+        // Riding as a passenger: the same, from the car the player sits in (nothing else of driving runs then).
+        let (impacts_on, impacts_detect) = drive::impacts_wanted(state, user.fake_wheel, wheel_read, &s);
+        game::set_impacts_riding(riding);
         game::set_impacts(impacts_detect, s.impact_threshold_g, s.impact_threshold_long_g);
         if !user.fake_wheel {
             let now = Instant::now();
@@ -660,6 +672,11 @@ pub fn run(dir: &Path) {
             if !impacts_on || jolt.is_some_and(|(_, _, n)| game::retracted_jolt() == n) {
                 jolt = None;
             }
+            // The jolt being played, while it lasts (with its time since it started).
+            let jolt_now = jolt.and_then(|(j, at, _)| {
+                let elapsed = now.saturating_duration_since(at).as_millis() as u64;
+                (elapsed < u64::from(j.ms)).then_some((j, elapsed))
+            });
             // Driving with no gearbox state (electric car, gearbox not acquired yet): the spring and damper as at
             // a standstill, so the wheel is not dead.
             let mut car_ffb = if in_car { Some(car.unwrap_or_default()) } else { None };
@@ -676,15 +693,14 @@ pub fn run(dir: &Path) {
                 // Heavier wheel by vehicle mass (None: weight 1.0, as before).
                 c.mass_kg = mass;
                 // The jolt being played, while it lasts.
-                c.jolt = jolt.and_then(|(j, at, _)| {
-                    let elapsed = now.saturating_duration_since(at).as_millis() as u64;
-                    (elapsed < u64::from(j.ms)).then_some((j, elapsed))
-                });
+                c.jolt = jolt_now;
             }
             // The title's rumble request: from the SDL pads (any of them, VODKA routes it to the last pad used) on
             // the SDL path, else from the XInput virtual pad.
             let rumble = if sdl_live { sdl_hook::take_rumble() } else { xinput_hook::take_rumble() };
-            let effects = ffb::compute(car_ffb.as_ref(), rumble, &s);
+            // Riding as a passenger: the forces on foot (none) and the jolt alone; the wheel does not follow the road.
+            let effects =
+                if riding { ffb::compute_riding(jolt_now, &s) } else { ffb::compute(car_ffb.as_ref(), rumble, &s) };
             wheel.apply(&effects);
         }
 
