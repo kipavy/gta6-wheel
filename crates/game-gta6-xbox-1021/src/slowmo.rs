@@ -193,6 +193,7 @@ impl SlowGate {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn slow(&self) -> bool {
         self.slow
     }

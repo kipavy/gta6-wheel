@@ -1305,6 +1305,7 @@ impl SpeedTrack {
     /// One sample at `now_ms`: the vehicle (0: none) and its matrix (None: unreadable). Returns the speed (km/h,
     /// smoothed) along the matrix's rows 0 (right), 1 (forward), 2 (up), or None (no vehicle, an implausible
     /// matrix, the first samples, a gap or a jump: it starts over). No new frame or an outlier: the previous speed.
+    #[cfg(test)]
     pub(crate) fn sample(&mut self, veh: u64, m: Option<Matrix>, now_ms: u64) -> Option<[f32; 3]> {
         self.sample_scaled(veh, m, now_ms, 1.0)
     }
