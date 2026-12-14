@@ -255,6 +255,7 @@ impl TimeScan {
         self.alive_count
     }
 
+    #[cfg(test)]
     pub fn any_dipped_ever(&self) -> bool {
         self.cands.iter().any(|c| c.alive && c.dips > 0)
     }

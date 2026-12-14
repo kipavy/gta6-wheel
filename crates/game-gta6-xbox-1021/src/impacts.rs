@@ -26,8 +26,13 @@ pub(crate) const IMPACT_POLL_MS: u64 = 4;
 pub(crate) const STILL_MS: u64 = 40;
 /// At most one jolt line this often (ms).
 const LOG_MS: u64 = 500;
-/// Polls whose factor is kept (about 2 s at 4 ms: the 80 game ms looked back at a scale of 0.1 are 800 ms).
-const FACTORS_KEPT: usize = 512;
+/// Polls whose factor is kept (about 4 s at 4 ms: the 230 game ms looked back at a scale of 0.1 are 2.3 s).
+const FACTORS_KEPT: usize = 1024;
+/// A front/rear-only jolt is muted when the scale at its hit is under [`FAST_BELOW`] and changed by more than
+/// [`FAST_CHANGE`] within [`FAST_SPAN_MS`] of game time before (see [`ImpactFeed::scale_changing_fast`]).
+const FAST_BELOW: f32 = 0.9;
+const FAST_CHANGE: f32 = 0.15;
+const FAST_SPAN_MS: f64 = 150.0;
 
 /// The frames of the vehicle the wheel drives, as the poller sees them.
 #[derive(Debug, Default)]
@@ -48,6 +53,8 @@ pub(crate) struct ImpactFeed {
     clock_factor: f32,
     /// The factor at each poll by the game clock (the last [`FACTORS_KEPT`] polls).
     factors: std::collections::VecDeque<(f64, f32)>,
+    /// A front/rear jolt muted for a fast-changing scale, not logged yet.
+    fast_muted: Option<(f32, f32)>,
 }
 
 impl ImpactFeed {
@@ -130,12 +137,45 @@ impl ImpactFeed {
         if gate.muted(now_ms) {
             return None;
         }
+        // The hit lies between the velocity window and the confirmation window before now (game time).
+        let (confirm, window) = (wheel_core::impact::CONFIRM_MS as f64, wheel_core::impact::WINDOW_MS as f64);
+        let (hit_from, hit_to) = (self.clock - confirm - window, self.clock - confirm);
+        if let Some(fast) = self.scale_changing_fast(&j, hit_from, hit_to) {
+            self.fast_muted = Some(fast);
+            return None;
+        }
         gate.note_jolt(now_ms);
-        // Stretched by the scale at the hit: before the confirmation window and the velocity window that showed it
-        // (game time): a crash that starts a crash camera's ramp plays nearly unstretched.
-        let back = (wheel_core::impact::CONFIRM_MS + wheel_core::impact::WINDOW_MS) as f64;
-        let seen = self.factor_at(self.clock - back);
+        // Stretched by the scale at the hit (the start of that span): a crash that starts a crash camera's ramp
+        // plays nearly unstretched.
+        let seen = self.factor_at(hit_from);
         Some(crate::slowmo::stretch(j, seen))
+    }
+
+    /// The muted front/rear jolt's scale change (from, to), once (for the log).
+    pub(crate) fn take_fast_muted(&mut self) -> Option<(f32, f32)> {
+        self.fast_muted.take()
+    }
+
+    /// For a front/rear-only jolt (no side kick, no kerb) whose hit lies in game time [`hit_from`, `hit_to`]: the
+    /// scale change (from, to) if the scale was under [`FAST_BELOW`] all over that span and changed by more than
+    /// [`FAST_CHANGE`] over it and the [`FAST_SPAN_MS`] before. That is a mis-clocked forward speed: the scale is
+    /// read a little after the matrix changes, and low in a fast ramp (a hard ramp's floor, an aim's exit rising
+    /// from 0.17) that lag makes a front/rear reading. A crash that starts a crash camera comes at the top of its
+    /// ramp (at least 0.9): kept.
+    fn scale_changing_fast(&self, j: &Jolt, hit_from: f64, hit_to: f64) -> Option<(f32, f32)> {
+        if j.kerb || j.dir.abs() >= wheel_core::ffb::THUD_DIR {
+            return None;
+        }
+        let span = |from: f64, to: f64| {
+            let inside = self.factors.iter().filter(|&&(at, _)| at >= from && at <= to).map(|&(_, f)| f);
+            inside.chain([self.factor_at(from), self.factor_at(to)]).fold((f32::MAX, f32::MIN), |(lo, hi), f| {
+                (lo.min(f), hi.max(f))
+            })
+        };
+        let (_, hit_max) = span(hit_from, hit_to);
+        let from = hit_from - FAST_SPAN_MS;
+        let (lo, hi) = span(from, hit_to);
+        (hit_max < FAST_BELOW && hi - lo > FAST_CHANGE).then(|| (self.factor_at(from), self.factor_at(hit_to)))
     }
 
     /// The factor at the game time `g` (the newest poll at or before it; the oldest kept if none; 1.0 if none).
@@ -163,6 +203,20 @@ pub(crate) struct JoltLog {
 }
 
 impl JoltLog {
+    /// The line for a front/rear jolt muted while the scale went `from` → `to` (paced with the jolt lines).
+    pub(crate) fn muted_line(&mut self, from: f32, to: f32, now_ms: u64) -> Option<String> {
+        if self.last.is_some_and(|t| now_ms.saturating_sub(t) < LOG_MS) {
+            self.skipped = self.skipped.saturating_add(1);
+            return None;
+        }
+        self.last = Some(now_ms);
+        let mut line = format!("impact: front/rear jolt muted (time scale changing fast: {from:.2} → {to:.2})");
+        if self.skipped > 0 {
+            line.push_str(&format!(" ({} not logged since)", std::mem::take(&mut self.skipped)));
+        }
+        Some(line)
+    }
+
     /// The line for the jolt `j` at `now_ms` (with the thresholds), None while too soon after the last one.
     pub(crate) fn line(&mut self, j: &Jolt, now_ms: u64, thresholds: impl Into<Thresholds>) -> Option<String> {
         let thr = thresholds.into();
@@ -313,6 +367,11 @@ pub(crate) fn sample(feed: &mut ImpactFeed, gate: &mut SlowGate) {
     if let Some(j) = feed.poll_gated(veh, read, now, thr, gate) {
         publish(veh, &j, now);
         if let Some(line) = feed.log.line(&j, now, thr) {
+            wheel_core::log::line(line);
+        }
+    }
+    if let Some((from, to)) = feed.take_fast_muted() {
+        if let Some(line) = feed.log.muted_line(from, to, now) {
             wheel_core::log::line(line);
         }
     }
@@ -522,46 +581,86 @@ mod tests {
         }
     }
 
-    /// 180 km/h; a -40 g hit 30 ms after the ramp `scale`'s first step (19 m/s lost at once, game time).
+    /// 180 km/h; a -40 g hit at the ramp `scale`'s first step (0.94, 1000 ms): 19 m/s lost at once, game time.
     fn crash_on(scale: fn(u64) -> f32) -> impl Fn(f64) -> [f32; 3] + Copy {
-        let hit_g = game_at(1030, scale);
+        let hit_g = game_at(1000, scale);
         move |g: f64| {
             let y = if g > hit_g { 50.0 * hit_g + 31.2 * (g - hit_g) } else { 50.0 * g };
             [100.0, y as f32, 5.0]
         }
     }
 
-    /// The crash once, from 1030 ms, unstretched or slightly (at most 1.67x).
+    /// The crash once, from 1000 ms, unstretched or slightly (at most 1.67x).
     fn the_crash_once(passed: &[(u64, Jolt)], what: &str) {
         assert_eq!(passed.len(), 1, "{what}: the crash, once: {passed:?}");
         let (at, j) = passed[0];
-        assert!(at >= 1030 && j.dir.abs() < 0.3 && j.magnitude > 0.9, "{what}: {passed:?}");
+        assert!(at >= 1000 && j.dir.abs() < 0.3 && j.magnitude > 0.9, "{what}: {passed:?}");
         assert!((120..=200).contains(&j.ms), "{what}: unstretched or slightly: {j:?}");
+    }
+
+    fn eased(t: u64) -> f32 {
+        if t < 1000 {
+            1.0
+        } else {
+            0.1 + 0.84 * (-((t - 1000) as f32) / 100.0).exp()
+        }
     }
 
     #[test]
     fn a_crash_camera_ramp_keeps_the_real_crash_and_makes_no_false_jolt() {
-        // A linear ramp with a hard stop at 0.1, the scale read within 2 ms.
-        for lag in [0u64, 2] {
+        let straight = |g: f64| [100.0, 50.0 * g as f32, 5.0];
+        // A linear ramp with a hard stop at 0.1; read 20 ms late, its floor makes a front/rear reading (a
+        // mis-clocked forward speed), muted: the scale is low and changing fast.
+        for lag in [0u64, 2, 20] {
             the_crash_once(&sim(3000, crash_cam, |_| false, lag, crash_on(crash_cam)), &format!("lag {lag}"));
-            let quiet = sim(3000, crash_cam, |_| false, lag, move |g: f64| [100.0, 50.0 * g as f32, 5.0]);
+            let quiet = sim(3000, crash_cam, |_| false, lag, straight);
             assert!(quiet.is_empty(), "lag {lag}: {quiet:?}");
         }
-        // An eased ramp (0.94 down to 0.1, 100 ms time constant), the scale read up to 40 ms late: the crash kept;
-        // no jolt later in the slow motion (a false one at the ramp's start would come with the crash that starts
-        // the camera).
-        fn eased(t: u64) -> f32 {
-            if t < 1000 {
-                1.0
-            } else {
-                0.1 + 0.84 * (-((t - 1000) as f32) / 100.0).exp()
-            }
-        }
+        // An eased ramp (0.94 down to 0.1, 100 ms time constant), read up to 40 ms late.
         for lag in [0u64, 20, 40] {
             the_crash_once(&sim(3000, eased, |_| false, lag, crash_on(eased)), &format!("eased, lag {lag}"));
-            let quiet = sim(3000, eased, |_| false, lag, move |g: f64| [100.0, 50.0 * g as f32, 5.0]);
-            assert!(quiet.iter().all(|&(at, _)| at < 1300), "eased, lag {lag}: {quiet:?}");
+            let quiet = sim(3000, eased, |_| false, lag, straight);
+            assert!(quiet.is_empty(), "eased, lag {lag}: {quiet:?}");
         }
+    }
+
+    #[test]
+    fn an_aim_exit_ramp_read_late_makes_no_jolt() {
+        // Aim at 0.17 from 1000 ms, then back up to 1.0 over 600 ms from 3000 ms (130 km/h, read 20 ms late).
+        let scale = |t: u64| match t {
+            0..1000 => 1.0,
+            1000..3000 => 0.17,
+            _ => (0.17 + 0.83 * (t - 3000) as f32 / 600.0).min(1.0),
+        };
+        for lag in [2u64, 20, 40] {
+            let passed = sim(6000, scale, move |t| scale(t) < 0.98, lag, |g: f64| [100.0, 36.1 * g as f32, 5.0]);
+            assert!(passed.is_empty(), "lag {lag}: {passed:?}");
+        }
+    }
+
+    #[test]
+    fn a_side_kick_in_a_fast_ramp_still_plays() {
+        // The hard crash-camera ramp read 20 ms late; a side hit at 1150 ms (scale about 0.49).
+        let passed = sim(3000, crash_cam, |_| false, 20, shoved(36.1, game_at(1150, crash_cam), 8.0));
+        assert_eq!(passed.len(), 1, "{passed:?}");
+        assert!(passed[0].0 >= 1150 && passed[0].1.dir > 0.5, "{passed:?}");
+    }
+
+    #[test]
+    fn a_fast_scale_mute_is_logged_with_the_jolt_lines_pace() {
+        let mut log = JoltLog::default();
+        assert_eq!(
+            log.muted_line(0.35, 0.62, 1000).as_deref(),
+            Some("impact: front/rear jolt muted (time scale changing fast: 0.35 → 0.62)")
+        );
+        let j = Jolt { dir: 0.9, magnitude: 0.5, ms: 90, ..Jolt::default() };
+        assert_eq!(log.line(&j, 1200, THR), None, "the same pace");
+        assert!(log.muted_line(0.2, 0.5, 1300).is_none());
+        assert!(log.line(&j, 1600, THR).is_some_and(|l| l.contains("2 not logged")));
+        // The feed hands a mute over once.
+        let mut feed = ImpactFeed { fast_muted: Some((0.1, 0.4)), ..ImpactFeed::default() };
+        assert_eq!(feed.take_fast_muted(), Some((0.1, 0.4)));
+        assert_eq!(feed.take_fast_muted(), None);
     }
 
     #[test]
