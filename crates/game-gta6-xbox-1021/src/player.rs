@@ -763,6 +763,8 @@ pub(crate) fn start(base: usize) {
             std::thread::sleep(Duration::from_millis(pause));
         }
     });
+    // Discovery build only (idles unless `research = 1`): its own thread, reads only.
+    crate::timescale::start(base);
     match speed {
         Ok(_) => wheel_core::log::line(
             "player vehicle: polling every 50 ms (memory reads, after VODKA); its speed every 16 ms while driving \

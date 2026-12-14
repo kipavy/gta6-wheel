@@ -9,6 +9,7 @@ pub mod image;
 mod impacts;
 pub mod player;
 mod research;
+mod timescale;
 mod vehicle;
 
 #[cfg(windows)]
