@@ -647,17 +647,23 @@ mod tests {
     }
 
     #[test]
-    fn a_lasting_change_of_game_speed_is_no_impact() {
-        // Slow motion or a clamped game clock: from 1 s the game runs at k x the wall clock, so the apparent
-        // velocity steps to k x v along the travel (straight at 100 and 50 km/h, and in a turn).
+    fn a_lasting_change_of_game_speed_with_its_frame_rate_is_no_impact() {
+        // The game's clock against the wall clock: from about 1 s each frame still moves the car one game step (`step`
+        // ms of game time) but frames come every step / k ms of wall time, so the velocity per ms steps to k x v
+        // along the travel (straight at 100 and 50 km/h, and in a turn).
         for (v, turn) in [(27.8f32, 0.0f32), (13.9, 0.0), (22.2, 0.3)] {
             let p = path(4000, move |t| turn * t as f32 / 1000.0, move |_, h| mul(axes(h).0, v), none);
             for k in [0.5f32, 0.7, 1.3, 1.6] {
-                let sim = move |t: u64| if t < 1000 { t } else { 1000 + ((t - 1000) as f32 * k) as u64 };
-                for frames in [regular(2400, 17), regular(2400, 33), jittered(2400, 12, 40, 5)] {
+                for step in [17u64, 33] {
+                    // The new cadence starts at the last frame before 1 s (`f0`).
+                    let mut frames: Vec<u64> = regular(1000, step);
+                    let f0 = frames.last().copied().unwrap_or(0);
+                    let wall = |n: u64| f0 + (n as f32 * step as f32 / k).round() as u64;
+                    frames.extend((1..).map(wall).take_while(|&t| t <= 2400));
+                    let sim = move |t: u64| if t <= f0 { t } else { f0 + ((t - f0) as f32 * k).round() as u64 };
                     let mut d = ImpactDetector::default();
                     let jolts = run_clock(&mut d, &p, &frames, 4, THR, sim);
-                    assert!(jolts.is_empty(), "{v} m/s turn {turn} k {k}: {jolts:?}");
+                    assert!(jolts.is_empty(), "{v} m/s turn {turn} k {k} step {step}: {jolts:?}");
                 }
             }
         }
@@ -665,20 +671,72 @@ mod tests {
 
     #[test]
     fn a_hitch_with_a_clamped_game_step_is_no_impact() {
-        // No frame for 60..90 ms after 1 s; the game then steps one clamped frame and goes on behind the clock.
+        // No frame for 60..90 ms after 1 s; the game then steps one clamped frame (exactly one game step, or a
+        // partial catch-up) and goes on behind the clock.
         for hitch in [60u64, 75, 90] {
             for (step, v) in [(17u64, 27.8f32), (33, 27.8), (17, 13.9)] {
                 let p = path(4000, |_| 0.2, move |_, h| mul(axes(h).0, v), none);
                 let frames: Vec<u64> =
                     regular(2500, step).into_iter().filter(|t| !(1000..1000 + hitch).contains(t)).collect();
-                let lag = hitch.saturating_sub(step);
-                let sim = move |t: u64| if t < 1000 { t } else { t.saturating_sub(lag).max(1000) };
-                let mut d = ImpactDetector::default();
-                let jolts = run_clock(&mut d, &p, &frames, 4, THR, sim);
-                assert!(jolts.is_empty(), "hitch {hitch} step {step} {v} m/s: {jolts:?}");
+                let f0 = frames.iter().copied().filter(|&t| t < 1000).max().unwrap_or(0);
+                let f1 = frames.iter().copied().find(|&t| t >= 1000 + hitch).unwrap_or(0);
+                for lag in [hitch.saturating_sub(step), (f1 - f0).saturating_sub(step)] {
+                    let sim = move |t: u64| if t < 1000 { t } else { t.saturating_sub(lag).max(1000) };
+                    let mut d = ImpactDetector::default();
+                    let jolts = run_clock(&mut d, &p, &frames, 4, THR, sim);
+                    assert!(jolts.is_empty(), "hitch {hitch} step {step} lag {lag} {v} m/s: {jolts:?}");
+                }
             }
         }
     }
+
+    /// From `v0` m/s at 1 s to `v1` over `ramp` ms (0: at once), gaining `lat` m/s to the right meanwhile.
+    fn crash(v0: f32, v1: f32, ramp: u64, lat: f32) -> Path {
+        path(2500, |_| 0.0, move |t, h| {
+            let (fwd, right) = axes(h);
+            let share = if t < 1000 { 0.0 } else if ramp == 0 { 1.0 } else { ((t - 1000) as f32 / ramp as f32).min(1.0) };
+            add(mul(fwd, v0 + (v1 - v0) * share), mul(right, lat * share))
+        }, none)
+    }
+
+    #[test]
+    fn head_on_and_frontal_crashes_at_speed_jolt() {
+        // 50 and 100 km/h to a stop (at once and over 30..40 ms), 50 to 20 km/h, a slightly oblique stop.
+        let cases = [
+            (13.9f32, 0.0f32, 0u64, 0.0f32),
+            (13.9, 0.0, 30, 0.0),
+            (27.8, 0.0, 0, 0.0),
+            (27.8, 0.0, 40, 0.0),
+            (13.9, 5.6, 0, 0.0),
+            (13.9, 5.6, 30, 0.0),
+            (13.9, 0.0, 0, 2.0),
+        ];
+        for (v0, v1, ramp, lat) in cases {
+            for step in [17u64, 33] {
+                let mut d = ImpactDetector::default();
+                let jolts = run(&mut d, &crash(v0, v1, ramp, lat), &regular(2500, step), 4, THR);
+                assert_eq!(jolts.len(), 1, "{v0} -> {v1} m/s over {ramp} ms, lateral {lat}, frames {step}: {jolts:?}");
+                let (at, j) = jolts[0];
+                assert!((1000..1250).contains(&at) && !j.kerb, "{v0} -> {v1} {ramp} {lat} {step}: {jolts:?}");
+                if lat == 0.0 {
+                    assert!(j.dir.abs() < THUD_DIR_FOR_TEST, "centred: {j:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crashes_jolt_with_jittered_frames_too() {
+        for seed in 1..=8 {
+            for (v0, v1, lat) in [(13.9f32, 0.0f32, 0.0f32), (27.8, 0.0, 0.0), (13.9, 5.6, 0.0), (13.9, 0.0, 2.0)] {
+                let mut d = ImpactDetector::default();
+                let jolts = run(&mut d, &crash(v0, v1, 0, lat), &jittered(2500, 12, 40, seed), 4, THR);
+                assert_eq!(jolts.len(), 1, "seed {seed}: {v0} -> {v1}, lateral {lat}: {jolts:?}");
+            }
+        }
+    }
+
+    const THUD_DIR_FOR_TEST: f32 = 0.35;
 
     #[test]
     fn a_front_or_rear_hit_needs_the_higher_longitudinal_threshold() {
