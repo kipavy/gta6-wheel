@@ -11,7 +11,9 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
     };
     let speed = if car.speed_fraction.is_nan() { 0.0 } else { car.speed_fraction.clamp(0.0, 1.0) };
 
-    let spring_pct = (s.spring as f32 + s.spring_speed as f32 * speed).clamp(0.0, 100.0);
+    // Heavier wheel by vehicle mass (1.0 while the mass is not read: as before), on the whole speed curve.
+    let weight = weight_factor(car.mass_kg, s);
+    let spring_pct = ((s.spring as f32 + s.spring_speed as f32 * speed) * weight).clamp(0.0, 100.0);
     // In steps of 1% (100 units): the speed changes every tick, the spring needs no finer steps.
     // End stop past the game's full lock (real wheel, lock known): stiffer the further past, capped.
     let past = if car.past_lock_deg > 0.0 { (car.past_lock_deg / END_STOP_DEG).min(1.0) } else { 0.0 };
@@ -19,7 +21,9 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
     let spring_coeff = (spring_pct.round() as i32 * 100).saturating_add(end_stop).clamp(0, 10_000);
 
     let damper = s.damper.min(100) as i32;
-    let damper_coeff = if speed <= 0.5 { damper * 100 } else { damper * 50 };
+    let damper_base = if speed <= 0.5 { damper * 100 } else { damper * 50 };
+    // In its old steps of 50 (x1 gives the old value exactly), within the device's range.
+    let damper_coeff = ((damper_base as f32 * weight / 50.0).round() as i32 * 50).clamp(0, 10_000);
 
     let (low, high) = rumble;
     let loud = low.max(high) as u64;
@@ -64,8 +68,12 @@ pub fn mass_in_range(kg: f32) -> bool {
 /// The FFB weight for a vehicle of `mass_kg`: (mass / 1400)^0.5, at least [`WEIGHT_MIN`], at most `weight_max`;
 /// 1.0 (as before) with no mass, an unbelievable one, or `weight_by_mass = 0`.
 pub fn weight_factor(mass_kg: Option<f32>, s: &Settings) -> f32 {
-    let _ = (mass_kg, s);
-    1.0
+    let Some(kg) = mass_kg.filter(|&kg| s.weight_by_mass && mass_in_range(kg)) else {
+        return 1.0;
+    };
+    // max/min, not clamp: a weight_max under the floor (or NaN) must not panic; NaN ends at the floor.
+    let hi = s.weight_max.max(WEIGHT_MIN);
+    (kg / WEIGHT_REF_KG).sqrt().min(hi).max(WEIGHT_MIN)
 }
 
 /// End stop: past the game's full lock the spring gains up to [`END_STOP_COEFF`], reached [`END_STOP_DEG`] wheel

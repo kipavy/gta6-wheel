@@ -161,8 +161,7 @@ pub(crate) fn vehicle_mapping(
     mass_kg: Option<f32>,
     s: &Settings,
 ) -> Option<(f32, VehicleSteer, LockUnit)> {
-    let _ = mass_kg;
-    raw_lock.and_then(|r| shaping::vehicle_steer(Some(r), None, s).map(|(v, u)| (r, v, u)))
+    raw_lock.and_then(|r| shaping::vehicle_steer(Some(r), mass_kg, s).map(|(v, u)| (r, v, u)))
 }
 
 /// The FFB mass weight as the log tells it: once per vehicle mass (and setting).
@@ -174,8 +173,22 @@ pub(crate) struct WeightNews {
 impl WeightNews {
     /// This tick's vehicle mass (None: not read, weight 1.0). Returns the line to log.
     pub(crate) fn update(&mut self, mass_kg: Option<f32>, s: &Settings) -> Option<String> {
-        let _ = (mass_kg, s, self.told);
-        None
+        let Some(kg) = mass_kg else {
+            self.told = None;
+            return None;
+        };
+        let w = wheel_core::ffb::weight_factor(Some(kg), s);
+        let key = (kg.to_bits(), w.to_bits());
+        if self.told == Some(key) {
+            return None;
+        }
+        self.told = Some(key);
+        let how = if s.weight_by_mass {
+            format!("(mass / 1400)^0.5 in 0.6..{}", s.weight_max)
+        } else {
+            "weight_by_mass = 0".to_string()
+        };
+        Some(format!("ffb weight: vehicle mass {kg:.0} kg, spring and damper x{w:.2} ({how})"))
     }
 }
 

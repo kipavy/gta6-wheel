@@ -605,6 +605,7 @@ pub(crate) fn start(base: usize) {
         let mut walk_time = Timing::default();
         let mut link = LinkTrack::default();
         let mut lock = crate::vehicle::LockTrack::default();
+        let mut mass = crate::vehicle::MassTrack::default();
         let mut research = crate::research::Research::default();
         let mut next = Instant::now();
         loop {
@@ -642,6 +643,12 @@ pub(crate) fn start(base: usize) {
             // The steering lock, read once per vehicle from the walked drivetrain (reads only).
             let (word, line) = lock.feed(&mem, veh, handle, link.sim);
             crate::vehicle::publish_lock(word);
+            if let Some(line) = line {
+                wheel_core::log::line(line);
+            }
+            // The mass, read once per vehicle from its physics instance (reads only).
+            let (word, line) = mass.feed(&mem, veh, handle);
+            crate::vehicle::publish_mass(word);
             if let Some(line) = line {
                 wheel_core::log::line(line);
             }

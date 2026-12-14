@@ -293,6 +293,7 @@ pub fn run(dir: &Path) {
     let mut handbrake_held = false;
     // The vehicle's steering lock, told once per reading.
     let mut lock_news = drive::LockNews::default();
+    let mut weight_news = drive::WeightNews::default();
     // The SDL wrapper: whether VODKA reads through it, its events told, the wheel presented, the Sony note.
     let mut health = Health::default();
     let mut sdl_told = 0u32;
@@ -420,8 +421,13 @@ pub fn run(dir: &Path) {
         // The vehicle's steering lock (real wheel only; read by the game crate's poller): None keeps the phase-1
         // mapping (steer_lock_deg).
         let raw_lock = if in_car && !user.fake_wheel { game::player_steer_lock() } else { None };
-        let vehicle_steer = raw_lock.and_then(|r| shaping::vehicle_steer(Some(r), None, &s).map(|(v, u)| (r, v, u)));
+        // Its mass (real wheel only, in the sanity range): None keeps steer_ratio and an FFB weight of 1.0.
+        let mass = if in_car && !user.fake_wheel { game::player_mass() } else { None };
+        let vehicle_steer = drive::vehicle_mapping(raw_lock, mass, &s);
         for l in lock_news.update(vehicle_steer, s.wheel_range_deg) {
+            log::line(l);
+        }
+        if let Some(l) = weight_news.update(mass, &s) {
             log::line(l);
         }
         let steer = vehicle_steer.map(|(_, v, _)| v);
@@ -591,6 +597,8 @@ pub fn run(dir: &Path) {
                     (Some(v), Some(i)) => shaping::past_lock_deg(shaping::wheel_deg(&i, &s), v, s.wheel_range_deg),
                     _ => 0.0,
                 };
+                // Heavier wheel by vehicle mass (None: weight 1.0, as before).
+                c.mass_kg = mass;
             }
             // The title's rumble request: from the SDL pads (any of them, VODKA routes it to the last pad used) on
             // the SDL path, else from the XInput virtual pad.

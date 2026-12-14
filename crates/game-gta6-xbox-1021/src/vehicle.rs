@@ -116,8 +116,15 @@ pub(crate) const PHYS_MASS: u64 = 0x22c;
 /// The raw mass of the vehicle `veh`: phys = `*(veh+0x38)` (a checked pointer), then the `f32` at phys+0x22c. Its
 /// range is judged by the caller ([`wheel_core::ffb::mass_in_range`]). Err: why it could not be read.
 pub(crate) fn read_mass(m: &Mem, veh: u64) -> Result<f32, String> {
-    let _ = (m, veh, VEH_PHYS, PHYS_MASS);
-    Err("not implemented".into())
+    if !ptr_ok(veh) {
+        return Err(format!("vehicle {veh:#x}"));
+    }
+    let at = veh + VEH_PHYS;
+    let phys = m.u64(at).ok_or_else(|| format!("physics instance unreadable at {at:#x}"))?;
+    if !ptr_ok(phys) {
+        return Err(format!("physics instance {phys:#x} at {at:#x}"));
+    }
+    m.f32(phys + PHYS_MASS).ok_or_else(|| format!("unreadable at {:#x}", phys + PHYS_MASS))
 }
 
 /// The mass's state on the poller, for the vehicle the wheel drives.
@@ -136,8 +143,40 @@ impl MassTrack {
     /// kept (until then nothing is published: weight 1.0, `steer_ratio`). Returns the word to publish
     /// ([`pack_lock`]'s layout) and a line to log (once per vehicle each: a miss, an out-of-range reading).
     pub(crate) fn feed(&mut self, m: &Mem, veh: u64, handle: u32) -> (u64, Option<String>) {
-        let _ = (m, veh, handle, self.kg, self.told_miss, self.told_range);
-        (0, None)
+        if (veh, handle) != (self.veh, self.handle) {
+            *self = MassTrack { veh, handle, ..MassTrack::default() };
+        }
+        if veh == 0 {
+            return (0, None);
+        }
+        let mut line = None;
+        if self.kg.is_none() {
+            match read_mass(m, veh) {
+                Ok(kg) if wheel_core::ffb::mass_in_range(kg) => {
+                    self.kg = Some(kg);
+                    line = Some(format!("vehicle mass: {kg:.0} kg for vehicle {veh:#x}"));
+                }
+                Ok(kg) => {
+                    if !std::mem::replace(&mut self.told_range, true) {
+                        line = Some(format!(
+                            "vehicle mass: reads {kg} for vehicle {veh:#x}, out of range ({}..{} kg); FFB weight 1.0 \
+                             and steer_ratio apply, read again until it is in range",
+                            wheel_core::ffb::MASS_MIN_KG,
+                            wheel_core::ffb::MASS_MAX_KG
+                        ));
+                    }
+                }
+                Err(why) => {
+                    if !std::mem::replace(&mut self.told_miss, true) {
+                        line = Some(format!(
+                            "vehicle mass: not read for vehicle {veh:#x} ({why}); FFB weight 1.0 and steer_ratio apply \
+                             until it is"
+                        ));
+                    }
+                }
+            }
+        }
+        (pack_lock(handle, self.kg), line)
     }
 }
 
