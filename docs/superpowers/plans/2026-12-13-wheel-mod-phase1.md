@@ -287,7 +287,7 @@ Behaviour:
 - Hooked `XInputGetState(slot)`: if `slot == hidden` → `ERROR_DEVICE_NOT_CONNECTED`. The virtual pad takes the first slot that the original reports empty at install time (re-evaluated if a real pad later appears there: move to the next empty one). For the virtual slot return the latest `PadOut` (with an incrementing `dwPacketNumber` when it changes). Other slots → original.
 - Hooked `XInputSetState(virtual slot)` → store motor speeds for `take_rumble`, return success; others → original.
 - `runtime::run`: `log::init`, `Watcher::new`, start `game::install()` on its own thread, `xinput_hook::install()`, then loop every 4 ms: settings `poll`; window/focus; `RawWheel` from `Wheel::poll` or, with `fake_wheel = 1`, from `fakewheel::read(0)` with `hide_slot(Some(0))`; `to_input`; `Shifter::update`; `game::set_driver(brake, gas, cmd, clutch_disengaged)`; `in_car = game::player_car().is_some()`; `to_pad(.., in_car, consumed)` → `set_virtual`; `ffb::compute(player_car, take_rumble(), s)` → `Wheel::apply` (hold a `refused` shake 150 ms). Log mode changes, car found/lost, gear changes.
-- Fake wheel (Killian's PC, no wheel): pad slot 0 LX → steer (scaled so full stick = full physical range), RT → gas, LT → brake, LB held → clutch 1.0, keys `1`–`6` → shifter positions 1–6 (latched until another digit), `0` → neutral, `9` → reverse, `PageUp/PageDown` → paddles, `F11` → mode combo; pad buttons A/B/X/Y pass as wheel buttons 1–4.
+- Fake wheel (Killian's PC, no wheel): pad slot 0 LX → steer (scaled so full stick = full physical range), RT → gas, LT → brake, LB held → clutch 1.0, keys `1`–`6` → shifter positions 1–6 (latched until another digit), `0` → neutral, `9` → reverse, `PageUp/PageDown` → paddles, `Insert` (setting `fake_mode_key`; was F11, which is Kerosene's noclip key) → mode combo; pad buttons A/B/X/Y pass as wheel buttons 1–4.
 
 - [ ] **Step 1: Write failing tests** (pure helpers):
 
@@ -303,7 +303,7 @@ Behaviour:
 - [ ] **Step 5: End-to-end on Killian's PC** with `fake_wheel = 1` (ini next to the DLL), Kerosene in place and the Xbox pad connected. Pass when all hold, checked in game and in `gta6_wheel.log`:
   - log shows `gearbox hooked`, `xinput hooked`, `virtual pad in slot N`;
   - on foot: pad works as stock, no doubled input, no drift;
-  - in a car: `car found` within ~2 s of pressing RT; LX steers with no dead zone; keys 1–6 select gears (`gear 3` in log, revs behave), `0` neutral revs free, LB clutch revs free, `9` reverse; F11 cycles modes; PageUp/Down step in sequential; an over-rev downshift logs `refused`;
+  - in a car: `car found` within ~2 s of pressing RT; LX steers with no dead zone; keys 1–6 select gears (`gear 3` in log, revs behave), `0` neutral revs free, LB clutch revs free, `9` reverse; Insert (`fake_mode_key`) cycles modes; PageUp/Down step in sequential; an over-rev downshift logs `refused`;
   - get out while in 3rd with LB held → car and player behave stock;
   - Alt-Tab during driving and back → no error loop in log.
 - [ ] **Step 6: Commit** `port: VODKA virtual pad and runtime`.

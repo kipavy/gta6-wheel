@@ -1,0 +1,11 @@
+//! Wheel input, shaping, shifter logic, FFB model and settings (no game or port knowledge).
+
+pub mod dinput;
+pub mod ffb;
+pub mod impact;
+pub mod log;
+pub mod pedals;
+pub mod settings;
+pub mod shaping;
+pub mod shifter;
+pub mod types;

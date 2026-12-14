@@ -31,11 +31,20 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 - Drives the **game's own gearbox**: its shift timing, torque cut, rev limiter and engine braking.
 - **Three modes**, switched with a wheel button combo:
   - **H-shifter + clutch** (default): lever position = gear (R, 1–6); lever in neutral = neutral.
-  - **Sequential**: paddles up/down.
+  - **Sequential**: paddles up/down; down from 1st at a near standstill is reverse, up from reverse is 1st.
   - **Automatic**: stock gearbox; a paddle press switches to sequential, like real cars.
 - Clutch pedal past an adjustable point frees the engine. Optional "clutch required": no clutch, no gear.
 - Over-revving downshifts are refused (neutral + a jolt in the wheel). Mission gear limits are respected. Only your
   car is affected.
+- **Pedals follow the gear** (H-shifter and sequential, as in ikt's GTA V manual transmission mod): in reverse the
+  **throttle drives backward** and the brake brakes only while rolling back; in a forward gear or neutral the brake
+  brakes while rolling forward (and, on a slope, while rolling back) but never at a standstill, so **braking to a
+  stop never backs the car up** (the stock game reverses on the brake at a standstill); the brake lets go a tenth of
+  a second before the stop. **At a stop the brake holds the car with the handbrake** (as if pressing the pad's RB)
+  and, in a forward gear or neutral, also cuts the drive as the clutch would (the gear stays engaged; the handbrake
+  alone does not hold every car at idle), until you release the brake or press the throttle: the car stays put on a
+  slope or at a light, never creeps and is never backed up by the brake. It takes over where the brake lets go
+  (2 km/h). Automatic and electric cars keep the stock pedals.
 
 ### Force feedback (phase 1)
 - Centering spring that gets stronger with speed; damping heavy when parked, lighter when moving.
@@ -46,19 +55,34 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 - `gta6_wheel.ini`, created on first start and **re-read while you play** (save, applied within half a second).
   Invalid values fall back to defaults with a warning in the log.
 - **Probe mode** logs every axis and button, to set up any wheel without code.
-- `gta6_wheel.log`: car found, gears, wheel found/lost…
+- **Kerosene**: works alongside (checked in game). Kerosene re-hooks XInput every ~10 s and calls through the mod's
+  hook; the mod leaves it in place while its own hook is still called, and puts itself back (at most once per 5 s)
+  only if it stops being called.
+- `gta6_wheel.log`: car link, car found, gears (and `gear count now N` if the car's gear count or allowed range changes; a gear above the highest allowed is held in the highest allowed, logged once per request), wheel found/lost…
 - **Fake wheel mode**: a pad + keyboard stand in for a wheel, for testing without one (gear-mode key: `fake_mode_key`,
-  Insert by default; the H-pattern drives as an automatic until you press a gear key 0-6 or 9).
+  Insert by default). Gears on the top-row keys or the **numpad** (NumLock on): 1-6, 0 neutral, 9 reverse; the
+  H-pattern drives as an automatic until you press one (after the test pilot: neutral, as it left the car). While driving, the pad is **passed through** to the game:
+  left stick X steers, triggers are the pedals, LB is the clutch; everything else (left stick Y, right stick,
+  d-pad, buttons) works as usual (camera, minigames).
 
 ### Known phase 1 limits
-- **PlayStation pads off while the mod runs**: VODKA reads pads through SDL3, which the mod cannot reach, so the mod
-  makes VODKA use XInput instead (it points `LARP_SDL_PATH` at an empty folder, `gta6_wheel_nosdl`). Xbox pads keep
-  working; a DualShock 4 / DualSense is not seen. `keep_sdl = 1` in the ini keeps SDL3 (PlayStation pads work, the
-  wheel does not reach the game).
+- **Input path** (`input_path`, phase 1.5): VODKA keeps reading pads through SDL3 (`auto`, the default). The mod
+  wraps the SDL3 gamepad functions VODKA binds (a `GetProcAddress` hook on `vodka.exe`): while you drive, the wheel
+  is one more SDL gamepad ("gta6_wheel virtual wheel") and the real pads' left stick X and triggers (and left stick Y with a real wheel; LB in fake
+  wheel mode) read 0. A DualSense / DualShock 4 is read by VODKA's own HID reader in its default PlayStation mode: it
+  keeps working but cannot be muted. If VODKA uses XInput instead, the phase-1 XInput hooks carry the wheel;
+  `input_path = xinput` forces that (points `LARP_SDL_PATH` at an empty folder, `gta6_wheel_nosdl`). `keep_sdl` is
+  deprecated. With `LARP_DUALSENSE=native` and a PlayStation pad connected, VODKA drops every other pad (the log
+  warns).
 - Steering still goes through the game's virtual stick (with its smoothing): not 1:1 yet.
 - Pedals have 256 steps.
-- Electric cars: steering, pedals and force feedback work, but no gearbox (they have none). In other cars the gearbox
-  is taken over once your car is identified: about a quarter second of part throttle after getting in.
+- Electric cars: steering, pedals and force feedback work, but no gearbox (they have none); the log says so as soon
+  as you get in. In other cars the gearbox is taken over **the moment you get in**: the mod follows your vehicle to
+  its own gearbox in the game's memory (an exact link, nothing to do, no other car is ever touched). Fallback, only
+  if that link fails (another game build): your car is recognised by its throttle, after about a quarter second of
+  part throttle (or, with a pad, RT pressed fully and let go a few times).
+  A parked car stays controlled while you stay at the wheel: the game stops updating its gearbox (`car parked`), and
+  it picks up again as soon as the car moves (`car awake`); the test pilot can start then too.
 - No in-game menu.
 
 ### Next: phase 1.5 (in this order)
@@ -70,7 +94,7 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 ### Phase 2 (reverse engineering, not guaranteed)
 - **1:1 steering**: wheel angle = front wheel angle, no game smoothing, a per-car soft lock.
 - **Physics-based force feedback**: grip, wheel going light when understeering, weight transfer, kerbs, impacts.
-- Full-precision pedals; electric cars and car detection without limits.
+- Full-precision pedals; electric cars without limits.
 
 ### Later, maybe
 - A settings window with live wheel / pedals / forces, then perhaps an in-game menu.
@@ -81,6 +105,35 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 Built by GitHub Actions on every push (`windows-latest`, stable Rust); download the `gta6_wheel` artifact. Workspace:
 `crates/wheel-core` (wheel input, settings, gearbox modes, force-feedback model), `crates/game-gta6-xbox-1021` (game
 hooks), `crates/port-vodka` (the DLL).
+
+### Test pilot (development)
+
+`autotest = 1` in `gta6_wheel.ini` turns on a built-in test drive; it is off by default, and nothing of it is read
+or logged while off. Sit in the driver's seat of a car whose gearbox is taken over (the log said `car found`),
+**stopped on a straight, empty road with the wheel centred** (within 0.03 of the range; the steering stays centred), and press `autotest_key` (**Delete** by default,
+same key names as `fake_mode_key`; Delete is bound by neither VODKA (F5-F10, `[`, `]`), Kerosene under VODKA (F2,
+F3, F4, F11, F12) nor ViceHook (`~`, Insert); F7 is VODKA's first-person view). The pilot then drives through the
+same path as the driver (an H-pattern gear and the pedals, routed by gear), in fake-wheel and real-wheel mode, and
+logs one line per step in `gta6_wheel.log`:
+
+| step | drives | passes when |
+|---|---|---|
+| a | 1st, throttle 0.5 until 20 km/h | gear 1 shown at 20 km/h |
+| b | 2nd, throttle 0.5 for 2 s (or until 35 km/h) | gear 2 shown; `SKIP` (neither pass nor fail) when the car allows fewer than 2 forward gears |
+| c | brake 1.0 to a stop; 1.5 s window from under 2 km/h (the handbrake holds, R13) | never below -1 km/h (no reverse; it may rock back a little on the handbrake), under 2 km/h throughout, stopped (< 0.5 km/h) and not speeding up at the end |
+| d | neutral, then throttle 1.0 for 1 s from when N shows | revs rise (+300 rpm or +15%), under 2 km/h |
+| e | 1st at a standstill (downshift test skipped) | gear 1 shown, under 2 km/h |
+| f | reverse, throttle 0.4 until -5 km/h | gear R shown, no gear change once R is shown (no R/1 flapping) |
+| g | brake 1.0 to a stop; 1 s window as in c | never above +1 km/h (no forward lurch), stopped at the end |
+| h | brake 1.0; 1st, then neutral 0.5 s, then control back to you | gear 1 shown, then N shown 0.5 s with no other gear change (a real N: 1st engaged under it), under 2 km/h throughout; after the test that neutral is kept in every gear mode until your first input (a pedal, the wheel, a button, a shift or paddle) |
+
+`autotest: step <x> PASS|FAIL (<measured>)` per step, then `autotest: summary n/8 PASS` (`n/7 PASS (skipped: b)` when b is skipped). The test stops at once
+(every input released, normal control back) when you touch anything (a pad button, stick or trigger, the wheel, a
+pedal, the wheel turned over 0.02 of the range after the first 300 ms, any key or mouse button, the trigger key
+again), leave the seat, the gearbox link changes, the window loses
+focus, the matrix speed is distrusted, the speed passes 40 km/h, or a step takes over 8 s. The throttle waits until
+the step's gear is shown. A key that does not start it logs `autotest: refused:
+<why>` (moving, no gearbox, not a car…).
 
 ## Credits
 
@@ -106,7 +159,8 @@ en cours de validation. Pas encore publié.
 - Un seul fichier à copier dans `VODKA\mods`, compatible avec les mises à jour de VODKA.
 - Pour les volants à retour de force (réglé pour le PXN V99 ; Fanatec, Logitech, Thrustmaster… devraient marcher).
 - Direction sans zone morte, 3 pédales (embrayage compris).
-- Boîte manuelle : levier en H + embrayage, palettes ou automatique.
+- Boîte manuelle : levier en H + embrayage, palettes ou automatique. En boîte manuelle, la marche arrière se conduit
+  à l'accélérateur et le frein ne fait plus reculer la voiture à l'arrêt.
 - Retour de force : rappel au centre selon la vitesse, vibrations sur les chocs.
 - Réglages dans un fichier `.ini` modifiable en jeu.
 - Limite actuelle : pendant que le mod tourne, les manettes PlayStation ne sont pas vues (manettes Xbox et volant OK).

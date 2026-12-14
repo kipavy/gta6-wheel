@@ -1,0 +1,242 @@
+# gta6-wheel (français)
+
+Mod volant pour **GTA VI, mode histoire**, sur **VODKA** : direction lue directement sur le volant (sans zone morte),
+trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul fichier à copier.
+
+> Version de test. Seule version du jeu prise en charge : Xbox Series 1.0.2.1. Mode histoire uniquement, jamais en
+> ligne. Il faut votre propre copie du jeu.
+
+## Ce que ça fait
+
+- Direction sans zone morte, rotation du volant réglable (900° par défaut), trois pédales analogiques.
+- Boîte du jeu pilotée par le mod : levier en H + embrayage, séquentiel (palettes) ou automatique.
+- En boîte manuelle, les pédales suivent la vitesse engagée : en marche arrière, l'accélérateur fait reculer ; freiner
+  jusqu'à l'arrêt n'enclenche jamais la marche arrière du jeu ; à l'arrêt, le frein tient la voiture avec le frein à
+  main (pente, feu rouge) jusqu'à ce que vous relâchiez le frein ou accélériez.
+- Retour de force : rappel au centre selon la vitesse, amortissement, vibrations sur les chocs et les bordures.
+- Le volant n'est actif que lorsque vous êtes assis **au volant** d'une voiture, camionnette, camion, bus ou quad. À
+  pied, en passager, en moto, en bateau ou en avion, il n'envoie rien et la manette / le clavier fonctionnent comme
+  d'habitude.
+- Les voitures électriques sont gérées (direction, pédales, retour de force) mais n'ont pas de boîte.
+
+## Installation
+
+1. Copiez `gta6_wheel.dll` dans le dossier `VODKA\mods`.
+2. Volant en **mode PC**, pilote PXN PC installé, volant branché **avant** de lancer VODKA.
+3. Lancez le jeu. Au premier démarrage le mod écrit `gta6_wheel.ini` (réglages par défaut) à côté de la DLL, ainsi que
+   `gta6_wheel.log` (journal, vidé à chaque démarrage).
+4. Les réglages sont relus pendant que vous jouez : enregistrez le `.ini`, c'est appliqué en une demi-seconde. Une
+   valeur invalide garde la valeur par défaut et laisse un avertissement dans le journal.
+
+Le mod reconnaît votre voiture dès que vous montez dedans : il suit le lien exact entre le véhicule et sa boîte de
+vitesses dans la mémoire du jeu (rien à faire, aucune autre voiture n'est touchée). Repli, seulement si ce lien échoue
+(autre version du jeu) : la voiture est reconnue à son accélérateur après un instant de gaz partiel ; d'ici là elle
+reste d'origine. À l'arrêt, la voiture reste contrôlée tant que vous êtes au volant : le jeu met sa boîte en veille
+(le journal dit `car parked`), elle reprend dès que la voiture repart (`car awake`).
+
+**Désinstallation** : supprimez `gta6_wheel.dll` et `gta6_wheel.ini` (et `gta6_wheel.log`, ainsi que le dossier vide
+`gta6_wheel_nosdl`).
+
+## Mode sonde (pour configurer un volant)
+
+Mettez `probe = 1` dans la section `[debug]` du `.ini`, lancez le jeu, puis bougez chaque commande l'une après l'autre,
+en attendant 2 secondes entre deux : volant de butée à butée, chaque pédale à fond, chaque position du levier
+(R, 1 à 6), les deux palettes, chaque bouton. Envoyez ensuite `gta6_wheel.log`. (`probe_env = 1` est un journal
+d'environnement réservé au développement.) La voiture reste au point mort dans cette version, c'est normal ; ne
+cherchez pas à rouler.
+
+## Réglages (`gta6_wheel.ini`)
+
+Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
+
+| Clé | Défaut | Rôle |
+|---|---|---|
+| `device` | vide | Nom (ou morceau du nom) du volant ; vide = premier périphérique à retour de force qui n'est pas une manette Xbox |
+| `wheel_range_deg` | 900 | Rotation totale du volant, en degrés (90 à 2520) |
+| `steer_lock_deg` | 225 | Degrés de volant (de chaque côté) qui donnent le braquage maximal du jeu (10 à 1260) ; utilisé seulement avec `steer_ratio = 0` ou sans voiture liée (dans une voiture liée sans braquage valide, `steer_lock_default_deg` s'applique) |
+| `anti_deadzone` | 0.20 | 0 à 0.6 : saute la zone morte de direction du jeu |
+| `center_deadband_deg` | 0.5 | 0 à 5 : degrés autour du centre sans direction (masque le bruit du codeur) |
+| `steer_ratio` | 15 | Braquage par véhicule (vrai volant) : le braquage maximal du jeu arrive à (braquage du véhicule × `steer_ratio`) degrés de volant de chaque côté, comme une vraie voiture, au moins 90 et au plus la moitié de `wheel_range_deg` (avec 900°, la plupart des voitures saturent à ±450°) ; au-delà le volant sature et le retour de force durcit (butée). 0 à 40 ; 0 = désactivé (`steer_lock_deg` pour tous) |
+| `steer_ratio_heavy` | 22 | 1 à 40 : rapport pour les véhicules de `heavy_kg` et plus (vrai volant, dès que la masse du véhicule est lue ; avant, `steer_ratio`) |
+| `heavy_kg` | 3500 | 500 à 100000 : masse (kg) à partir de laquelle `steer_ratio_heavy` s'applique (un bus de 10 t en relève, une voiture de 1,5 à 2,2 t non) |
+| `steer_lock_default_deg` | 40 | 10 à 80 : braquage (degrés) utilisé dans une voiture liée quand la valeur lue dans le jeu est illisible ou hors plage |
+| `speed_steer_reduction` | 1 | 1 : la réduction de direction du jeu avec la vitesse reste d'origine. 0 : supprimée pour votre voiture seulement (pas encore active dans cette version : acceptée, journalisée, sans effet) |
+| `steer` | X | Axe de direction : X Y Z Rx Ry Rz Slider0 Slider1 None ; un `-` final inverse (ex. `Rz-`) |
+| `gas` | Y | Axe de l'accélérateur |
+| `brake` | Rz | Axe du frein |
+| `clutch` | Slider0 | Axe de l'embrayage |
+| `pedal_deadzone` | 0.03 | 0 à 0.3 : zone morte au repos des pédales (bruit des capteurs à effet Hall) |
+| `clutch_threshold` | 0.6 | 0.1 à 0.95 : enfoncement de l'embrayage à partir duquel le moteur est libéré |
+| `shifter` | 0,0,0,0,0,0,0 | Boutons du volant pour R,1,2,3,4,5,6 (0 = aucun) |
+| `paddle_up` | 0 | Bouton de la palette « monter » (0 = aucun) |
+| `paddle_down` | 0 | Bouton de la palette « descendre » (0 = aucun) |
+| `mode_combo` | vide | Boutons pressés ensemble pour changer de mode de boîte (vide = désactivé) |
+| `default_mode` | hpattern | Mode au démarrage : `automatic`, `sequential` ou `hpattern` |
+| `require_clutch` | 0 | 1 : pas d'embrayage, pas de vitesse |
+| `buttons` | vide | Bouton du volant vers bouton de manette, ex. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
+| `input_path` | auto | Comment le volant arrive au jeu. `auto` : VODKA garde SDL3 (toutes les manettes marchent, DualSense compris) ; le volant devient une manette SDL de plus pendant la conduite, et le stick gauche X, les gâchettes et l'axe vertical du stick gauche avec un vrai volant de vos manettes sont coupés pendant ce temps (sauf une manette PlayStation lue par VODKA lui-même, qui ne peut pas être coupée : n'y touchez pas en conduisant) ; si VODKA passe par XInput, les crochets XInput prennent le relais. `sdl` : la voie SDL3 seule. `xinput` : comme en phase 1, VODKA forcé sur XInput. Lu au démarrage seulement |
+| `keep_sdl` | — | Obsolète (phase 1) : `keep_sdl = 1` équivaut à `input_path = auto` ; `keep_sdl = 0` ne fait plus rien |
+| `ffb` | 1 | 1 : retour de force activé |
+| `spring` | 30 | 0 à 100 : force de rappel au centre |
+| `spring_speed` | 40 | 0 à 100 : renforcement du rappel avec la vitesse |
+| `damper` | 15 | 0 à 100 : amortissement (plus fort à l'arrêt) |
+| `rumble` | 50 | 0 à 100 : vibrations des chocs et bordures |
+| `weight_by_mass` | 1 | 1 : volant plus lourd selon la masse du véhicule (vrai volant) : rappel et amortissement × (masse / 1400 kg)^0,5, au moins 0,6 et au plus `weight_max`, toujours plus forts à l'arrêt ; tant que la masse n'est pas lue : × 1. 0 = désactivé |
+| `weight_max` | 2 | 1 à 4 : facteur maximal de masse (un bus de 10 t l'atteint ; une voiture de 1,6 t est à environ 1,06) ; le rappel ainsi alourdi plafonne à 80 % pour laisser sentir la butée et les chocs |
+| `impacts` | 1 | 1 : chocs directionnels (vrai volant) : quand la voiture est poussée (choc latéral, choc arrière, bordure), le volant donne un bref coup dans le sens où la voiture est poussée (choc sur son flanc gauche → coup vers la droite) ; un choc avant ou arrière et une bordure donnent un bref aller-retour. Détectés d'après le changement de vitesse de la voiture (position lue toutes les 4 ms environ). Pendant les ralentis du jeu (roue des armes, visée, caméra d'accident), les secousses sont jouées au ralenti ; les fausses secousses dues au changement de vitesse du temps sont filtrées. 0 = désactivé (retour de force exactement comme avant) |
+| `impact_strength` | 0.7 | -1 à 1 : force du coup (1 = force maximale du volant). Négatif : sens inversé, si le coup part vers le côté du choc au lieu de l'opposé |
+| `impact_threshold_g` | 2.5 | 1 à 20 : accélération (en g, dans le repère de la voiture) qui compte comme un choc ; un freinage fort (environ 1 g) et les virages (jusqu'à environ 1,2 g) restent en dessous. Chaque coup est écrit dans `gta6_wheel.log` avec ses g (au plus 2 par seconde) pour régler ce seuil |
+| `impact_threshold_long_g` | 4 | 1 à 30 : seuil (en g) d'un choc avant ou arrière, plus haut (environ 1,6 × `impact_threshold_g`) : une saccade ou un ralenti du jeu ressemble à un choc avant/arrière ; quand les images arrivent à un autre rythme alors que chacune fait avancer la voiture d'autant, le changement de vitesse avant/arrière est ignoré (c'est l'horloge du jeu, pas un choc), alors qu'un vrai choc avant (arrêt net, ralentissement brutal) change la distance parcourue par image et compte. Les chocs latéraux n'en dépendent pas |
+| `probe` | 0 | 1 : journalise chaque axe et bouton (mode sonde) |
+| `probe_env` | 0 | 1 : sonde d'environnement (développement) |
+| `fake_wheel` | 0 | 1 : faux volant pour tester sans volant (manette + clavier). Les chocs (`impacts`) y sont détectés et journalisés (lignes « impact: »), jamais ressentis |
+| `fake_mode_key` | Insert | Faux volant : touche qui change le mode de boîte (Insert Home End Delete Pause F1 à F12) |
+| `autotest` | 0 | 1 : pilote de test (développement) : `autotest_key` lance un court essai scripté (1re, 2e, freinage, point mort, marche arrière) et journalise PASS/FAIL ; toucher une commande l’arrête |
+| `autotest_key` | Delete | Touche du pilote de test (mêmes noms que `fake_mode_key`) |
+| `research` | 0 | 1 : build de découverte (développement) : journalise des données du jeu par véhicule (verrou de direction, direction et angle des roues toutes les 250 ms, vitesse, recherche de la masse à chaque entrée) en conduisant une voiture dont la boîte est liée. Recherche aussi l'échelle de temps du jeu dans ses données (ralentis), sur son propre thread et avec un budget limité. Lecture seule |
+
+Faux volant : la manette est transmise au jeu (stick gauche X = direction, gâchettes = pédales, LB = embrayage) ; les
+vitesses se passent au clavier, touches du haut ou pavé numérique (verrouillage numérique actif) : 1 à 6, 0 point mort,
+9 marche arrière ; Page Haut / Page Bas font office de palettes. Le mode levier en H se conduit comme un automatique tant qu'aucune touche n'est pressée (après le pilote de test : point mort, comme il laisse la voiture).
+
+## Limites connues (phase 1)
+
+- La direction passe encore par le stick virtuel du jeu (avec son lissage) : pas encore du 1:1.
+- Pédales sur 8 bits (256 pas).
+- Une manette PlayStation (DualSense, DualShock 4) reste lue par VODKA lui-même : le mod ne peut pas couper son stick
+  ni ses gâchettes pendant la conduite (voir `input_path`). Avec le réglage « PlayStation : Native » du lanceur
+  (`LARP_DUALSENSE=native`), VODKA ignore toutes les autres manettes, volant compris, dès qu'elle est branchée.
+- En marche arrière (boîte manuelle), l'accélérateur fait reculer ; la boîte d'une voiture électrique n'est pas gérée
+  (elle n'en a pas).
+- Si le lien exact véhicule → boîte échoue (autre version du jeu), la boîte n'est reconnue qu'après un instant de gaz
+  partiel.
+- Pas de menu en jeu.
+- Compatibilité Kerosene : **vérifiée en jeu** (Kerosene repose son crochet XInput toutes les ~10 s et passe par celui du mod ; le mod le laisse faire tant que son propre crochet est encore appelé).
+
+## Crédits et licence
+
+- Manual-6 par jackonick (crochet de boîte de vitesses et recherches) ; wheel-support par ChuangHoward902 (retour de
+  force DirectInput) ; VODKA (détection du siège) ; le mod GTA V d'ikt (*Manual Transmission & Steering Wheel
+  Support*) comme modèle de conception.
+- Licence GPL-3.0-or-later.
+
+---
+
+# gta6-wheel (English)
+
+Steering wheel mod for **GTA VI story mode** on **VODKA**: direct wheel input (no dead zone), three pedals, H-shifter
+with clutch, paddles, force feedback. One file to copy.
+
+> Test release. Only supported game build: Xbox Series 1.0.2.1. Story mode only, never online. You need your own copy
+> of the game.
+
+## What it does
+
+- No-dead-zone steering, adjustable wheel rotation (900 degrees by default), three analog pedals.
+- Drives the game's own gearbox: H-shifter + clutch, sequential (paddles) or automatic.
+- In manual modes the pedals follow the gear: in reverse the throttle drives backward; braking to a stop never
+  engages the game's reverse; at a stop the brake holds the car with the handbrake (slopes, lights) until you
+  release the brake or press the throttle.
+- Force feedback: centring spring that grows with speed, damping, shakes on impacts and kerbs.
+- The wheel is active only while you are the **seated driver** of a car, van, truck, bus or quad. On foot, as a
+  passenger, on a bike, boat or aircraft it sends nothing and your pad / keyboard work as usual.
+- Electric cars are supported (steering, pedals, force feedback) but have no gearbox.
+
+## Install
+
+1. Copy `gta6_wheel.dll` into `VODKA\mods`.
+2. Wheel in **PC mode**, PXN PC driver installed, wheel plugged in **before** launching VODKA.
+3. Start the game. The first run writes `gta6_wheel.ini` (defaults) next to the DLL, plus `gta6_wheel.log` (truncated
+   at each start).
+4. Settings are re-read while you play: save the `.ini`, applied within half a second. An invalid value keeps the
+   default and logs a warning.
+
+The mod recognises your car the moment you get in: it follows the exact link from the vehicle to its gearbox in the
+game's memory (nothing to do, no other car is ever touched). Fallback, only if that link fails (another game build):
+the car is recognised by its throttle after a moment of part throttle; until then it is stock. A stopped car stays
+controlled while you are at the wheel: the game puts its gearbox to sleep (the log says `car parked`), and it picks up
+again as soon as the car moves (`car awake`).
+
+**Uninstall**: delete `gta6_wheel.dll` and `gta6_wheel.ini` (plus `gta6_wheel.log` and the empty `gta6_wheel_nosdl`
+folder).
+
+## Probe mode (to set up a wheel)
+
+Set `probe = 1` in the `[debug]` section of the ini and start the game. Then move each control one at a time, waiting 2
+seconds between each: wheel lock to lock, each pedal fully, each shifter position (R, 1 to 6), both paddles, each
+button. Send `gta6_wheel.log` back. (`probe_env = 1` is a developer environment log.) The car stays in neutral in this
+build; that's expected, don't try to drive.
+
+## Settings (`gta6_wheel.ini`)
+
+To start, only touch `probe`; everything else has defaults.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `device` | empty | Wheel name (or part of it); empty = first force-feedback device that is not an Xbox pad |
+| `wheel_range_deg` | 900 | Total wheel rotation, in degrees (90 to 2520) |
+| `steer_lock_deg` | 225 | Wheel degrees (each side) that give the game's full lock (10 to 1260); used only with `steer_ratio = 0` or with no linked car (in a linked car with no valid lock, `steer_lock_default_deg` applies) |
+| `anti_deadzone` | 0.20 | 0 to 0.6: skips the game's steering dead zone |
+| `center_deadband_deg` | 0.5 | 0 to 5: wheel degrees around the centre that send no steering (hides encoder noise) |
+| `steer_ratio` | 15 | Per-vehicle steering lock (real wheel): the game's full lock comes at (vehicle lock × `steer_ratio`) wheel degrees each side, as in real cars, at least 90 and at most half of `wheel_range_deg` (on a 900° wheel most cars reach it at ±450°); past it the wheel saturates and the force feedback stiffens (end stop). 0 to 40; 0 = off (`steer_lock_deg` for every vehicle) |
+| `steer_ratio_heavy` | 22 | 1 to 40: the ratio for vehicles of `heavy_kg` and more (real wheel, once the vehicle's mass is read; until then `steer_ratio`) |
+| `heavy_kg` | 3500 | 500 to 100000: the mass (kg) from which `steer_ratio_heavy` applies (a 10 t bus does, a 1.5 to 2.2 t car does not) |
+| `steer_lock_default_deg` | 40 | 10 to 80: the lock (degrees) used in a linked car when the game's reading is unreadable or out of range |
+| `speed_steer_reduction` | 1 | 1: the game's own speed-sensitive steering reduction stays. 0: removed for your car only (not active yet in this build: accepted, logged, no effect) |
+| `steer` | X | Steering axis: X Y Z Rx Ry Rz Slider0 Slider1 None; a trailing `-` inverts (e.g. `Rz-`) |
+| `gas` | Y | Throttle axis |
+| `brake` | Rz | Brake axis |
+| `clutch` | Slider0 | Clutch axis |
+| `pedal_deadzone` | 0.03 | 0 to 0.3: resting dead zone of the pedals (Hall-sensor noise) |
+| `clutch_threshold` | 0.6 | 0.1 to 0.95: how far the clutch must be pressed to free the engine |
+| `shifter` | 0,0,0,0,0,0,0 | Wheel buttons for R,1,2,3,4,5,6 (0 = none) |
+| `paddle_up` | 0 | Upshift paddle button (0 = none) |
+| `paddle_down` | 0 | Downshift paddle button (0 = none) |
+| `mode_combo` | empty | Buttons pressed together to cycle the gear mode (empty = off) |
+| `default_mode` | hpattern | Mode at start: `automatic`, `sequential` or `hpattern` |
+| `require_clutch` | 0 | 1: no clutch, no gear |
+| `buttons` | empty | Wheel button to pad button, e.g. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
+| `input_path` | auto | How the wheel reaches the game. `auto`: VODKA keeps SDL3 (every pad works, DualSense too); the wheel is one more SDL gamepad while you drive, and your pads' left stick X and triggers (and left stick Y with a real wheel) are muted then (except a PlayStation pad read by VODKA itself, which cannot be muted: leave it alone while driving); if VODKA ends up on XInput, the XInput hooks take over. `sdl`: the SDL3 way only. `xinput`: as in phase 1, VODKA forced onto XInput. Read at start only |
+| `keep_sdl` | — | Deprecated (phase 1): `keep_sdl = 1` is `input_path = auto`; `keep_sdl = 0` does nothing any more |
+| `ffb` | 1 | 1: force feedback on |
+| `spring` | 30 | 0 to 100: centring spring strength |
+| `spring_speed` | 40 | 0 to 100: how much the spring grows with speed |
+| `damper` | 15 | 0 to 100: damping (heavier when parked) |
+| `rumble` | 50 | 0 to 100: shakes from impacts and kerbs |
+| `weight_by_mass` | 1 | 1: heavier wheel by vehicle mass (real wheel): spring and damper × (mass / 1400 kg)^0.5, at least 0.6 and at most `weight_max`, still stronger when parked; while the mass is not read: × 1. 0 = off |
+| `weight_max` | 2 | 1 to 4: the largest mass factor (a 10 t bus reaches it; a 1.6 t car is about 1.06); the spring it makes heavier stops at 80% so the end stop and impacts are still felt |
+| `impacts` | 1 | 1: directional impacts (real wheel): when the car is shoved (side hit, rear-end, kerb) the wheel gives a short kick the way the car is shoved (hit on its left side → kick to the right); a front or rear hit and a kerb give a short back-and-forth. Found from the car's velocity change (its position read about every 4 ms). During the game's slow-motion (weapon wheel, aiming, crash camera) jolts play slowed; false jolts from the time-scale change are filtered. 0 = off (force feedback exactly as before) |
+| `impact_strength` | 0.7 | -1 to 1: the kick's strength (1 = the wheel's maximum force). Negative: the other way round, if the kick goes toward the hit instead of away |
+| `impact_threshold_g` | 2.5 | 1 to 20: the acceleration (g, in the car's frame) that counts as an impact; hard braking (about 1 g) and cornering (up to about 1.2 g) stay under it. Each kick is written to `gta6_wheel.log` with its g values (at most 2 a second) to tune this threshold |
+| `impact_threshold_long_g` | 4 | 1 to 30: the threshold (g) for a front or rear hit, higher (about 1.6 × `impact_threshold_g`): a stutter or slow motion in the game looks like a front/rear change; when frames come at another rate while each still moves the car as far, the front/rear speed change is ignored (that is the game's clock, not a hit), while a real front hit (a dead stop, a sharp slowdown) changes the distance per frame and counts. Side hits do not depend on it |
+| `probe` | 0 | 1: log every axis and button (probe mode) |
+| `probe_env` | 0 | 1: environment probe (development) |
+| `fake_wheel` | 0 | 1: fake wheel to test without a wheel (pad + keyboard). Impacts (`impacts`) are detected and logged ("impact:" lines), never felt |
+| `fake_mode_key` | Insert | Fake wheel: key that cycles the gear mode (Insert Home End Delete Pause F1..F12) |
+| `autotest` | 0 | 1: test pilot (development): `autotest_key` runs a short scripted drive (1st, 2nd, braking, neutral, reverse) and logs PASS/FAIL; touching any control stops it |
+| `autotest_key` | Delete | The test pilot's key (same names as `fake_mode_key`) |
+| `research` | 0 | 1: discovery build (development): logs per-vehicle game data (steering lock, steering and wheel angles every 250 ms, velocity, a mass scan at each entry) while driving a car whose gearbox is linked. Also scans the game's data for its time scale (slow motion), on its own thread and within a budget. Reads only |
+
+Fake wheel: the pad is passed through to the game (left stick X steers, triggers are the pedals, LB is the clutch);
+gears are keyboard keys, top row or numpad (NumLock on): 1 to 6, 0 neutral, 9 reverse. The H-pattern mode drives as an
+automatic until you press a gear key (after the test pilot: neutral, as it leaves the car). Page Up / Page Down act as the paddles.
+
+## Known limits (phase 1)
+
+- Steering still goes through the game's virtual stick (with its smoothing): not 1:1 yet.
+- Pedals have 8 bits (256 steps).
+- A PlayStation pad (DualSense, DualShock 4) stays read by VODKA itself: the mod cannot mute its stick or triggers
+  while you drive (see `input_path`). With the launcher's "PlayStation: Native" setting (`LARP_DUALSENSE=native`),
+  VODKA drops every other pad, the wheel included, while one is connected.
+- In manual modes, in reverse the throttle drives backward; electric cars have no gearbox to take over.
+- If the exact vehicle → gearbox link fails (another game build), the gearbox is recognised only after a moment of part
+  throttle.
+- No in-game menu.
+- Kerosene compatibility: **checked in game** (Kerosene re-hooks XInput every ~10 s and calls through the mod's hook; the mod leaves it in place while its own hook is still called).
+
+## Credits and license
+
+- Manual-6 by jackonick (gearbox hook and game research); wheel-support by ChuangHoward902 (DirectInput force
+  feedback); VODKA (seat detection); ikt's GTA V *Manual Transmission & Steering Wheel Support* mod as the design
+  reference.
+- GPL-3.0-or-later.

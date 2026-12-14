@@ -1,0 +1,45 @@
+name: build
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --workspace --exclude game-gta6-xbox-1021
+      # One thread: Manual-6's hook tests (kept verbatim) share a static record that two of them clear.
+      - run: cargo test --locked -p game-gta6-xbox-1021 -- --test-threads=1
+      - run: cargo build --locked --release -p port-vodka
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gta6_wheel
+          path: target/release/gta6_wheel.dll
+          if-no-files-found: error
+
+  release:
+    # Only for tags v*: a pre-release with the DLL and the install README.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: gta6_wheel
+          path: release
+      - name: Create the pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp dist/README.md release/README.md
+          gh release delete "$GITHUB_REF_NAME" --yes --repo "$GITHUB_REPOSITORY" || true
+          gh release create "$GITHUB_REF_NAME" release/gta6_wheel.dll release/README.md \
+            --repo "$GITHUB_REPOSITORY" --prerelease --title "$GITHUB_REF_NAME" \
+            --notes "Version de test — voir README.md (français puis anglais). / Test build — see README.md."

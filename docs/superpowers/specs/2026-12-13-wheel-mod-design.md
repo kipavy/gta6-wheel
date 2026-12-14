@@ -160,3 +160,18 @@ Three layers, one crate each (Rust workspace), so reuse means writing a new adap
 - Whether phase 1's input path uses the IAT hook or a hook deeper in VODKA if the IAT route proves unreliable.
 - FFB effect choice in DirectInput (constant force driven by the model vs. spring/damper effects) and update rate.
 - Repo name and visibility (Actions minutes are free on public repos).
+
+## Roadmap after phase 1 (decided by Killian, 2026-12-13)
+
+Phase 1.5, before the rest of phase 2, in this order (each from data likely easy to locate: the per-vehicle handling
+data the gearbox already points to, and collision events):
+
+1. **Per-vehicle steering lock**: read the vehicle's max steering angle from its handling data; map wheel angle → stick
+   per vehicle (a bus needs many turns of the wheel, a sports car few), even before 1:1 steering.
+2. **Heavier wheel by vehicle mass**: scale spring and damper by the vehicle's mass from its handling data (bus/truck
+   much heavier than a city car, especially when parked).
+3. **Directional impacts** ("bumper car" feel the brother knows from his driving game): collision force and direction
+   on the player's vehicle → a short constant-force jolt toward the side of the hit, scaled by impact strength; kerb
+   hits as small jolts.
+
+Then phase 2 proper: 1:1 steering and tyre-force FFB (grip, understeer going light, weight transfer).

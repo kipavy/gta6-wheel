@@ -1,0 +1,709 @@
+//! One tick of driving, without the game: the wheel's input and the car's state -> the virtual pad, the
+//! triggers for the gearbox's finder, and how the pedals are routed. Pure, so the runtime's glue is tested.
+
+use wheel_core::pedals;
+use wheel_core::settings::Settings;
+use wheel_core::shaping::{self, full_lock_wheel_deg, to_pad, LockUnit, VehicleSteer};
+use wheel_core::types::{CarState, GearCommand, GearMode, PadOut, ShifterOut, WheelInput};
+
+use crate::fakewheel;
+
+/// Where the speed the pedals are routed by comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpeedSource {
+    /// The vehicle's entity matrix (signed).
+    Matrix,
+    /// The gearbox's revs estimate (unsigned, the gear gives the direction).
+    Gearbox,
+}
+
+/// A pedal (0..1) as a trigger byte.
+pub(crate) fn trigger(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// What one tick knows.
+pub(crate) struct Driving<'a> {
+    pub input: &'a WheelInput,
+    pub s: &'a Settings,
+    pub out: &'a ShifterOut,
+    /// The gear command sent to the gearbox (the fake wheel's H-pattern is `Automatic` until a gear key).
+    pub command: GearCommand,
+    /// The player drives a car or a quad.
+    pub in_car: bool,
+    /// The acquired gearbox's state (None: electric car, not found yet).
+    pub car: Option<CarState>,
+    /// The vehicle's own speed and acceleration (km/h, km/h per s) when available and trusted.
+    pub matrix: Option<(f32, f32)>,
+    /// R13: its state last tick (hysteresis, two ticks of predicted stop).
+    pub handbrake_held: pedals::HoldState,
+    /// The vehicle's steering lock and ratio (real wheel, lock known); None: the phase-1 mapping.
+    pub steer: Option<VehicleSteer>,
+    /// Fake-wheel mode: the real pad (hidden from the game while driving), passed through.
+    pub fake_real: Option<PadOut>,
+}
+
+/// What one tick sends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DriveOut {
+    /// The virtual pad.
+    pub pad: PadOut,
+    /// The triggers for the gearbox's finder: LT as the game gets it, RT the throttle pedal (NaN in reverse,
+    /// where the throttle is the game's LT: no evidence).
+    pub game_lt: f32,
+    pub finder_rt: f32,
+    /// The gear the pedals are routed for (None: stock).
+    pub gear: Option<i32>,
+    /// The pedals routed by gear, with the speed from this source (None: stock).
+    pub routing: Option<SpeedSource>,
+    /// R13: the brake holds the stopped car with the game's handbrake (pad RB pressed on the virtual pad).
+    pub handbrake: bool,
+    /// R13's state, for the next tick.
+    pub hold: pedals::HoldState,
+    /// R13 holds in a forward gear or neutral: the player's gearbox has its drive cut too (as the clutch: the
+    /// engaged gear kept, no gear command), released with the hold.
+    pub cut: bool,
+}
+
+/// The pad's right shoulder: the game's handbrake in a car.
+pub(crate) const XI_RB: u16 = 0x0200;
+
+/// A value's changes for the log, at most one line per `every_ms`: a change back within that time is never told
+/// (run 5: the pedal source line flapped many times a second).
+pub(crate) struct Throttled<T> {
+    logged: T,
+    at: Option<u64>,
+    every_ms: u64,
+}
+
+impl<T: Copy + PartialEq> Throttled<T> {
+    pub(crate) fn new(initial: T, every_ms: u64) -> Self {
+        Throttled { logged: initial, at: None, every_ms }
+    }
+
+    /// The value at `now_ms`: `Some` when it differs from the last told and the time has passed.
+    pub(crate) fn update(&mut self, v: T, now_ms: u64) -> Option<T> {
+        if v == self.logged || self.at.is_some_and(|at| now_ms.saturating_sub(at) < self.every_ms) {
+            return None;
+        }
+        self.logged = v;
+        self.at = Some(now_ms);
+        Some(v)
+    }
+}
+
+/// Time (ms) counted only while `counting` (driving this vehicle with the game focused and in play): the finder's
+/// "electric car" verdict needs 3 s of that, not of wall time (run 5: a petrol car while the window was unfocused).
+#[derive(Debug, Default)]
+pub(crate) struct PlayClock {
+    ms: u64,
+    last: Option<u64>,
+}
+
+impl PlayClock {
+    /// One tick at `now_ms`: the time counted so far.
+    pub(crate) fn tick(&mut self, counting: bool, now_ms: u64) -> u64 {
+        if counting {
+            if let Some(last) = self.last {
+                self.ms = self.ms.saturating_add(now_ms.saturating_sub(last));
+            }
+            self.last = Some(now_ms);
+        } else {
+            self.last = None;
+        }
+        self.ms
+    }
+
+    /// Another vehicle: from 0.
+    pub(crate) fn reset(&mut self) {
+        *self = PlayClock::default();
+    }
+}
+
+/// The vehicle's steering lock as the log tells it: once per reading (and ratio), the degrees unit once ever.
+#[derive(Debug, Default)]
+pub(crate) struct LockNews {
+    told: Option<(u32, u32, u32)>,
+    told_degrees: bool,
+}
+
+impl LockNews {
+    /// This tick's raw reading and its mapping (None: not read, the phase-1 mapping). Returns the lines to log.
+    pub(crate) fn update(&mut self, now: Option<(f32, VehicleSteer, LockUnit)>, wheel_range: f32) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some((raw, v, unit)) = now else {
+            self.told = None;
+            return out;
+        };
+        let key = (raw.to_bits(), v.ratio.to_bits(), wheel_range.to_bits());
+        if self.told == Some(key) {
+            return out;
+        }
+        self.told = Some(key);
+        if unit == LockUnit::Degrees && !std::mem::replace(&mut self.told_degrees, true) {
+            out.push(format!(
+                "steering lock: the game's lock reads {raw:.2}, taken as degrees (radians were expected; told once)"
+            ));
+        }
+        let how = match unit {
+            LockUnit::Radians => format!("{raw:.4} rad"),
+            LockUnit::Degrees => format!("{raw:.2} deg"),
+            LockUnit::Default => format!("{raw} out of range, steer_lock_default_deg"),
+        };
+        let side = full_lock_wheel_deg(v.lock_deg, v.ratio, wheel_range);
+        out.push(format!(
+            "steering lock: {:.1} deg ({how}); full lock at +-{side:.0} wheel deg (ratio {}, wheel {wheel_range:.0} deg)",
+            v.lock_deg, v.ratio
+        ));
+        out
+    }
+}
+
+/// The vehicle's steering mapping (real wheel): the raw lock reading (None: not read), whether the player is in a
+/// car with a link, and the vehicle's mass (None: not read, `steer_ratio`), with the reading kept for the log. In a
+/// linked car without a valid lock (unreadable, or out of range) `steer_lock_default_deg` applies; the phase-1
+/// mapping (None) stays only with `steer_ratio = 0` or without a linked car.
+pub(crate) fn vehicle_mapping(
+    raw_lock: Option<f32>,
+    linked: bool,
+    mass_kg: Option<f32>,
+    s: &Settings,
+) -> Option<(f32, VehicleSteer, LockUnit)> {
+    let r = raw_lock.or(if linked { Some(f32::NAN) } else { None })?;
+    shaping::vehicle_steer(Some(r), mass_kg, s).map(|(v, u)| (r, v, u))
+}
+
+/// The FFB mass weight as the log tells it: once per vehicle mass (and setting).
+#[derive(Debug, Default)]
+pub(crate) struct WeightNews {
+    told: Option<(u32, u32)>,
+}
+
+impl WeightNews {
+    /// This tick's vehicle mass (None: not read, weight 1.0). Returns the line to log.
+    pub(crate) fn update(&mut self, mass_kg: Option<f32>, s: &Settings) -> Option<String> {
+        let Some(kg) = mass_kg else {
+            self.told = None;
+            return None;
+        };
+        let w = wheel_core::ffb::weight_factor(Some(kg), s);
+        let key = (kg.to_bits(), w.to_bits());
+        if self.told == Some(key) {
+            return None;
+        }
+        self.told = Some(key);
+        let how = if s.weight_by_mass {
+            format!("(mass / 1400)^0.5 in 0.6..{}", s.weight_max)
+        } else {
+            "weight_by_mass = 0".to_string()
+        };
+        Some(format!("ffb weight: vehicle mass {kg:.0} kg, spring and damper x{w:.2} ({how})"))
+    }
+}
+
+/// One tick.
+pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
+    let (gas, brake) = (d.input.gas, d.input.brake);
+    let gear = pedals::pedal_gear(d.command, d.car.map(|c| c.gear), d.car.and_then(|c| c.seq_held));
+    // The speed a tenth of a second ahead from the matrix; else the gearbox estimate, the gear giving the sign.
+    let (speed, source) = match (d.matrix, d.car) {
+        (Some((v, a)), car) => {
+            let mut kmh = pedals::predicted_kmh(v, a);
+            // Reading backward while the gearbox clearly drives forward: not believed for this tick (a spike, run 4);
+            // R11 would put the brake on the game's RT, an accelerator. The source stays the matrix.
+            let forward = |c: &CarState| pedals::gearbox_moves_forward(c.gear, c.speed_fraction, c.idle_fraction);
+            if let Some(c) = car.filter(|c| kmh < 0.0 && forward(c)) {
+                // The shown gear is forward here: the estimate reads forward.
+                kmh = pedals::fallback_speed_kmh(c.gear, c.speed_fraction, c.idle_fraction);
+            }
+            (kmh, SpeedSource::Matrix)
+        }
+        // Never negative in a forward gear: rolling back (R11, the brake on RT) only from the trusted matrix.
+        (None, Some(c)) => (
+            pedals::fallback_speed_kmh(gear.unwrap_or(c.gear), c.speed_fraction, c.idle_fraction),
+            SpeedSource::Gearbox,
+        ),
+        (None, None) => (0.0, SpeedSource::Gearbox),
+    };
+    let routing = (d.in_car && gear.is_some() && d.out.mode != GearMode::Automatic).then_some(source);
+    let (lt, rt) = pedals::map_pedals(gear, d.out.mode, speed, gas, brake);
+    // In reverse the throttle is the game's LT: the finder has no trigger to compare.
+    let finder_rt = if gear.is_some_and(|g| g < 0) { f32::NAN } else { gas };
+    // Not driving (both modes): a neutral virtual pad; the real pad and keyboard reach the game untouched.
+    // The fake wheel (pad stick) keeps the phase-1 mapping: never remapped by a lock.
+    let steer = d.steer.filter(|_| d.fake_real.is_none());
+    let mut pad = to_pad(d.input, d.s, d.in_car, d.out.consumed, steer);
+    if d.in_car {
+        pad.lt = trigger(lt);
+        pad.rt = trigger(rt);
+        if let Some(real) = d.fake_real {
+            // The real pad is hidden while driving: passed through, the wheel's controls (routed triggers) on top.
+            pad = fakewheel::pass_through(real, pad);
+        }
+    }
+    // R13: at a stop the brake holds the car with the handbrake (ORed with whatever already presses RB).
+    // Judged on the trusted matrix speed only, measured and predicted (never the gearbox estimate, nor the forward
+    // estimate replacing a backward spike above).
+    let measured = d.matrix.map(|(v, _)| v);
+    let predicted = d.matrix.map_or(f32::NAN, |(v, a)| pedals::predicted_kmh(v, a));
+    let hold = if routing.is_some() {
+        pedals::hold_with_handbrake(gear, d.out.mode, measured, predicted, gas, brake, d.handbrake_held)
+    } else {
+        pedals::HoldState::default()
+    };
+    let handbrake = hold.held;
+    if handbrake {
+        pad.buttons |= XI_RB;
+    }
+    // In a forward gear or neutral the handbrake alone does not hold a car driven at idle: the drive is cut too.
+    let cut = pedals::hold_cuts_drive(gear, hold);
+    DriveOut { pad, game_lt: lt, finder_rt, gear, routing, handbrake, hold, cut }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const XI_LB: u16 = 0x0100;
+    const XI_A: u16 = 0x1000;
+
+    fn input(gas: f32, brake: f32) -> WheelInput {
+        WheelInput { steer: 0.0, gas, brake, clutch: 0.0, buttons: 0, pov: None }
+    }
+
+    fn shifter(mode: GearMode, command: GearCommand) -> ShifterOut {
+        ShifterOut { command, clutch_disengaged: false, mode, consumed: 0, mode_changed: false }
+    }
+
+    fn car(gear: i32) -> Option<CarState> {
+        Some(CarState { gear, speed_fraction: 0.05, idle_fraction: 0.05, ..CarState::default() })
+    }
+
+    /// One tick in a car (real wheel) with these pedals, command, car and matrix speed.
+    fn tick(
+        gas: f32,
+        brake: f32,
+        mode: GearMode,
+        command: GearCommand,
+        car: Option<CarState>,
+        matrix: Option<(f32, f32)>,
+    ) -> DriveOut {
+        let s = Settings::default();
+        let i = input(gas, brake);
+        let out = shifter(mode, command);
+        drive_pad(&Driving { input: &i, s: &s, out: &out, command, in_car: true, car, matrix, handbrake_held: pedals::HoldState::default(), steer: None, fake_real: None })
+    }
+
+    #[test]
+    fn reverse_drives_on_lt_and_the_finder_gets_no_trigger() {
+        let d = tick(0.6, 0.0, GearMode::HPattern, GearCommand::Hold(-1), car(1), Some((0.0, 0.0)));
+        assert_eq!((d.pad.lt, d.pad.rt), (trigger(0.6), 0));
+        assert!(d.finder_rt.is_nan());
+        assert_eq!(d.game_lt, 0.6);
+        assert_eq!((d.gear, d.routing), (Some(-1), Some(SpeedSource::Matrix)));
+    }
+
+    #[test]
+    fn braking_in_a_forward_gear_stops_at_the_predicted_stop() {
+        let moving = tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(2), car(2), Some((20.0, -10.0)));
+        assert_eq!((moving.pad.lt, moving.pad.rt), (trigger(0.8), 0));
+        assert_eq!(moving.finder_rt, 0.0);
+        // 4 km/h, braking at 30 km/h per s: 1 km/h a tenth of a second ahead: let go.
+        let almost = tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(2), car(2), Some((4.0, -30.0)));
+        assert_eq!((almost.pad.lt, almost.pad.rt), (0, 0));
+        assert_eq!(almost.game_lt, 0.0);
+        // Rolling back in first (R11): the brake is RT.
+        let back = tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(1), car(1), Some((-6.0, 0.0)));
+        assert_eq!((back.pad.lt, back.pad.rt), (0, trigger(0.8)));
+    }
+
+    #[test]
+    fn stock_in_automatic_without_a_gearbox_or_on_foot() {
+        let auto = tick(0.3, 0.7, GearMode::Automatic, GearCommand::Automatic, car(1), Some((0.0, 0.0)));
+        assert_eq!((auto.pad.lt, auto.pad.rt, auto.routing), (trigger(0.7), trigger(0.3), None));
+        let electric = tick(0.3, 0.7, GearMode::HPattern, GearCommand::Hold(-1), None, None);
+        assert_eq!((electric.pad.lt, electric.pad.rt, electric.routing), (trigger(0.7), trigger(0.3), None));
+        assert_eq!(electric.finder_rt, 0.3);
+        // On foot: a neutral pad; the routing is off.
+        let s = Settings::default();
+        let i = input(0.3, 0.7);
+        let out = shifter(GearMode::HPattern, GearCommand::Hold(-1));
+        let d = drive_pad(&Driving {
+            input: &i,
+            s: &s,
+            out: &out,
+            command: GearCommand::Hold(-1),
+            in_car: false,
+            car: None,
+            matrix: None,
+            handbrake_held: pedals::HoldState::default(),
+            steer: None,
+            fake_real: None,
+        });
+        assert_eq!((d.pad, d.routing), (PadOut::default(), None));
+    }
+
+    #[test]
+    fn without_the_matrix_the_gearbox_estimate_and_the_gear_give_the_speed() {
+        // Rolling back in R per the gearbox (well above idle): the brake is RT.
+        let mut c = car(-1);
+        if let Some(c) = c.as_mut() {
+            c.speed_fraction = 0.1;
+        }
+        let d = tick(0.0, 0.9, GearMode::HPattern, GearCommand::Hold(-1), c, None);
+        assert_eq!((d.pad.lt, d.pad.rt, d.routing), (0, trigger(0.9), Some(SpeedSource::Gearbox)));
+        // At idle: stopped, the brake does nothing.
+        let d = tick(0.0, 0.9, GearMode::HPattern, GearCommand::Hold(2), car(2), None);
+        assert_eq!((d.pad.lt, d.pad.rt), (0, 0));
+    }
+
+    #[test]
+    fn rolling_back_in_a_forward_gear_needs_the_trusted_matrix() {
+        // R11 (brake on RT while rolling back) only from the matrix (passed only when trusted): the gearbox
+        // estimate in a forward gear, whatever it reads, never puts the brake on RT.
+        for gear in [0, 1, 3] {
+            for (fraction, idle) in [(0.05, 0.05), (0.3, 0.05), (f32::NAN, 0.05), (0.2, f32::NAN)] {
+                let mut c = car(gear);
+                if let Some(c) = c.as_mut() {
+                    c.speed_fraction = fraction;
+                    c.idle_fraction = idle;
+                }
+                let d = tick(0.0, 0.9, GearMode::HPattern, GearCommand::Hold(gear), c, None);
+                assert_eq!(d.pad.rt, 0, "gear {gear}, estimate {fraction} / {idle}: the brake is never RT");
+            }
+        }
+        // The matrix (trusted) rolling back: R11.
+        let d = tick(0.0, 0.9, GearMode::HPattern, GearCommand::Hold(1), car(1), Some((-6.0, 0.0)));
+        assert_eq!(d.pad.rt, trigger(0.9));
+    }
+
+    #[test]
+    fn a_backward_spike_while_the_gearbox_drives_forward_never_puts_the_brake_on_rt() {
+        // Run 4: the matrix read -196 km/h while driving forward. In 3rd at 30% of top speed: the brake stays the
+        // game's brake (LT), from the gearbox estimate; the routing still says matrix (no source flip).
+        let mut c = car(3);
+        if let Some(c) = c.as_mut() {
+            c.speed_fraction = 0.3;
+        }
+        let d = tick(0.0, 0.9, GearMode::HPattern, GearCommand::Hold(3), c, Some((-196.0, -2000.0)));
+        assert_eq!((d.pad.lt, d.pad.rt, d.routing), (trigger(0.9), 0, Some(SpeedSource::Matrix)));
+        // Truly rolling back in 1st on a slope (the gearbox at idle): R11 still works.
+        let d = tick(0.0, 0.9, GearMode::HPattern, GearCommand::Hold(1), car(1), Some((-6.0, 0.0)));
+        assert_eq!((d.pad.lt, d.pad.rt), (0, trigger(0.9)));
+    }
+
+    #[test]
+    fn a_lost_car_is_stock_whatever_the_gear_and_the_speed() {
+        // No gearbox (lost, or not found yet): stock triggers in every gear, whatever the matrix reads.
+        for cmd in [GearCommand::Hold(-1), GearCommand::Hold(0), GearCommand::Hold(3), GearCommand::Sequential(0)] {
+            for matrix in [None, Some((-196.0, 0.0)), Some((0.0, 0.0)), Some((80.0, 0.0))] {
+                let mode =
+                    if matches!(cmd, GearCommand::Sequential(_)) { GearMode::Sequential } else { GearMode::HPattern };
+                let d = tick(0.3, 0.7, mode, cmd, None, matrix);
+                let stock = (trigger(0.7), trigger(0.3), None);
+                assert_eq!((d.pad.lt, d.pad.rt, d.routing), stock, "{cmd:?} {matrix:?}");
+                assert_eq!(d.finder_rt, 0.3, "the finder sees the throttle pedal");
+            }
+        }
+    }
+
+    #[test]
+    fn the_brake_at_a_stop_presses_the_handbrake_r13() {
+        // Any gear, measured stopped (at or under 2 km/h, where the brake lets go), brake pressed: RB, no trigger.
+        let stops = [(1, (0.0, 0.0)), (2, (1.4, -30.0)), (2, (1.8, 0.0)), (0, (-1.0, 0.0))];
+        for (gear, matrix) in stops.into_iter().chain([(-1, (0.5, 0.0)), (-1, (-2.0, 0.0))]) {
+            let d = tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(gear), car(gear), Some(matrix));
+            assert!(d.handbrake, "gear {gear} {matrix:?}");
+            assert_eq!((d.pad.lt, d.pad.rt, d.pad.buttons & XI_RB), (0, 0, XI_RB), "gear {gear}");
+            // A forward gear or neutral: the drive is cut too (the handbrake alone does not hold a car at idle).
+            assert_eq!(d.cut, gear >= 0, "gear {gear} {matrix:?}");
+        }
+        let d = tick(0.0, 0.8, GearMode::Sequential, GearCommand::Sequential(0), car(2), Some((0.0, 0.0)));
+        assert!(d.handbrake, "sequential too");
+        // Braking hard at 5 km/h (the prediction reads a stop, LT already let go): no handbrake yet; at 3.6 km/h
+        // (-100 km/h per s) neither. Nor in an impact (20 km/h, -2000 km/h per s).
+        for matrix in [(5.0, -100.0), (3.6, -100.0), (20.0, -2000.0)] {
+            let d = tick(0.0, 1.0, GearMode::HPattern, GearCommand::Hold(2), car(2), Some(matrix));
+            assert!(!d.handbrake && d.pad.buttons & XI_RB == 0, "{matrix:?}");
+        }
+        // The gearbox estimate (no trusted matrix; its creep reads 0): never.
+        let d = tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(2), car(2), None);
+        assert_eq!((d.routing, d.handbrake), (Some(SpeedSource::Gearbox), false));
+        // Slowing at 2.6 km/h (the prediction reads a stop, the brake let go on it): held on the second tick in a
+        // row only, then the drive cut too.
+        let i = input(0.0, 1.0);
+        let s = Settings::default();
+        let out = shifter(GearMode::HPattern, GearCommand::Hold(2));
+        let slowing = |last| {
+            drive_pad(&Driving {
+                input: &i,
+                s: &s,
+                out: &out,
+                command: GearCommand::Hold(2),
+                in_car: true,
+                car: car(2),
+                matrix: Some((2.6, -30.0)),
+                handbrake_held: last,
+                steer: None,
+                fake_real: None,
+            })
+        };
+        let first = slowing(pedals::HoldState::default());
+        assert_eq!((first.handbrake, first.cut, first.hold.armed), (false, false, true));
+        let second = slowing(first.hold);
+        assert_eq!((second.handbrake, second.cut), (true, true));
+        // Rolling, brake released, throttle pressed, automatic, no gearbox, on foot: no handbrake.
+        let off = [
+            tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(2), car(2), Some((2.1, 0.0))),
+            tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(2), car(2), Some((20.0, 0.0))),
+            tick(0.0, 0.0, GearMode::HPattern, GearCommand::Hold(2), car(2), Some((0.0, 0.0))),
+            tick(0.4, 0.8, GearMode::HPattern, GearCommand::Hold(1), car(1), Some((0.0, 0.0))),
+            tick(0.0, 0.8, GearMode::Automatic, GearCommand::Automatic, car(1), Some((0.0, 0.0))),
+            tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(1), None, Some((0.0, 0.0))),
+        ];
+        for (i, d) in off.iter().enumerate() {
+            assert!(!d.handbrake && d.pad.buttons & XI_RB == 0, "case {i}: {d:?}");
+            assert!(!d.cut, "case {i}: no hold, no cut");
+        }
+        let s = Settings::default();
+        let i = input(0.0, 0.8);
+        let out = shifter(GearMode::HPattern, GearCommand::Hold(1));
+        let on_foot = drive_pad(&Driving {
+            input: &i,
+            s: &s,
+            out: &out,
+            command: GearCommand::Hold(1),
+            in_car: false,
+            car: car(1),
+            matrix: Some((0.0, 0.0)),
+            handbrake_held: pedals::HoldState::default(),
+            steer: None,
+            fake_real: None,
+        });
+        assert!(!on_foot.handbrake && on_foot.pad.buttons & XI_RB == 0);
+        // Fake wheel: ORed with the passed-through pad (A kept, RB added).
+        let real = PadOut { buttons: XI_A, ..PadOut::default() };
+        let fake = drive_pad(&Driving {
+            input: &i,
+            s: &s,
+            out: &out,
+            command: GearCommand::Hold(1),
+            in_car: true,
+            car: car(1),
+            matrix: Some((0.0, 0.0)),
+            handbrake_held: pedals::HoldState::default(),
+            steer: None,
+            fake_real: Some(real),
+        });
+        assert_eq!(fake.pad.buttons, XI_A | XI_RB);
+        // A real RB pressed on the pad stays pressed without the brake.
+        let i = input(0.0, 0.0);
+        let fake = drive_pad(&Driving {
+            input: &i,
+            s: &s,
+            out: &out,
+            command: GearCommand::Hold(1),
+            in_car: true,
+            car: car(1),
+            matrix: Some((0.0, 0.0)),
+            handbrake_held: pedals::HoldState::default(),
+            steer: None,
+            fake_real: Some(PadOut { buttons: XI_RB, ..PadOut::default() }),
+        });
+        assert_eq!((fake.handbrake, fake.pad.buttons), (false, XI_RB));
+    }
+
+    #[test]
+    fn the_handbrake_holds_with_hysteresis_and_does_not_alternate() {
+        let s = Settings::default();
+        let i = input(0.0, 1.0);
+        let out = shifter(GearMode::HPattern, GearCommand::Hold(1));
+        let step = |v: f32, held: bool| {
+            drive_pad(&Driving {
+                input: &i,
+                s: &s,
+                out: &out,
+                command: GearCommand::Hold(1),
+                in_car: true,
+                car: car(1),
+                matrix: Some((v, 0.0)),
+                handbrake_held: pedals::HoldState { held, armed: false },
+                steer: None,
+                fake_real: None,
+            })
+            .handbrake
+        };
+        assert!(!step(2.5, false), "not engaged over 2 km/h (the brake brakes there)");
+        assert!(step(2.5, true), "held: stays under 3 km/h");
+        assert!(!step(3.1, true), "lets go over 3 km/h");
+        // Pushed around 2 km/h on a slope once held: no alternation (the brake would flip LT / RB each tick).
+        let mut held = false;
+        let mut flips = 0;
+        for v in [1.9, 1.2, 2.2, 1.8, 2.4, 2.0, 1.6, 2.3] {
+            let now = step(v, held);
+            flips += u32::from(now != held);
+            held = now;
+        }
+        assert_eq!((flips, held), (1, true));
+    }
+
+    #[test]
+    fn the_play_clock_counts_only_focused_play() {
+        let mut c = PlayClock::default();
+        assert_eq!(c.tick(true, 1000), 0);
+        assert_eq!(c.tick(true, 2000), 1000);
+        // Unfocused or paused for 10 s: not counted.
+        assert_eq!(c.tick(false, 2500), 1000);
+        assert_eq!(c.tick(false, 12000), 1000);
+        assert_eq!(c.tick(true, 12004), 1000);
+        assert_eq!(c.tick(true, 14004), 3000);
+        c.reset();
+        assert_eq!(c.tick(true, 15000), 0);
+    }
+
+    #[test]
+    fn the_routing_line_is_told_at_most_once_a_second() {
+        let mut t = Throttled::new(None, 1000);
+        assert_eq!(t.update(None, 0), None);
+        assert_eq!(t.update(Some(SpeedSource::Matrix), 10), Some(Some(SpeedSource::Matrix)));
+        // Flapping within the second: nothing; back to the told value: nothing.
+        assert_eq!(t.update(Some(SpeedSource::Gearbox), 20), None);
+        assert_eq!(t.update(Some(SpeedSource::Matrix), 30), None);
+        assert_eq!(t.update(Some(SpeedSource::Gearbox), 500), None);
+        // Still different after the second: told.
+        assert_eq!(t.update(Some(SpeedSource::Gearbox), 1010), Some(Some(SpeedSource::Gearbox)));
+        assert_eq!(t.update(Some(SpeedSource::Gearbox), 3000), None);
+    }
+
+    #[test]
+    fn the_vehicle_lock_steers_the_real_wheel_and_never_the_fake_one() {
+        let s = Settings::default();
+        let mut i = input(0.0, 0.0);
+        // 187.5 of 450 deg on a 25-deg, ratio-15 car (375 deg each side): half lock.
+        i.steer = 187.5 / 450.0;
+        let out = shifter(GearMode::HPattern, GearCommand::Hold(1));
+        let tick = |steer: Option<VehicleSteer>, fake_real: Option<PadOut>| {
+            drive_pad(&Driving {
+                input: &i,
+                s: &s,
+                out: &out,
+                command: GearCommand::Hold(1),
+                in_car: true,
+                car: car(1),
+                matrix: Some((0.0, 0.0)),
+                handbrake_held: pedals::HoldState::default(),
+                steer,
+                fake_real,
+            })
+            .pad
+            .lx
+        };
+        let v = Some(VehicleSteer { lock_deg: 25.0, ratio: 15.0 });
+        let half = 0.2 + 0.8 * 0.5;
+        assert!((f32::from(tick(v, None)) - half * 32767.0).abs() < 2.0, "real wheel: per-vehicle lock");
+        // Phase 1 (steer_lock_deg 225): 187.5 deg is well past half of it.
+        let phase1 = tick(None, None);
+        assert_ne!(phase1, tick(v, None));
+        // Fake wheel: the phase-1 mapping of its stick, whatever the lock.
+        let real = PadOut { lx: -1234, ..PadOut::default() };
+        assert_eq!(tick(v, Some(real)), phase1);
+        assert_eq!(tick(None, Some(real)), phase1);
+    }
+
+    #[test]
+    fn the_lock_is_told_once_per_reading_and_degrees_once_ever() {
+        let mut n = LockNews::default();
+        let v = VehicleSteer { lock_deg: 40.0, ratio: 15.0 };
+        assert!(n.update(None, 900.0).is_empty());
+        let l = n.update(Some((0.6981, v, LockUnit::Radians)), 900.0);
+        assert_eq!(l.len(), 1);
+        assert!(l[0].contains("40.0 deg") && l[0].contains("+-450 wheel deg"), "{l:?}");
+        assert!(n.update(Some((0.6981, v, LockUnit::Radians)), 900.0).is_empty(), "unchanged: quiet");
+        let l = n.update(Some((35.0, VehicleSteer { lock_deg: 35.0, ratio: 15.0 }, LockUnit::Degrees)), 900.0);
+        assert_eq!(l.len(), 2, "{l:?}");
+        assert!(l[0].contains("degrees"));
+        // Out of the car, back in another car read in degrees: the lock again, the unit not.
+        assert!(n.update(None, 900.0).is_empty());
+        let l = n.update(Some((30.0, VehicleSteer { lock_deg: 30.0, ratio: 15.0 }, LockUnit::Degrees)), 900.0);
+        assert_eq!(l.len(), 1, "{l:?}");
+    }
+
+    #[test]
+    fn heavy_vehicles_use_the_heavy_ratio_once_their_mass_is_read() {
+        let s = Settings::default();
+        let ratio = |mass: Option<f32>| vehicle_mapping(Some(0.6981), true, mass, &s).map(|(_, v, _)| v.ratio);
+        assert_eq!(ratio(None), Some(15.0), "mass unknown: steer_ratio, as before");
+        assert_eq!(ratio(Some(1580.0)), Some(15.0), "city car");
+        assert_eq!(ratio(Some(2205.0)), Some(15.0), "sports sedan");
+        assert_eq!(ratio(Some(3500.0)), Some(22.0), "from heavy_kg");
+        assert_eq!(ratio(Some(10_000.0)), Some(22.0), "bus");
+        assert_eq!(vehicle_mapping(None, false, Some(10_000.0), &s), None, "no linked car: the phase-1 mapping");
+        let m = vehicle_mapping(Some(0.6981), true, Some(10_000.0), &s);
+        assert!(m.is_some_and(|(r, v, u)| r == 0.6981 && (v.lock_deg - 40.0).abs() < 0.01 && u == LockUnit::Radians));
+        let mut off = s.clone();
+        off.steer_ratio = 0.0;
+        assert_eq!(vehicle_mapping(Some(0.6981), true, Some(10_000.0), &off), None, "per-vehicle lock off");
+    }
+
+    #[test]
+    fn a_linked_car_without_a_valid_lock_uses_the_default_lock() {
+        let s = Settings::default();
+        let d = |raw: Option<f32>| vehicle_mapping(raw, true, None, &s).map(|(_, v, u)| (v.lock_deg, u));
+        assert_eq!(d(None), Some((40.0, LockUnit::Default)), "unreadable");
+        assert_eq!(d(Some(7.0)), Some((40.0, LockUnit::Default)), "out of range");
+        let mut off = s.clone();
+        off.steer_ratio = 0.0;
+        assert_eq!(vehicle_mapping(None, true, None, &off), None, "per-vehicle lock off: phase 1");
+        assert_eq!(vehicle_mapping(None, false, None, &s), None, "no linked car: phase 1");
+    }
+
+    #[test]
+    fn the_weight_is_told_once_per_mass() {
+        let s = Settings::default();
+        let mut n = WeightNews::default();
+        assert_eq!(n.update(None, &s), None, "not read: weight 1.0, nothing to tell");
+        let l = n.update(Some(10_000.0), &s);
+        assert!(l.as_deref().is_some_and(|l| l.contains("10000 kg") && l.contains("x2.00")), "{l:?}");
+        assert_eq!(n.update(Some(10_000.0), &s), None, "unchanged: quiet");
+        let mut off = s.clone();
+        off.weight_by_mass = false;
+        let l = n.update(Some(10_000.0), &off);
+        assert!(l.as_deref().is_some_and(|l| l.contains("x1.00")), "setting changed: told again {l:?}");
+        assert_eq!(n.update(None, &s), None);
+        assert!(n.update(Some(1580.0), &s).is_some_and(|l| l.contains("x1.06")), "next vehicle");
+    }
+
+    #[test]
+    fn sequential_routes_by_the_held_gear() {
+        // Shifted down to R: the game still shows 1, the throttle already backs up.
+        let mut c = car(1);
+        if let Some(c) = c.as_mut() {
+            c.seq_held = Some(-1);
+        }
+        let d = tick(0.5, 0.0, GearMode::Sequential, GearCommand::Sequential(0), c, Some((0.0, 0.0)));
+        assert_eq!((d.pad.lt, d.pad.rt, d.gear), (trigger(0.5), 0, Some(-1)));
+    }
+
+    #[test]
+    fn fake_wheel_passes_the_real_pad_through_with_routed_triggers() {
+        let s = Settings::default();
+        let i = input(0.6, 0.0);
+        let out = shifter(GearMode::HPattern, GearCommand::Hold(-1));
+        let real = PadOut { buttons: XI_A | XI_LB, lt: 0, rt: 153, lx: 0, ly: -9000, rx: 400, ry: 32767 };
+        let d = drive_pad(&Driving {
+            input: &i,
+            s: &s,
+            out: &out,
+            command: GearCommand::Hold(-1),
+            in_car: true,
+            car: car(1),
+            matrix: Some((0.0, 0.0)),
+            handbrake_held: pedals::HoldState::default(),
+            steer: None,
+            fake_real: Some(real),
+        });
+        // Routed (reverse: the throttle on LT), then passed through: LB cleared, the other sticks kept.
+        assert_eq!((d.pad.lt, d.pad.rt), (trigger(0.6), 0));
+        assert_eq!((d.pad.buttons, d.pad.ly, d.pad.rx, d.pad.ry), (XI_A, -9000, 400, 32767));
+    }
+}

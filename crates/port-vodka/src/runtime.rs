@@ -1,0 +1,721 @@
+//! The 250 Hz loop wiring the wheel (or the fake wheel), the shifter, the gearbox hook, the virtual pad and
+//! the force feedback. Runs on its own thread; the DirectInput `Wheel` is created and used only here.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use game_gta6_xbox_1021 as game;
+use wheel_core::dinput::{Wheel, HWND as DiHwnd};
+use wheel_core::pedals::{self, MatrixTrust};
+use wheel_core::settings::{InputPath, Settings, Watcher};
+use wheel_core::shaping::{self, to_input};
+use wheel_core::shifter::Shifter;
+use wheel_core::types::{GearCommand, GearMode, PadOut, ShifterOut};
+use wheel_core::impact::Jolt;
+use wheel_core::{ffb, log};
+use windows_sys::Win32::Foundation::HWND;
+
+use crate::autotest::{self, AfterPilot, Pilot, Watch};
+use crate::drive::{self, PlayClock, SpeedSource, Throttled};
+use crate::fakewheel::{self, FakeWheel};
+use crate::sdl_hook::{Health, HealthNews};
+use crate::xinput_hook::{CallNews, CallWatch};
+use crate::{probe, sdl_hook, window, xinput_hook};
+
+const TICK: Duration = Duration::from_millis(4);
+const HOOK_CHECK: Duration = Duration::from_secs(2);
+const WINDOW_SEARCH: Duration = Duration::from_secs(1);
+/// How often the finder says why no gearbox is acquired yet while driving.
+const FINDER_LOG: Duration = Duration::from_secs(3);
+/// How long a refused gear change keeps shaking the wheel.
+const REFUSED_SHAKE: Duration = Duration::from_millis(150);
+/// How long the wheel's SDL gamepad may stay presented without VODKA opening it before the log says so.
+const NEVER_OPENED: Duration = Duration::from_secs(3);
+/// The pad slot the fake wheel reads (and hides from the game while driving).
+const FAKE_SLOT: u32 = 0;
+/// A jolt seen later than this (ms) after the game crate found it is not played (it would come after the hit).
+const JOLT_FRESH_MS: u64 = 100;
+/// The matrix trust check is paused in the game's slow motion and this long (ms) after it.
+const TRUST_PAUSE_MS: u64 = 1000;
+/// A real wheel counts as read (for the impact poll) this long after its last good read.
+const WHEEL_READ_HOLD: Duration = Duration::from_secs(2);
+
+/// The game window, looked for at most once a second while missing.
+struct GameWindow {
+    hwnd: Option<HWND>,
+    next_search: Instant,
+}
+
+impl GameWindow {
+    fn get(&mut self) -> Option<HWND> {
+        if let Some(h) = self.hwnd {
+            if window::exists(h) {
+                return Some(h);
+            }
+            self.hwnd = None;
+            log::line("game window gone");
+        }
+        let now = Instant::now();
+        if now >= self.next_search {
+            self.next_search = now + WINDOW_SEARCH;
+            self.hwnd = window::game_window();
+            if let Some(h) = self.hwnd {
+                log::line(format!("game window found ({:#x})", h as usize));
+            }
+        }
+        self.hwnd
+    }
+}
+
+/// The settings the wheel code runs with: the user's, or the fake wheel's overlay on them.
+fn active(s: &Settings) -> Settings {
+    if s.fake_wheel {
+        fakewheel::settings(s)
+    } else {
+        s.clone()
+    }
+}
+
+fn log_mode(s: &Settings) {
+    if s.fake_wheel {
+        log::line(format!(
+            "mode: fake wheel (pad slot {FAKE_SLOT} + keyboard; the pad is hidden from the game only while driving)"
+        ));
+    } else {
+        log::line("mode: DirectInput wheel");
+    }
+}
+
+fn log_autotest(s: &Settings) {
+    if s.autotest {
+        log::line(format!(
+            "autotest = 1: the test pilot starts on key {:#04x} (autotest_key), stopped in a car on a straight empty road",
+            s.autotest_key
+        ));
+    }
+}
+
+/// The discovery build (`research`): passed to the game crate, said when on.
+fn apply_research(s: &Settings) {
+    game::set_research(s.research);
+    if s.research {
+        log::line(
+            "research = 1: discovery logging on (vehicle entry dump and mass scan, steering every 250 ms while driving a \
+             linked car; reads only)",
+        );
+    }
+}
+
+/// `speed_steer_reduction = 0`: accepted but not active in this build (a player-only hook is needed; the global
+/// patch is never applied, it would change every car).
+fn log_speed_reduction(s: &Settings) {
+    if !s.speed_steer_reduction {
+        log::line(
+            "speed_steer_reduction = 0: not active yet in this build (needs a player-only hook); the game's own \
+             speed-sensitive steering reduction stays",
+        );
+    }
+}
+
+/// `input_path = xinput` (phase 1): VODKA reads host pads through `SDL3.dll` when it loads (from the folder
+/// `LARP_SDL_PATH` names, else beside `vodka.exe`) and only falls back to XInput when it does not. Point
+/// `LARP_SDL_PATH` at an empty folder of ours so SDL3 fails to load and VODKA uses XInput, the import we hook.
+fn force_xinput(dir: &Path) {
+    let old = std::env::var_os("LARP_SDL_PATH").filter(|v| !v.is_empty());
+    let folder = dir.join("gta6_wheel_nosdl");
+    if let Err(e) = std::fs::create_dir_all(&folder) {
+        // No folder, no SDL3.dll in it either: the override still works.
+        log::line(format!("input: cannot create {} ({e})", folder.display()));
+    }
+    if let Some(old) = &old {
+        log::line(format!("input: LARP_SDL_PATH was {}, overridden (input_path = xinput)", old.to_string_lossy()));
+    }
+    std::env::set_var("LARP_SDL_PATH", &folder);
+    log::line(format!(
+        "input: input_path = xinput: VODKA pads forced onto XInput (LARP_SDL_PATH -> {}). PlayStation pads still work \
+         in VODKA's default PlayStation mode (its own HID reader reads them, not SDL); lost while this mod runs: pads \
+         only SDL3 sees (Switch Pro, generic DirectInput pads) and the launcher's \"SDL\" PlayStation input",
+        folder.display()
+    ));
+}
+
+/// The input path chosen at start, said in the log with VODKA's PlayStation settings that matter to the wheel.
+fn log_input_path(user: &Settings) {
+    if user.keep_sdl {
+        log::line("input: keep_sdl is deprecated (keep_sdl = 1 is input_path = auto); use input_path");
+    }
+    match user.input_path {
+        InputPath::Auto => log::line(
+            "input: input_path = auto: VODKA keeps SDL3; the wheel is an SDL gamepad while you drive (real pads' left \
+             stick X and triggers muted then), the XInput hooks take over if VODKA uses XInput",
+        ),
+        InputPath::Sdl => log::line("input: input_path = sdl: the SDL3 wrapper only (no XInput hooks)"),
+        InputPath::Xinput => {}
+    }
+    let dualsense = std::env::var("LARP_DUALSENSE").ok();
+    if sdl_hook::dualsense_native(dualsense.as_deref()) {
+        log::line(
+            "input: WARNING: LARP_DUALSENSE=native (launcher: PlayStation input \"Native\"): while a DualSense / \
+             DualShock 4 is connected, VODKA drops every other pad, the wheel included. Set the launcher's PlayStation \
+             input to Auto to drive with the wheel",
+        );
+    }
+}
+
+/// Once, the first time the wheel drives: a PlayStation pad left to VODKA's own HID reader cannot be masked.
+fn note_sony_pad() {
+    let dualsense = std::env::var("LARP_DUALSENSE").ok();
+    let ds_sdl = std::env::var("LARP_DS_SDL").ok();
+    if sdl_hook::ps_pads_to_hid(dualsense.as_deref(), ds_sdl.as_deref()) && sdl_hook::sony_pad_connected() {
+        log::line(
+            "input: note: a PlayStation pad is connected; VODKA reads it with its own HID reader, which the mod cannot \
+             mask: its left stick and triggers still reach the game while you drive (they would fight the wheel), \
+             leave them alone",
+        );
+    }
+}
+
+/// The SDL wrapper's state, told when it says something new.
+fn log_health(news: HealthNews, path: InputPath) {
+    let loaded = if sdl_hook::sdl3_loaded() { "SDL3.dll loaded" } else { "SDL3.dll not loaded" };
+    match news {
+        HealthNews::Sdl(n) => {
+            let ev = sdl_hook::events();
+            let listed = if ev & sdl_hook::EV_NO_ALLOC != 0 {
+                " — the wheel cannot be listed (SDL_malloc missing or failed)"
+            } else if ev & sdl_hook::EV_COLLISION != 0 {
+                " — SDL uses our gamepad id itself: the wheel is not listed"
+            } else {
+                ""
+            };
+            log::line(format!(
+                "sdl: VODKA reads pads through our SDL3 wrapper ({n} SDL_GetGamepads calls so far); {}{listed}",
+                sdl_hook::bound_summary()
+            ));
+        }
+        HealthNews::XinputOnly => log::line(format!(
+            "sdl: nothing through the SDL3 wrapper after 10 s of VODKA polling XInput ({loaded}; {}): VODKA is on \
+             XInput, the XInput hooks carry the wheel",
+            sdl_hook::bound_summary()
+        )),
+        HealthNews::TooLate => log::line(format!(
+            "sdl: nothing through the SDL3 wrapper and no XInput call after 30 s ({loaded}; {}): the SDL wrapper was \
+             installed too late (VODKA bound SDL3 before our hook); set input_path = xinput",
+            sdl_hook::bound_summary()
+        )),
+        HealthNews::NoSdl => log::line(format!(
+            "sdl: input_path = {}: nothing through the SDL3 wrapper after 30 s ({loaded}; {}). If VODKA binds SDL3 \
+             another way now, set input_path = xinput",
+            if path == InputPath::Sdl { "sdl" } else { "auto" },
+            sdl_hook::bound_summary()
+        )),
+    }
+}
+
+/// The SDL wrapper's events worth one line each (runtime thread).
+fn log_sdl_events(ev: u32, told: &mut u32) {
+    let new = ev & !*told;
+    *told |= ev;
+    if new & sdl_hook::EV_OPENED != 0 {
+        log::line("sdl: VODKA opened the wheel's SDL gamepad (\"gta6_wheel virtual wheel\")");
+    }
+    if new & sdl_hook::EV_TABLE_FULL != 0 {
+        log::line("sdl: more real pads open than tracked: the extra ones' rumble and raw values are not kept");
+    }
+    if new & sdl_hook::EV_SONY_SDL != 0 {
+        log::line("sdl: a PlayStation pad is read through SDL3 (launcher PlayStation input \"SDL\"): masked like the others");
+    }
+}
+
+/// Runs forever. `dir` is the DLL's folder (ini and log live there).
+pub fn run(dir: &Path) {
+    log::init(&dir.join("gta6_wheel.log"));
+    log::line(format!("gta6_wheel {} started from {}", env!("CARGO_PKG_VERSION"), dir.display()));
+    let (mut watcher, mut user) = Watcher::new(dir.join("gta6_wheel.ini"));
+    // First, before VODKA starts its input hub (at the title's GameInputCreate, seconds later): it binds SDL3 then.
+    // Read at start only.
+    let path = user.input_path;
+    log_input_path(&user);
+    if path == InputPath::Xinput {
+        force_xinput(dir);
+    }
+    let sdl_on = path != InputPath::Xinput
+        && match sdl_hook::install() {
+            Ok(line) => {
+                log::line(line);
+                true
+            }
+            Err(e) => {
+                log::line(format!("sdl: not hooked: {e} (the wheel reaches the game only if VODKA uses XInput)"));
+                false
+            }
+        };
+    if user.probe_env {
+        let path = dir.join("gta6_wheel_probe.log");
+        log::line(format!("probe_env = 1: environment probe logging to {}", path.display()));
+        if let Err(e) = std::thread::Builder::new().name("gta6_wheel probe".into()).spawn(move || probe::run(&path)) {
+            log::line(format!("probe thread not started: {e}"));
+        }
+    }
+    let installer = std::thread::Builder::new().name("gta6_wheel gearbox".into()).spawn(|| {
+        // SAFETY: called once, from this dedicated thread, as `install` requires.
+        let _ = unsafe { game::install() };
+    });
+    if let Err(e) = installer {
+        log::line(format!("gearbox install thread not started: {e}"));
+    }
+    xinput_hook::reserve_slot(user.fake_wheel.then_some(FAKE_SLOT));
+    let hooked = path != InputPath::Sdl
+        && match xinput_hook::install() {
+            Ok(()) => true,
+            Err(e) => {
+                log::line(format!("xinput not hooked: {e} (the wheel cannot reach the game as an XInput pad)"));
+                false
+            }
+        };
+
+    log_mode(&user);
+    log_autotest(&user);
+    apply_research(&user);
+    log_speed_reduction(&user);
+    let mut s = active(&user);
+    let mut shifter = Shifter::new(s.default_mode);
+    let mut wheel = Wheel::new();
+    let mut fake = FakeWheel::new();
+    let mut win = GameWindow { hwnd: None, next_search: Instant::now() };
+    let mut was_focused = false;
+    let mut was_in_car = false;
+    let mut was_seat = None;
+    let mut had_input = false;
+    // At most one line a second (run 5: the source flapped many times a second).
+    let mut routing_news: Throttled<Option<SpeedSource>> = Throttled::new(None, 1000);
+    let mut trust = MatrixTrust::default();
+    // Driving this vehicle, focused and in play, with no gearbox found: for the finder's "electric car" verdict.
+    let mut play = PlayClock::default();
+    let started = Instant::now();
+    let mut refused_until: Option<Instant> = None;
+    let mut next_check = Instant::now() + HOOK_CHECK;
+    let mut next_finder_log = Instant::now() + FINDER_LOG;
+    let mut calls = CallWatch::default();
+    let mut pilot = Pilot::default();
+    let mut watch = Watch::default();
+    // R13 told for this vehicle.
+    let mut told_handbrake = false;
+    // R13: its state last tick (hysteresis, two ticks of predicted stop).
+    let mut handbrake_held = pedals::HoldState::default();
+    // After the test pilot: its neutral kept until the driver's first input.
+    let mut after_pilot = AfterPilot::default();
+    // The vehicle's steering lock, told once per reading.
+    let mut lock_news = drive::LockNews::default();
+    let mut weight_news = drive::WeightNews::default();
+    // The SDL wrapper: whether VODKA reads through it, its events told, the wheel presented, the Sony note.
+    let mut health = Health::default();
+    let mut sdl_told = 0u32;
+    let mut was_presented = false;
+    // Since when the wheel is presented and not yet opened by VODKA; the "never opened" line told.
+    let mut presented_since: Option<Instant> = None;
+    let mut never_open_told = false;
+    let mut sony_noted = false;
+    // Directional impacts: the last jolt's sequence number seen, and the jolt being played (since when).
+    let mut jolt_seq = 0u64;
+    // The jolt being played: the jolt, from when, and its number (to stop it if the game crate retracts it).
+    let mut jolt: Option<(Jolt, Instant, u64)> = None;
+    // When a wheel was last read (the real-wheel impact poll holds 2 s across a failed read).
+    let mut wheel_read_at: Option<Instant> = None;
+    let mut next_tick = Instant::now();
+
+    loop {
+        if let Some(n) = watcher.poll() {
+            if n.fake_wheel != user.fake_wheel {
+                log_mode(&n);
+                xinput_hook::reserve_slot(n.fake_wheel.then_some(FAKE_SLOT));
+                if n.fake_wheel {
+                    wheel.release();
+                } else {
+                    xinput_hook::hide_slot(None);
+                }
+            }
+            if n.default_mode != user.default_mode {
+                shifter = Shifter::new(n.default_mode);
+                log::line(format!("gear mode: {:?} (default_mode changed)", n.default_mode));
+            }
+            if n.autotest != user.autotest || n.autotest_key != user.autotest_key {
+                log_autotest(&n);
+            }
+            if n.research != user.research {
+                apply_research(&n);
+                if !n.research {
+                    log::line("research = 0: discovery logging off");
+                }
+            }
+            if n.speed_steer_reduction != user.speed_steer_reduction {
+                if n.speed_steer_reduction {
+                    log::line("speed_steer_reduction = 1: the game's speed-sensitive steering reduction stays (stock)");
+                } else {
+                    log_speed_reduction(&n);
+                }
+            }
+            user = n;
+            s = active(&user);
+        }
+
+        let hwnd = win.get();
+        let focused = hwnd.is_some_and(window::focused);
+        if focused != was_focused {
+            was_focused = focused;
+            log::line(if focused { "game window focused" } else { "game window not focused" });
+        }
+
+        // The player's seat (memory reads, published by the game crate's poller): the wheel drives only while the
+        // player is the seated driver of a car or a quad, gearbox found or not (electric cars too).
+        let seat = game::player_vehicle();
+        let seat_key = seat.map(|v| (v.ptr, v.kind, v.driver));
+        if seat_key != was_seat {
+            was_seat = seat_key;
+            // Another vehicle (or none): its matrix speed is trusted until the gearbox disagrees.
+            trust.reset();
+            told_handbrake = false;
+            handbrake_held = pedals::HoldState::default();
+            after_pilot.clear();
+            play.reset();
+            match seat {
+                Some(v) => log::line(format!(
+                    "player in vehicle: {:?} ({})",
+                    v.kind,
+                    if v.driver { "driver" } else { "passenger" }
+                )),
+                None => log::line("player on foot"),
+            }
+        }
+        let in_car = seat.is_some_and(|v| v.wheel());
+        if in_car != was_in_car {
+            was_in_car = in_car;
+            log::line(if in_car { "wheel active (driving)" } else { "wheel idle (not driving a car)" });
+        }
+        fake.set_in_car(in_car);
+
+        if sdl_on {
+            let xi = if hooked { xinput_hook::get_calls() } else { 0 };
+            if let Some(news) = health.update(sdl_hook::calls(), xi, Instant::now(), focused, hooked) {
+                log_health(news, path);
+            }
+            log_sdl_events(sdl_hook::events(), &mut sdl_told);
+        }
+        // VODKA reads pads through the SDL wrapper now (else through XInput, or not yet).
+        let sdl_live = sdl_on && health.live();
+
+        let raw = if user.fake_wheel {
+            // On the SDL path the real pad is the first SDL pad (raw, before masking); else XInput slot 0.
+            let sdl_pad = if sdl_live { sdl_hook::real_pad() } else { None };
+            Some(match sdl_pad {
+                Some(p) => fake.read_pad(p, focused, user.fake_mode_key),
+                None => fake.read(FAKE_SLOT, focused, user.fake_mode_key),
+            })
+        } else {
+            wheel.poll(&user, hwnd.map(DiHwnd), focused)
+        };
+        if raw.is_some() != had_input {
+            had_input = raw.is_some();
+            log::line(if had_input { "wheel input: on" } else { "wheel input: off (no wheel or not focused)" });
+        }
+
+        // The acquired gearbox's state (only while driving that car).
+        let car = game::player_car();
+        let play_ms = play.tick(
+            in_car && car.is_none() && focused && game::game_in_play(),
+            started.elapsed().as_millis() as u64,
+        );
+        // Driving with no gearbox acquired yet: why, every 3 s (stops once acquired).
+        if in_car && car.is_none() {
+            let now = Instant::now();
+            if now >= next_finder_log {
+                next_finder_log = now + FINDER_LOG;
+                if let Some(line) = game::finder_diagnostic(play_ms) {
+                    log::line(line);
+                }
+            }
+        } else {
+            next_finder_log = Instant::now() + FINDER_LOG;
+        }
+
+        let user_input = raw.map(|r| to_input(&r, &s));
+        // The vehicle's steering lock (real wheel only; read by the game crate's poller): None keeps the phase-1
+        // mapping (steer_lock_deg), but only without a linked car or with steer_ratio = 0: in a linked car with no valid
+        // lock, steer_lock_default_deg applies.
+        let raw_lock = if in_car && !user.fake_wheel { game::player_steer_lock() } else { None };
+        // Its mass (real wheel only, in the sanity range): None keeps steer_ratio and an FFB weight of 1.0.
+        let mass = if in_car && !user.fake_wheel { game::player_mass() } else { None };
+        let linked = in_car && !user.fake_wheel && game::player_linked();
+        let vehicle_steer = drive::vehicle_mapping(raw_lock, linked, mass, &s);
+        for l in lock_news.update(vehicle_steer, s.wheel_range_deg) {
+            log::line(l);
+        }
+        if let Some(l) = weight_news.update(mass, &s) {
+            log::line(l);
+        }
+        let steer = vehicle_steer.map(|(_, v, _)| v);
+        let motion = game::vehicle_motion();
+
+        // The test pilot (autotest = 1): while its test runs it drives in place of the driver, through the same
+        // routing below; any real input stops it (then the driver's input is used again on the next tick).
+        let pilot_controls = if user.autotest || pilot.active() {
+            let sample = autotest::Sample {
+                now_ms: started.elapsed().as_millis() as u64,
+                speed_kmh: motion.map(|m| m.0),
+                // As last judged (updated below each tick): the pilot never measures with a distrusted matrix.
+                trusted: motion.is_some() && trust.trusted(),
+                gear: car.map(|c| c.gear),
+                rpm: car.map_or(0.0, |c| c.rpm),
+                identity: game::gearbox_identity(),
+                waiting: game::gearbox_waiting(),
+                forward_gears: game::forward_gears(),
+                vehicle: seat.filter(|v| v.driver).map(|v| v.ptr),
+                focused,
+            };
+            let cfg = autotest::Config { enabled: user.autotest, key: user.autotest_key, fake_wheel: user.fake_wheel };
+            let out = autotest::update(&mut pilot, &mut watch, &autotest::RealInputs, cfg, &sample, seat, user_input);
+            for l in out.lines {
+                log::line(l);
+            }
+            if out.ended {
+                after_pilot.start();
+            }
+            if out.ended && user.fake_wheel {
+                // The keys as they are now (no gear key held: the H-gate in neutral, as the pilot left the car), not a
+                // gear latched before the test, nor the game's automatic (run 7b: R shown 12 ms after the pilot let go).
+                fake.release_latch();
+            }
+            out.controls
+        } else {
+            None
+        };
+
+        let pad = match user_input {
+            Some(user_in) => {
+                let mut out = shifter.update(&user_in, &s);
+                if out.mode_changed {
+                    log::line(format!("gear mode: {:?}", out.mode));
+                }
+                let (input, command) = match pilot_controls {
+                    Some(c) => {
+                        // The pilot's H-pattern command and pedals, steering centred, no clutch, no buttons.
+                        out = ShifterOut {
+                            command: c.command,
+                            clutch_disengaged: false,
+                            mode: GearMode::HPattern,
+                            consumed: 0,
+                            mode_changed: false,
+                        };
+                        (c.input(), c.command)
+                    }
+                    None => {
+                        let driver = if user.fake_wheel { fake.gear_command(out.command) } else { out.command };
+                        let kept = after_pilot.active();
+                        let command = after_pilot.command(&user_in, driver);
+                        if kept && !after_pilot.active() {
+                            log::line("autotest: your input: the pilot's neutral is released");
+                        }
+                        (user_in, command)
+                    }
+                };
+                // The vehicle's own speed, unless the gearbox clearly disagrees (then the gearbox estimate).
+                if let Some(c) = car {
+                    let now_ms = started.elapsed().as_millis() as u64;
+                    let matrix_kmh = motion.map(|m| m.0);
+                    // In the game's slow motion and 1 s after it, the check is paused (run 13: the crash camera
+                    // spun the car, -40 km/h against 81% in 5th, and the matrix was dropped for the vehicle).
+                    if game::slow_motion_within(TRUST_PAUSE_MS) {
+                        if trust.pause(now_ms) {
+                            log::line(
+                                "speed: the vehicle's matrix trusted again (its distrust came with a slow motion)",
+                            );
+                        }
+                    } else if trust.update(matrix_kmh, c.gear, c.speed_fraction, c.idle_fraction, now_ms) == Some(false) {
+                        log::line(format!(
+                            "speed: the vehicle's matrix reads {:.1} km/h while the gearbox says {:.0}% of top speed \
+                             in gear {} for over 1 s: not trusted in this vehicle, the pedals use the gearbox estimate",
+                            matrix_kmh.unwrap_or(0.0),
+                            c.speed_fraction * 100.0,
+                            c.gear
+                        ));
+                    }
+                }
+                let matrix = motion.filter(|_| trust.trusted());
+                let d = drive::drive_pad(&drive::Driving {
+                    input: &input,
+                    s: &s,
+                    out: &out,
+                    command,
+                    in_car,
+                    car,
+                    matrix,
+                    // The pilot passes no real pad through (it is untouched anyway, or the test stops).
+                    handbrake_held,
+                    steer,
+                    fake_real: user
+                        .fake_wheel
+                        .then(|| if pilot_controls.is_some() { PadOut::default() } else { fake.real() }),
+                });
+                if let Some(routing) = routing_news.update(d.routing, started.elapsed().as_millis() as u64) {
+                    log::line(match routing {
+                        Some(SpeedSource::Matrix) => {
+                            "pedals: routed by gear (reverse: throttle = LT; brake only while rolling), speed from \
+                             the vehicle's matrix"
+                        }
+                        Some(SpeedSource::Gearbox) => {
+                            "pedals: routed by gear (reverse: throttle = LT; brake only while rolling), speed from \
+                             the gearbox estimate (no direction: reverse counts as backward)"
+                        }
+                        None => "pedals: stock (brake = LT, throttle = RT)",
+                    });
+                }
+                handbrake_held = d.hold;
+                if d.handbrake && !told_handbrake {
+                    told_handbrake = true;
+                    log::line("pedals: holding with the handbrake at a stop (R13; in a forward gear or neutral the drive is cut too)");
+                }
+                if let Some(l) = pilot.stop_trace(started.elapsed().as_millis() as u64, d.handbrake, d.cut, matrix.map(|m| m.0)) {
+                    log::line(l);
+                }
+                // R13 in a forward gear or neutral cuts the drive as the clutch does (the engaged gear kept).
+                let clutch = out.clutch_disengaged || d.cut;
+                game::set_driver(d.game_lt, d.finder_rt, command, clutch, matrix.map(|m| m.0));
+                d.pad
+            }
+            None => {
+                handbrake_held = pedals::HoldState::default();
+                game::set_driver(0.0, 0.0, GearCommand::Automatic, false, None);
+                PadOut::default()
+            }
+        };
+        if hooked {
+            xinput_hook::hide_slot((user.fake_wheel && in_car).then_some(FAKE_SLOT));
+            xinput_hook::set_virtual(Some(pad));
+        }
+        if sdl_on {
+            // The SDL gamepad exists only while the wheel (or the fake wheel) drives a car; the real pads' LX and
+            // triggers (LB too in fake mode, its clutch; LY too with a real wheel, as VODKA takes the whole stick
+            // pushed furthest) are muted only then, and only once VODKA has our pad open. Otherwise untouched.
+            let presented = in_car && user_input.is_some();
+            sdl_hook::set_virtual(presented.then_some(pad));
+            sdl_hook::set_mask(presented, presented && user.fake_wheel, presented && !user.fake_wheel);
+            if presented != was_presented {
+                was_presented = presented;
+                presented_since = presented.then(Instant::now);
+                if sdl_live {
+                    log::line(if presented {
+                        "sdl: wheel presented as an SDL gamepad; real pads muted once VODKA opens it"
+                    } else {
+                        "sdl: wheel's SDL gamepad removed; real pads untouched"
+                    });
+                }
+            }
+            if let Some(since) = presented_since {
+                if sdl_hook::virtual_open() {
+                    presented_since = None;
+                } else if sdl_live && !never_open_told && since.elapsed() >= NEVER_OPENED {
+                    never_open_told = true;
+                    presented_since = None;
+                    log::line(format!(
+                        "sdl: the wheel's SDL gamepad was presented 3 s ago but VODKA has not opened it (its 4 pad slots \
+                         full, or not listed: {}); real pads are not muted, the wheel does not reach the game",
+                        sdl_hook::bound_summary()
+                    ));
+                }
+            }
+        }
+        if in_car && user_input.is_some() && !sony_noted {
+            sony_noted = true;
+            note_sony_pad();
+        }
+
+        // Directional impacts: the speed thread polls the matrix finely while driving, felt with a real wheel and
+        // force feedback on; in fake-wheel mode only detected and logged ("impact:" lines), to check false positives
+        // with a pad. impacts = 0 leaves it exactly as before.
+        // A real wheel read this tick (`had_input` is `raw.is_some()` for this tick), held 2 s: one failed read must
+        // not turn the 4 ms matrix poll off and on.
+        let tick = Instant::now();
+        if had_input {
+            wheel_read_at = Some(tick);
+        }
+        let wheel_read = wheel_read_at.is_some_and(|t| tick.saturating_duration_since(t) < WHEEL_READ_HOLD);
+        let impacts_on = !user.fake_wheel && wheel_read && s.ffb && s.impacts && in_car;
+        let impacts_detect = impacts_on || (user.fake_wheel && s.impacts && in_car);
+        game::set_impacts(impacts_detect, s.impact_threshold_g, s.impact_threshold_long_g);
+        if !user.fake_wheel {
+            let now = Instant::now();
+            // A new jolt (each one once, only if fresh): played from when the game crate saw it.
+            if let Some((seq, j, age_ms)) = game::latest_jolt() {
+                if seq != jolt_seq {
+                    jolt_seq = seq;
+                    if impacts_on && age_ms <= JOLT_FRESH_MS {
+                        jolt = Some((j, now.checked_sub(Duration::from_millis(age_ms)).unwrap_or(now), seq));
+                    }
+                }
+            }
+            // A jolt the game crate retracted (a slow motion began right after it: the slowdown, not a hit): stopped.
+            if !impacts_on || jolt.is_some_and(|(_, _, n)| game::retracted_jolt() == n) {
+                jolt = None;
+            }
+            // Driving with no gearbox state (electric car, gearbox not acquired yet): the spring and damper as at
+            // a standstill, so the wheel is not dead.
+            let mut car_ffb = if in_car { Some(car.unwrap_or_default()) } else { None };
+            if let Some(c) = car_ffb.as_mut() {
+                if c.refused {
+                    refused_until = Some(now + REFUSED_SHAKE);
+                }
+                c.refused = refused_until.is_some_and(|t| now < t);
+                // The end stop past the game's full lock (the driver's own wheel angle).
+                c.past_lock_deg = match (steer, user_input) {
+                    (Some(v), Some(i)) => shaping::past_lock_deg(shaping::wheel_deg(&i, &s), v, s.wheel_range_deg),
+                    _ => 0.0,
+                };
+                // Heavier wheel by vehicle mass (None: weight 1.0, as before).
+                c.mass_kg = mass;
+                // The jolt being played, while it lasts.
+                c.jolt = jolt.and_then(|(j, at, _)| {
+                    let elapsed = now.saturating_duration_since(at).as_millis() as u64;
+                    (elapsed < u64::from(j.ms)).then_some((j, elapsed))
+                });
+            }
+            // The title's rumble request: from the SDL pads (any of them, VODKA routes it to the last pad used) on
+            // the SDL path, else from the XInput virtual pad.
+            let rumble = if sdl_live { sdl_hook::take_rumble() } else { xinput_hook::take_rumble() };
+            let effects = ffb::compute(car_ffb.as_ref(), rumble, &s);
+            wheel.apply(&effects);
+        }
+
+        game::drain_log(|l| log::line(l));
+
+        if hooked {
+            match calls.update(xinput_hook::get_calls(), Instant::now(), focused) {
+                Some(CallNews::Started(n)) => {
+                    log::line(format!("xinput: game polling through our hook ({n} calls in first 2 s after first call)"))
+                }
+                Some(CallNews::NoCalls) => {
+                    if sdl_on && sdl_hook::calls() > 0 {
+                        log::line("xinput: no calls through our hook after 30 s — expected, VODKA reads pads through SDL3")
+                    } else {
+                        log::line(
+                            "xinput: no calls through our hook after 30 s — VODKA is not using XInput (SDL3 still loaded?)",
+                        )
+                    }
+                }
+                None => {}
+            }
+        }
+
+        if hooked && Instant::now() >= next_check {
+            next_check = Instant::now() + HOOK_CHECK;
+            xinput_hook::check(focused);
+        }
+
+        next_tick += TICK;
+        let now = Instant::now();
+        if next_tick > now {
+            std::thread::sleep(next_tick - now);
+        } else {
+            next_tick = now;
+        }
+    }
+}
