@@ -519,6 +519,7 @@ pub fn run(dir: &Path) {
             user: &user,
             active: &s,
             wheel: if user.fake_wheel { None } else { raw.as_ref() },
+            raw: raw.as_ref(),
             sdl_on,
             xinput_hooked: hooked,
             now_ms: started.elapsed().as_millis() as u64,

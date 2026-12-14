@@ -1,10 +1,12 @@
-//! The in-game menu's overlay: a window of our own over the game window's client rect, never the game's renderer.
+//! The in-game menu's overlay: a window of our own, the size of the menu panel, placed inside the game window's
+//! client rect; never the game's renderer.
 //!
 //! A top-level popup (layered, click-through, tool window, never activated, topmost) on its own thread with its own
 //! message loop, drawn with `UpdateLayeredWindow` from a 32-bit premultiplied-alpha DIB. Rects are drawn in Rust on
 //! the DIB's pixels; text is drawn by GDI (white on black, greyscale antialiasing) into a scratch DIB and used as
 //! coverage. It follows the game window (checked every 250 ms) and is shown only while the menu is open and the game
-//! window is the foreground window. A failure to create it is logged and turns the menu off ([`failed`]).
+//! window is the foreground window. A failure to create it, or 5 failed paints in a row, is logged and turns the menu
+//! off ([`failed`]).
 
 use core::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -14,7 +16,7 @@ use wheel_core::log;
 use wheel_core::menu::{self, Lang, Row, Tone};
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW, DeleteDC, DeleteObject, DrawTextW,
+    ClientToScreen, CreateCompatibleDC, GetCurrentObject, OBJ_FONT, CreateDIBSection, CreateFontIndirectW, DeleteDC, DeleteObject, DrawTextW,
     GdiFlush, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
     BITMAPINFO, BI_RGB, BLENDFUNCTION, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HFONT, HGDIOBJ, LOGFONTW, TRANSPARENT,
@@ -54,6 +56,8 @@ const WM_SYNC: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
 /// How often the window follows the game window and checks the foreground.
 const FOLLOW_MS: u32 = 250;
+/// Paints failing in a row before the menu is turned off.
+const MAX_PAINT_FAILURES: u32 = 5;
 
 /// Starts the overlay thread (once); its window is created there.
 pub fn start() {
@@ -180,6 +184,8 @@ struct Surface {
     dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
+    /// The DC's own font, selected back before any of ours is deleted.
+    font0: HGDIOBJ,
     bits: *mut u32,
     w: i32,
     h: i32,
@@ -212,7 +218,8 @@ impl Surface {
                 return None;
             }
             let old = SelectObject(dc, bmp);
-            Some(Surface { dc, bmp, old, bits: bits.cast(), w, h })
+            let font0 = GetCurrentObject(dc, OBJ_FONT as _);
+            Some(Surface { dc, bmp, old, font0, bits: bits.cast(), w, h })
         }
     }
 
@@ -221,10 +228,19 @@ impl Surface {
         // SAFETY: the DIB section holds w * h 32-bit pixels for as long as the bitmap lives (as long as self).
         unsafe { core::slice::from_raw_parts_mut(self.bits, n) }
     }
+
+    /// Selects the DC's own font back (none of ours stays selected in it).
+    fn restore_font(&self) {
+        if !self.font0.is_null() {
+            // SAFETY: our DC and the font it was created with.
+            unsafe { SelectObject(self.dc, self.font0) };
+        }
+    }
 }
 
 impl Drop for Surface {
     fn drop(&mut self) {
+        self.restore_font();
         // SAFETY: our own DC and bitmap, deselected before deletion.
         unsafe {
             SelectObject(self.dc, self.old);
@@ -277,7 +293,8 @@ impl Drop for Fonts {
     fn drop(&mut self) {
         for f in [self.title, self.small, self.group, self.label, self.value] {
             if !f.is_null() {
-                // SAFETY: our own font, never selected anywhere once a text is drawn (the scratch DC is reset).
+                // SAFETY: our own font; the only DC it is selected into (the scratch) has its own font selected back
+                // first (Painter::paint before replacing the fonts, Surface::drop before deleting the DC).
                 unsafe { DeleteObject(f) };
             }
         }
@@ -374,7 +391,8 @@ struct Painter {
     surface: Option<Surface>,
     scratch: Option<Surface>,
     fonts: Option<Fonts>,
-    paint_failed_told: bool,
+    /// Paints failed in a row (5: the menu is turned off).
+    paint_failures: u32,
 }
 
 impl Painter {
@@ -393,6 +411,7 @@ impl Painter {
                     return;
                 }
                 if self.paint(hwnd, r, &f) {
+                    self.paint_failures = 0;
                     self.shown = Some((r, f));
                     if !self.visible {
                         self.visible = true;
@@ -403,11 +422,15 @@ impl Painter {
                         }
                     }
                 } else {
+                    // SAFETY: plain query.
+                    let err = unsafe { GetLastError() };
                     self.hide(hwnd);
-                    if !self.paint_failed_told {
-                        self.paint_failed_told = true;
-                        // SAFETY: plain query.
-                        log::line(format!("menu: overlay not drawn (GDI error {})", unsafe { GetLastError() }));
+                    self.paint_failures += 1;
+                    if self.paint_failures == MAX_PAINT_FAILURES {
+                        log::line(format!(
+                            "menu: overlay not drawn {MAX_PAINT_FAILURES} times in a row (GDI error {err}); the menu is off"
+                        ));
+                        FAILED.store(true, SeqCst);
                     }
                 }
             }
@@ -478,21 +501,42 @@ impl Painter {
         canvas.coverage(mask, sw, w, h, x, y, rgb);
     }
 
-    /// Draws the frame into a client-sized surface and puts it on screen at the client rect.
+    /// Draws the frame into a panel-sized surface and puts it on screen at the panel's place in the client rect.
     fn paint(&mut self, hwnd: HWND, (x, y, w, h): (i32, i32, i32, i32), f: &Frame) -> bool {
-        if self.surface.as_ref().is_none_or(|s| s.w != w || s.h != h) {
-            self.surface = None;
-            self.surface = Surface::new(w, h);
-        }
+        // Layout, scaled by the client height (1080p = 1).
         let k = (h as f32 / 1080.0).clamp(0.5, 4.0);
         let s = |v: f32| (v * k).round() as i32;
         let margin = s(56.0);
-        let panel_w = s(500.0).min(w - 2 * margin).max(s(200.0)).min(w);
+        let panel_w = s(500.0).min(w - 2 * margin).max(s(200.0)).min(w).max(1);
+        let pad = s(28.0);
+        let header_h = s(26.0) + s(40.0) + s(14.0);
+        let line_h = s(3.0);
+        let group_h = s(34.0);
+        let row_h = s(38.0);
+        let hint_h = s(22.0);
+        let footer_h = s(16.0) + s(40.0);
+        let groups = 1 + f.rows.windows(2).filter(|p| p.first().map(|a| a.group) != p.get(1).map(|b| b.group)).count() as i32;
+        let panel_h = (header_h + line_h + s(8.0) + groups * group_h + f.rows.len() as i32 * row_h + hint_h + footer_h)
+            .min(h)
+            .max(1);
+        // Where the panel sits in the client rect: the left third, vertically centred.
+        let (ox, oy) = (margin.min((w - panel_w).max(0)), ((h - panel_h) / 2).max(0));
+        // From here on the surface is the panel: drawn from its own top left.
+        let (w, h) = (panel_w, panel_h);
+        let (px0, py0) = (0, 0);
+        if self.surface.as_ref().is_none_or(|sf| sf.w != w || sf.h != h) {
+            self.surface = None;
+            self.surface = Surface::new(w, h);
+        }
         if self.scratch.as_ref().is_none_or(|sc| sc.w != panel_w || sc.h != s(64.0)) {
             self.scratch = None;
-            self.scratch = Surface::new(panel_w.max(1), s(64.0).max(1));
+            self.scratch = Surface::new(panel_w, s(64.0).max(1));
         }
         if self.fonts.as_ref().is_none_or(|ft| ft.scale != (k * 1000.0) as i32) {
+            // None of the old fonts stays selected in the scratch DC when they are deleted.
+            if let Some(sc) = self.scratch.as_ref() {
+                sc.restore_font();
+            }
             self.fonts = Some(Fonts::new(k));
         }
         let (Some(_), Some(_), Some(fonts)) = (self.surface.as_ref(), self.scratch.as_ref(), self.fonts.as_ref()) else {
@@ -504,19 +548,6 @@ impl Painter {
         if let Some(sf) = self.surface.as_mut() {
             sf.pixels().fill(0);
         }
-
-        // Layout.
-        let pad = s(28.0);
-        let header_h = s(26.0) + s(40.0) + s(14.0);
-        let line_h = s(3.0);
-        let group_h = s(34.0);
-        let row_h = s(38.0);
-        let hint_h = s(22.0);
-        let footer_h = s(16.0) + s(40.0);
-        let groups = 1 + f.rows.windows(2).filter(|p| p.first().map(|a| a.group) != p.get(1).map(|b| b.group)).count() as i32;
-        let panel_h = header_h + line_h + s(8.0) + groups * group_h + f.rows.len() as i32 * row_h + hint_h + footer_h;
-        let px0 = margin.min((w - panel_w).max(0));
-        let py0 = ((h - panel_h) / 2).max(0);
         let (cx0, cx1) = (px0 + pad, px0 + panel_w - pad);
         let content_w = (cx1 - cx0).max(1);
 
@@ -595,7 +626,7 @@ impl Painter {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let dst = POINT { x, y };
+        let dst = POINT { x: x + ox, y: y + oy };
         let size = SIZE { cx: w, cy: h };
         let src = POINT { x: 0, y: 0 };
         // SAFETY: our window and surface; every pointer valid for the call.

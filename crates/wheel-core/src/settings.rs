@@ -616,13 +616,14 @@ pub fn ini_set(text: &[u8], key: &str, value: &str) -> Vec<u8> {
                     continue;
                 }
                 // Keep everything up to the '=' (indentation, the key as spelt, a BOM) and the spacing after it.
-                let body_len = line.len() - (line.len() - line.trim_ascii_end().len());
+                let body_len = line.trim_ascii_end().len();
                 let body = line.get(..body_len).unwrap_or_default();
                 let ending = line.get(body_len..).unwrap_or_default();
                 let eq = body.iter().position(|&b| b == b'=').unwrap_or(body.len());
                 let head = body.get(..=eq).unwrap_or(body);
                 let after = body.get(eq + 1..).unwrap_or_default();
-                let gap = &after[..after.len() - after.trim_ascii_start().len()];
+                let value_at = after.len() - after.trim_ascii_start().len();
+                let gap = after.get(..value_at).unwrap_or_default();
                 out.extend_from_slice(head);
                 if value.is_empty() {
                     // "key =" as the default ini writes an empty value.
@@ -634,7 +635,7 @@ pub fn ini_set(text: &[u8], key: &str, value: &str) -> Vec<u8> {
                 }
                 out.extend_from_slice(value.as_bytes());
                 // The line's own ending (only whitespace after the value is dropped; a last line may have none).
-                let nl = ending.iter().position(|&b| b == b'\r' || b == b'\n').map_or(&[][..], |p| &ending[p..]);
+                let nl = ending.iter().position(|&b| b == b'\r' || b == b'\n').and_then(|p| ending.get(p..)).unwrap_or_default();
                 out.extend_from_slice(nl);
             }
         }
@@ -669,7 +670,13 @@ pub fn write_keys(path: &std::path::Path, edits: &[(&str, String)]) -> std::io::
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, &text)?;
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&text)?;
+        // On disk before it replaces the original: a crash right after the rename never leaves an empty ini.
+        file.sync_all()?;
+    }
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })

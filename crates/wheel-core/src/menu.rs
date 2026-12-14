@@ -611,6 +611,40 @@ pub fn input_mask(open: bool, pad_combo_held: bool, s: &Settings) -> Mask {
     Mask { pad: NAV_BUTTONS, wheel: (nav | combo) & !driving, hat: true }
 }
 
+/// What is held down this tick, raw (before any masking): the real pads' buttons (XInput bits, every pad together),
+/// the wheel's buttons and whether its hat is pushed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    pub pad: u16,
+    pub wheel: u128,
+    pub hat: bool,
+}
+
+/// The mask with release latching: an input hidden while held stays hidden until it is released, even once the menu
+/// has closed (B or the menu key still held at the close, a D-pad held through it, View + Menu released one at a
+/// time), so the game never sees a press it did not get the start of.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Masker {
+    latched: Mask,
+}
+
+impl Masker {
+    pub fn update(&mut self, open: bool, held: Held, s: &Settings) -> Mask {
+        let base = input_mask(open, held.pad & (XI_VIEW | XI_MENU) == XI_VIEW | XI_MENU, s);
+        let l = &mut self.latched;
+        // Released: no longer latched. Hidden and held: latched.
+        l.pad = (l.pad | base.pad) & held.pad;
+        l.wheel = (l.wheel | base.wheel) & held.wheel;
+        l.hat = (l.hat || base.hat) && held.hat;
+        Mask { pad: base.pad | l.pad, wheel: base.wheel | l.wheel, hat: base.hat || l.hat }
+    }
+
+    /// Nothing hidden any more (the menu turned off).
+    pub fn clear(&mut self) {
+        self.latched = Mask::default();
+    }
+}
+
 /// What the menu did this tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -965,6 +999,82 @@ mod tests {
         assert_eq!(pad_nav(XI_VIEW), Nav::default());
         assert_eq!(pad_nav(XI_A | XI_DOWN), Nav { accept: true, down: true, ..Nav::default() });
         assert_eq!(pad_nav(XI_A).or(Nav { key: true, ..Nav::default() }), Nav { accept: true, key: true, ..Nav::default() });
+    }
+
+    #[test]
+    fn closing_with_b_keeps_b_and_a_held_dpad_hidden_until_released() {
+        let (s, _) = Settings::parse("buttons = 2=B");
+        let mut menu = Menu::default();
+        let mut work = s.clone();
+        let mut mk = Masker::default();
+        let none = Nav::default();
+        menu.update(&Nav { key: true, ..none }, 0, &mut work);
+        assert!(menu.is_open());
+        // Open: the pad's B and d-pad down held, the wheel's B (button 2) and its hat too.
+        let held = Held { pad: XI_B | XI_DOWN, wheel: bit(2), hat: true };
+        let m = mk.update(menu.is_open(), held, &s);
+        assert_eq!((m.pad & (XI_B | XI_DOWN), m.wheel & bit(2), m.hat), (XI_B | XI_DOWN, bit(2), true));
+        // B closes; everything still held stays hidden.
+        assert_eq!(menu.update(&Nav { back: true, down: true, ..none }, 8, &mut work), [Event::Closed]);
+        let m = mk.update(menu.is_open(), held, &s);
+        assert_eq!(m, Mask { pad: XI_B | XI_DOWN, wheel: bit(2), hat: true }, "held through the close: still hidden");
+        // B let go, the d-pad, the wheel's B and its hat still held.
+        let m = mk.update(false, Held { pad: XI_DOWN, ..held }, &s);
+        assert_eq!(m, Mask { pad: XI_DOWN, wheel: bit(2), hat: true });
+        // Pressed again after its release: it is the game's.
+        let m = mk.update(false, Held { pad: XI_DOWN | XI_B, wheel: 0, hat: true }, &s);
+        assert_eq!(m, Mask { pad: XI_DOWN, wheel: 0, hat: true }, "B pressed anew reaches the game; the wheel's B let go");
+        // Everything let go: nothing hidden, and a new press passes.
+        assert_eq!(mk.update(false, Held::default(), &s), Mask::default());
+        assert_eq!(mk.update(false, Held { pad: XI_DOWN | XI_A, wheel: bit(2), hat: true }, &s), Mask::default());
+        // A button pressed while closed and held through the opening stays hidden after the close too.
+        let mut mk = Masker::default();
+        let a = Held { pad: XI_A, ..Held::default() };
+        assert_eq!(mk.update(false, a, &s), Mask::default());
+        assert_eq!(mk.update(true, a, &s).pad, NAV_BUTTONS);
+        assert_eq!(mk.update(false, a, &s).pad, XI_A);
+        mk.clear();
+        assert_eq!(mk.update(false, a, &s), Mask::default(), "cleared: nothing latched");
+    }
+
+    #[test]
+    fn view_and_menu_stay_hidden_until_each_is_released() {
+        let s = Settings::default();
+        let mut menu = Menu::default();
+        let mut work = s.clone();
+        let mut mk = Masker::default();
+        let both = Held { pad: XI_VIEW | XI_MENU, ..Held::default() };
+        // View first, alone: the game's (a View press of its own).
+        assert_eq!(mk.update(false, Held { pad: XI_VIEW, ..both }, &s), Mask::default());
+        // Menu added: the combo recognised, both hidden from now on.
+        let mut opened = false;
+        for t in (0..=600).step_by(4) {
+            let ev = menu.update(&Nav { pad_combo: true, ..Nav::default() }, t, &mut work);
+            opened |= ev == [Event::Opened];
+            let m = mk.update(menu.is_open(), both, &s);
+            assert_eq!(m.pad & (XI_VIEW | XI_MENU), XI_VIEW | XI_MENU, "t = {t}");
+        }
+        assert!(opened);
+        // Released one at a time: each stays hidden until its own release (the menu still open here).
+        let m = mk.update(true, Held { pad: XI_MENU, ..both }, &s);
+        assert_eq!(m.pad & XI_MENU, XI_MENU);
+        // Closed by the combo again, then released one at a time: no Menu press leaks to the game.
+        menu.update(&Nav::default(), 700, &mut work);
+        for t in (704..=1300).step_by(4) {
+            menu.update(&Nav { pad_combo: true, ..Nav::default() }, t, &mut work);
+            mk.update(menu.is_open(), both, &s);
+        }
+        assert!(!menu.is_open());
+        let m = mk.update(false, Held { pad: XI_VIEW, ..both }, &s);
+        assert_eq!(m.pad, XI_VIEW, "Menu let go first: View still hidden");
+        let m = mk.update(false, Held { pad: XI_VIEW, ..both }, &s);
+        assert_eq!(m.pad, XI_VIEW);
+        assert_eq!(mk.update(false, Held::default(), &s), Mask::default());
+        // The other order too, with the menu closed all along (the combo only begun).
+        let mut mk = Masker::default();
+        mk.update(false, both, &s);
+        assert_eq!(mk.update(false, Held { pad: XI_MENU, ..both }, &s).pad, XI_MENU, "View let go first: Menu still hidden");
+        assert_eq!(mk.update(false, Held::default(), &s).pad, 0);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use wheel_core::log;
-use wheel_core::menu::{self, Event, Lang, Mask, Menu, Nav, Pending, ITEMS};
+use wheel_core::menu::{self, Event, Held, Lang, Mask, Masker, Menu, Nav, Pending, ITEMS};
 use wheel_core::settings::{self, Settings};
 use wheel_core::types::RawWheel;
 use windows_sys::Win32::Foundation::HWND;
@@ -52,6 +52,8 @@ pub struct Tick<'a> {
     pub active: &'a Settings,
     /// The real wheel's raw read (`None` in fake-wheel mode: its pad is read as a pad).
     pub wheel: Option<&'a RawWheel>,
+    /// The wheel's raw read this tick, real or fake (what is held, for the release latching).
+    pub raw: Option<&'a RawWheel>,
     pub sdl_on: bool,
     pub xinput_hooked: bool,
     pub now_ms: u64,
@@ -63,6 +65,9 @@ pub struct MenuRt {
     /// The menu's copy of the settings: the user's, with its changes not yet written and reloaded.
     working: Settings,
     pending: Pending,
+    /// The last write failed (told once until a write succeeds).
+    write_failing: bool,
+    masker: Masker,
     path: PathBuf,
     ui_langid: u16,
     lang: Lang,
@@ -80,6 +85,8 @@ impl MenuRt {
             menu: Menu::default(),
             working: user.clone(),
             pending: Pending::default(),
+            write_failing: false,
+            masker: Masker::default(),
             path,
             ui_langid,
             lang: menu::resolve_language(user.language, ui_langid),
@@ -128,9 +135,11 @@ impl MenuRt {
                 log::line("menu: closed");
             }
             self.flush(t.now_ms);
+            self.masker.clear();
             return Mask::default();
         }
-        let pads = if t.focused { self.pads(t.sdl_on, t.xinput_hooked) } else { 0 };
+        // Read focused or not: a button held through a focus change is still released on time.
+        let pads = self.pads(t.sdl_on, t.xinput_hooked);
         let mut nav = Nav::default();
         if t.focused {
             nav = keyboard(t.user.menu_key).or(menu::pad_nav(pads));
@@ -166,7 +175,12 @@ impl MenuRt {
             overlay::set(now.0, now.1.clone());
             self.sent = Some(now);
         }
-        menu::input_mask(self.menu.is_open(), menu::pad_nav(pads).pad_combo, t.active)
+        let held = Held {
+            pad: pads,
+            wheel: t.raw.map_or(0, |r| r.buttons),
+            hat: t.raw.is_some_and(|r| r.pov.is_some()),
+        };
+        self.masker.update(self.menu.is_open(), held, t.active)
     }
 
     /// Writes the changes whose delay has passed.
@@ -178,11 +192,22 @@ impl MenuRt {
         }
         match settings::write_keys(&self.path, &edits) {
             Ok(()) => {
+                if std::mem::take(&mut self.write_failing) {
+                    log::line("menu: the ini is written again");
+                }
                 for (k, v) in &edits {
                     log::line(format!("menu: {k} = {v}"));
                 }
             }
-            Err(e) => log::line(format!("menu: cannot write {}: {e}", self.path.display())),
+            Err(e) => {
+                // Kept for another try after the same delay; told once until a write succeeds.
+                for k in keys {
+                    self.pending.touch(k, now_ms);
+                }
+                if !std::mem::replace(&mut self.write_failing, true) {
+                    log::line(format!("menu: cannot write {}: {e} (retrying)", self.path.display()));
+                }
+            }
         }
     }
 }
