@@ -21,7 +21,7 @@ trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul f
 
 ## Menu
 
-![Menu](menu.png)
+![Menu](https://raw.githubusercontent.com/kipavy/gta6-wheel/main/docs/menu.png)
 
 Appuyez sur **Origine** (`menu_key`, touche Home), maintenez **Affichage + Menu** une demi-seconde sur une manette
 Xbox, ou appuyez sur les boutons du volant de `menu_combo` pour ouvrir le menu en jeu ; la même chose ou **B** le ferme.
@@ -165,7 +165,7 @@ with clutch, paddles, force feedback. One file to copy.
 
 ## Menu
 
-![Menu](menu.png)
+![Menu](https://raw.githubusercontent.com/kipavy/gta6-wheel/main/docs/menu.png)
 
 Press **Home** (`menu_key`), hold **View + Menu** for half a second on an Xbox pad, or press the wheel buttons of
 `menu_combo` to open the in-game menu; the same again or **B** closes it. Up/down (arrows, D-pad or the
