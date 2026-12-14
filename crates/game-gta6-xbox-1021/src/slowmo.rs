@@ -33,6 +33,9 @@ pub(crate) const SCALE_MIN: f32 = 0.01;
 pub(crate) const SCALE_MAX: f32 = 1.0;
 /// Below this the game is in slow motion.
 pub(crate) const SLOW_BELOW: f32 = 0.98;
+/// A slow motion ends at or above this (hysteresis), or after [`MISSED_EXIT`] failed reads in a row.
+pub(crate) const SLOW_EXIT: f32 = 0.99;
+const MISSED_EXIT: u32 = 2;
 /// After a step edge (weapon wheel, aim) the jolts stay muted this long (ms): after its exit, and after its entry.
 pub(crate) const HOLD_MS: u64 = 400;
 pub(crate) const STEP_MUTE_MS: u64 = 250;
@@ -212,16 +215,33 @@ pub(crate) struct SlowGate {
     not_told: u32,
     /// This slow motion's [`LONG_MS`] line was told.
     long_told: bool,
+    /// Failed reads in a row.
+    missed: u32,
 }
 
 impl SlowGate {
     /// The scale read at `now_ms` (None: not readable, as 1.0), and whether a request slot is low (from
     /// [`ScaleSlots::request_low`]). Returns the edge crossed, if any.
     pub(crate) fn update(&mut self, scale: Option<f32>, request_low: bool, now_ms: u64) -> Option<Edge> {
-        let slow_now = speed_factor(scale) < 1.0;
-        let s = scale.unwrap_or(1.0);
+        // A single failed read says nothing (the state is kept); two in a row count as normal play (an exit).
+        let s = match scale {
+            Some(s) => {
+                self.missed = 0;
+                s
+            }
+            None => {
+                self.missed = self.missed.saturating_add(1);
+                if !(self.slow && self.missed >= MISSED_EXIT) {
+                    return None;
+                }
+                1.0
+            }
+        };
+        // Hysteresis: in below [`SLOW_BELOW`], out at or above [`SLOW_EXIT`] (a value flickering around 0.98 is
+        // one slow motion).
+        let slow_now = if self.slow { s >= SCALE_MIN && s < SLOW_EXIT } else { speed_factor(Some(s)) < 1.0 };
         if slow_now {
-            self.scale = scale;
+            self.scale = Some(s);
         }
         // The jolt confirmed just before the drop (at most [`CANCEL_MS`] before it, never one let through after it).
         let recent = |g: &SlowGate| g.last_jolt.is_some_and(|t| t <= g.since && t.saturating_add(CANCEL_MS) >= g.since);
@@ -333,8 +353,8 @@ impl SlowGate {
                 line
             }
             Edge::Exited { scale, after_ms, min, .. } => {
-                // Back means at or above 0.98: told as 1.00.
-                let back = if scale >= SLOW_BELOW { 1.0 } else { scale };
+                // Back means at or above the exit threshold: told as 1.00.
+                let back = if scale >= SLOW_EXIT { 1.0 } else { scale };
                 format!("time scale: back to {back:.2} after {after_ms} ms (min {min:.2})")
             }
         };
@@ -368,9 +388,6 @@ pub(crate) fn startup_line(reads: &[Option<f32>; 4]) -> String {
     }
 }
 
-/// The scale last read and when it changed, in one word: f32 bits (0: not readable) above, the time (ms since
-/// start, low 32 bits) below.
-static SCALE_STATE: AtomicU64 = AtomicU64::new(0);
 /// The title image's base (0: not known yet).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The gate in one word: [`IN_SLOW_MOTION`] while slowed, else when the last slow motion ended (ms since start,
@@ -401,22 +418,6 @@ pub(crate) fn publish_gate(gate: &SlowGate) {
 /// from any thread.
 pub fn slow_motion_within(ms: u64) -> bool {
     within(GATE_STATE.load(Acquire), crate::player::ms(), ms)
-}
-
-/// From the speed thread at each poll: the scale read at `now_ms`.
-pub(crate) fn publish(scale: Option<f32>, now_ms: u64) {
-    let bits = scale.map_or(0, |s| u64::from(s.to_bits()));
-    if SCALE_STATE.load(Acquire) >> 32 != bits {
-        SCALE_STATE.store((bits << 32) | (now_ms & 0xffff_ffff), Release);
-    }
-}
-
-/// The game's time scale as last read on the speed thread (1.0 in normal play, about 0.1 in slow motion) and when
-/// it last changed (ms since the mod started, modulo 2^32); None when not readable. Cheap: from any thread.
-pub fn game_time_scale() -> Option<(f32, u64)> {
-    let w = SCALE_STATE.load(Acquire);
-    let bits = (w >> 32) as u32;
-    (bits != 0).then(|| (f32::from_bits(bits), w & 0xffff_ffff))
 }
 
 /// The image base the scale is read from (from the poller's start).
@@ -533,8 +534,8 @@ mod tests {
         // A ramp inside: no edge, the factor follows.
         assert_eq!(g.update(Some(0.1), true, 1100), None);
         assert_eq!(g.factor(), 0.1);
-        let x = g.update(Some(0.98), false, 4900);
-        assert_eq!(x, Some(Edge::Exited { scale: 0.98, after_ms: 3900, min: 0.1, step: true }));
+        let x = g.update(Some(0.99), false, 4900);
+        assert_eq!(x, Some(Edge::Exited { scale: 0.99, after_ms: 3900, min: 0.1, step: true }));
         assert!(x.is_some_and(|e| e.step()));
         assert!(!g.slow());
         assert_eq!(g.factor(), 1.0, "never divided once back");
@@ -550,9 +551,11 @@ mod tests {
         }
         let x = g.update(Some(1.0), false, 9000).expect("exit");
         assert!(!x.step() && !g.muted(9000), "no hold after a ramp");
-        // Unreadable counts as normal play: an exit.
+        // Unreadable twice in a row counts as normal play: an exit (once says nothing).
         g.update(Some(0.1), true, 10_000);
-        assert!(matches!(g.update(None, false, 10_500), Some(Edge::Exited { scale, after_ms: 500, .. }) if scale == 1.0));
+        assert_eq!(g.update(None, false, 10_500), None);
+        assert!(g.slow(), "one failed read keeps the state");
+        assert!(matches!(g.update(None, false, 10_550), Some(Edge::Exited { scale, after_ms: 550, .. }) if scale == 1.0));
         assert_eq!(g.update(None, false, 10_600), None);
     }
 
@@ -638,6 +641,55 @@ mod tests {
     }
 
     #[test]
+    fn a_value_flickering_around_the_threshold_or_unreadable_every_other_read_is_one_slow_motion() {
+        // (entries, exits, step edges: each one resets the feed and the speed track in the speed thread)
+        let run = |reads: &dyn Fn(u64) -> Option<f32>| {
+            let mut g = SlowGate::default();
+            let (mut entries, mut exits, mut steps, mut lines) = (0, 0, 0, Vec::new());
+            for k in 0..400u64 {
+                let t = 1000 + k * 4;
+                let r = reads(k);
+                let request_low = r.is_some_and(|v| v < SLOW_BELOW);
+                if let Some(e) = g.update(r, request_low, t) {
+                    match e {
+                        Edge::Entered { .. } => entries += 1,
+                        Edge::Exited { .. } => exits += 1,
+                        Edge::BecameStep { .. } => {}
+                    }
+                    steps += usize::from(e.step());
+                    lines.extend(g.line(&e, t));
+                }
+            }
+            (entries, exits, steps, lines)
+        };
+        // 0.979 / 0.981: in at the first 0.979, never out (0.981 is below the 0.99 exit).
+        let (entries, exits, steps, lines) = run(&|k| Some(if k % 2 == 0 { 0.979 } else { 0.981 }));
+        assert_eq!((entries, exits, steps), (1, 0, 1), "{lines:?}");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        // Alternating None: one failed read at a time says nothing.
+        let (entries, exits, steps, lines) = run(&|k| (k % 2 == 0).then_some(0.5));
+        assert_eq!((entries, exits, steps), (1, 0, 1), "{lines:?}");
+        // Around the exit threshold once out: 0.985 / 0.995 never re-enters (0.985 is not below 0.98).
+        let (entries, exits, ..) = run(&|k| Some(if k < 10 { 0.5 } else if k % 2 == 0 { 0.985 } else { 0.995 }));
+        assert_eq!((entries, exits), (1, 1));
+        // Whatever the reads, the exits logged never outnumber the entries logged or counted.
+        let (entries, exits, _, lines) = run(&|k| match k % 5 {
+            0 => Some(0.1),
+            1 | 2 => None,
+            3 => Some(1.0),
+            _ => Some(0.97),
+        });
+        let told = |w: &str| lines.iter().filter(|l| l.contains(w)).count();
+        let counted: usize = lines
+            .iter()
+            .filter_map(|l| l.rsplit(" (").next()?.split_once(" slow-motion entr").map(|(n, _)| n.to_owned()))
+            .map(|n| n.parse::<usize>().unwrap())
+            .sum();
+        assert!(entries > 3 && exits > 3, "{entries} {exits}");
+        assert!(told("back to") <= told("time scale: 0.") + counted, "{lines:?}");
+    }
+
+    #[test]
     fn every_entry_and_exit_is_told_and_a_flicker_is_counted() {
         let mut g = SlowGate::default();
         let e = g.update(Some(0.1), true, 1000).expect("entry");
@@ -645,13 +697,13 @@ mod tests {
             g.line(&e, 1000).as_deref(),
             Some("time scale: 0.10 (slow motion, weapon wheel or aim: its edges muted): jolts slowed, speeds scaled")
         );
-        // Back at 0.99 (≥ 0.98): told as 1.00, with the minimum.
+        // Back at 0.99 (the exit threshold): told as 1.00, with the minimum.
         let x = g.update(Some(0.99), false, 4900).expect("exit");
         assert_eq!(g.line(&x, 4900).as_deref(), Some("time scale: back to 1.00 after 3900 ms (min 0.10)"));
         // Run 13: the second aim 0.995 s after the previous exit line: told.
         let e = g.update(Some(0.182), true, 5895).expect("entry");
         assert!(g.line(&e, 5895).is_some_and(|l| l.contains("0.18")));
-        let x = g.update(Some(0.98), false, 9000).expect("exit");
+        let x = g.update(Some(0.99), false, 9000).expect("exit");
         assert!(g.line(&x, 9000).is_some_and(|l| l.contains("back to 1.00")));
         // A crash camera.
         let e = g.update(Some(0.94), false, 12_000).expect("entry");
@@ -754,17 +806,5 @@ mod tests {
         assert_eq!(startup_line(&[Some(0.0), Some(0.0), Some(0.0), Some(0.0)]), not_yet);
         assert_eq!(startup_line(&[Some(0.0), Some(5.0), None, Some(f32::NAN)]), not_yet);
         assert!(startup_line(&[Some(0.0), Some(0.5), Some(0.0), Some(0.0)]).contains("read at"));
-    }
-
-    #[test]
-    fn the_scale_is_published_with_when_it_changed() {
-        publish(Some(1.0), 100);
-        assert_eq!(game_time_scale(), Some((1.0, 100)));
-        publish(Some(1.0), 200);
-        assert_eq!(game_time_scale(), Some((1.0, 100)), "unchanged: same time");
-        publish(Some(0.1), 300);
-        assert_eq!(game_time_scale(), Some((0.1, 300)));
-        publish(None, 400);
-        assert_eq!(game_time_scale(), None);
     }
 }

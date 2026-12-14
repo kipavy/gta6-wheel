@@ -89,11 +89,11 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `impact_threshold_long_g` | 4 | 1 à 30 : seuil (en g) d'un choc avant ou arrière, plus haut (environ 1,6 × `impact_threshold_g`) : une saccade ou un ralenti du jeu ressemble à un choc avant/arrière ; quand les images arrivent à un autre rythme alors que chacune fait avancer la voiture d'autant, le changement de vitesse avant/arrière est ignoré (c'est l'horloge du jeu, pas un choc), alors qu'un vrai choc avant (arrêt net, ralentissement brutal) change la distance parcourue par image et compte. Les chocs latéraux n'en dépendent pas |
 | `probe` | 0 | 1 : journalise chaque axe et bouton (mode sonde) |
 | `probe_env` | 0 | 1 : sonde d'environnement (développement) |
-| `fake_wheel` | 0 | 1 : faux volant pour tester sans volant (manette + clavier) |
+| `fake_wheel` | 0 | 1 : faux volant pour tester sans volant (manette + clavier). Les chocs (`impacts`) y sont détectés et journalisés (lignes « impact: »), jamais ressentis |
 | `fake_mode_key` | Insert | Faux volant : touche qui change le mode de boîte (Insert Home End Delete Pause F1 à F12) |
 | `autotest` | 0 | 1 : pilote de test (développement) : `autotest_key` lance un court essai scripté (1re, 2e, freinage, point mort, marche arrière) et journalise PASS/FAIL ; toucher une commande l’arrête |
 | `autotest_key` | Delete | Touche du pilote de test (mêmes noms que `fake_mode_key`) |
-| `research` | 0 | 1 : build de découverte (développement) : journalise des données du jeu par véhicule (verrou de direction, direction et angle des roues toutes les 250 ms, vitesse, recherche de la masse à chaque entrée) en conduisant une voiture dont la boîte est liée. Lecture seule |
+| `research` | 0 | 1 : build de découverte (développement) : journalise des données du jeu par véhicule (verrou de direction, direction et angle des roues toutes les 250 ms, vitesse, recherche de la masse à chaque entrée) en conduisant une voiture dont la boîte est liée. Recherche aussi l'échelle de temps du jeu dans ses données (ralentis), sur son propre thread et avec un budget limité. Lecture seule |
 
 Faux volant : la manette est transmise au jeu (stick gauche X = direction, gâchettes = pédales, LB = embrayage) ; les
 vitesses se passent au clavier, touches du haut ou pavé numérique (verrouillage numérique actif) : 1 à 6, 0 point mort,
@@ -211,11 +211,11 @@ To start, only touch `probe`; everything else has defaults.
 | `impact_threshold_long_g` | 4 | 1 to 30: the threshold (g) for a front or rear hit, higher (about 1.6 × `impact_threshold_g`): a stutter or slow motion in the game looks like a front/rear change; when frames come at another rate while each still moves the car as far, the front/rear speed change is ignored (that is the game's clock, not a hit), while a real front hit (a dead stop, a sharp slowdown) changes the distance per frame and counts. Side hits do not depend on it |
 | `probe` | 0 | 1: log every axis and button (probe mode) |
 | `probe_env` | 0 | 1: environment probe (development) |
-| `fake_wheel` | 0 | 1: fake wheel to test without a wheel (pad + keyboard) |
+| `fake_wheel` | 0 | 1: fake wheel to test without a wheel (pad + keyboard). Impacts (`impacts`) are detected and logged ("impact:" lines), never felt |
 | `fake_mode_key` | Insert | Fake wheel: key that cycles the gear mode (Insert Home End Delete Pause F1..F12) |
 | `autotest` | 0 | 1: test pilot (development): `autotest_key` runs a short scripted drive (1st, 2nd, braking, neutral, reverse) and logs PASS/FAIL; touching any control stops it |
 | `autotest_key` | Delete | The test pilot's key (same names as `fake_mode_key`) |
-| `research` | 0 | 1: discovery build (development): logs per-vehicle game data (steering lock, steering and wheel angles every 250 ms, velocity, a mass scan at each entry) while driving a car whose gearbox is linked. Reads only |
+| `research` | 0 | 1: discovery build (development): logs per-vehicle game data (steering lock, steering and wheel angles every 250 ms, velocity, a mass scan at each entry) while driving a car whose gearbox is linked. Also scans the game's data for its time scale (slow motion), on its own thread and within a budget. Reads only |
 
 Fake wheel: the pad is passed through to the game (left stick X steers, triggers are the pedals, LB is the clutch);
 gears are keyboard keys, top row or numpad (NumLock on): 1 to 6, 0 neutral, 9 reverse. The H-pattern mode drives as an

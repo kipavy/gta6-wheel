@@ -37,6 +37,8 @@ const FAKE_SLOT: u32 = 0;
 const JOLT_FRESH_MS: u64 = 100;
 /// The matrix trust check is paused in the game's slow motion and this long (ms) after it.
 const TRUST_PAUSE_MS: u64 = 1000;
+/// A real wheel counts as read (for the impact poll) this long after its last good read.
+const WHEEL_READ_HOLD: Duration = Duration::from_secs(2);
 
 /// The game window, looked for at most once a second while missing.
 struct GameWindow {
@@ -316,7 +318,10 @@ pub fn run(dir: &Path) {
     let mut sony_noted = false;
     // Directional impacts: the last jolt's sequence number seen, and the jolt being played (since when).
     let mut jolt_seq = 0u64;
-    let mut jolt: Option<(Jolt, Instant)> = None;
+    // The jolt being played: the jolt, from when, and its number (to stop it if the game crate retracts it).
+    let mut jolt: Option<(Jolt, Instant, u64)> = None;
+    // When a wheel was last read (the real-wheel impact poll holds 2 s across a failed read).
+    let mut wheel_read_at: Option<Instant> = None;
     let mut next_tick = Instant::now();
 
     loop {
@@ -627,7 +632,14 @@ pub fn run(dir: &Path) {
         // Directional impacts: the speed thread polls the matrix finely while driving, felt with a real wheel and
         // force feedback on; in fake-wheel mode only detected and logged ("impact:" lines), to check false positives
         // with a pad. impacts = 0 leaves it exactly as before.
-        let impacts_on = !user.fake_wheel && s.ffb && s.impacts && in_car;
+        // A real wheel read this tick (`had_input` is `raw.is_some()` for this tick), held 2 s: one failed read must
+        // not turn the 4 ms matrix poll off and on.
+        let tick = Instant::now();
+        if had_input {
+            wheel_read_at = Some(tick);
+        }
+        let wheel_read = wheel_read_at.is_some_and(|t| tick.saturating_duration_since(t) < WHEEL_READ_HOLD);
+        let impacts_on = !user.fake_wheel && wheel_read && s.ffb && s.impacts && in_car;
         let impacts_detect = impacts_on || (user.fake_wheel && s.impacts && in_car);
         game::set_impacts(impacts_detect, s.impact_threshold_g, s.impact_threshold_long_g);
         if !user.fake_wheel {
@@ -637,12 +649,12 @@ pub fn run(dir: &Path) {
                 if seq != jolt_seq {
                     jolt_seq = seq;
                     if impacts_on && age_ms <= JOLT_FRESH_MS {
-                        jolt = Some((j, now.checked_sub(Duration::from_millis(age_ms)).unwrap_or(now)));
+                        jolt = Some((j, now.checked_sub(Duration::from_millis(age_ms)).unwrap_or(now), seq));
                     }
                 }
             }
             // A jolt the game crate retracted (a slow motion began right after it: the slowdown, not a hit): stopped.
-            if !impacts_on || (jolt.is_some() && game::retracted_jolt() == jolt_seq) {
+            if !impacts_on || jolt.is_some_and(|(_, _, n)| game::retracted_jolt() == n) {
                 jolt = None;
             }
             // Driving with no gearbox state (electric car, gearbox not acquired yet): the spring and damper as at
@@ -661,7 +673,7 @@ pub fn run(dir: &Path) {
                 // Heavier wheel by vehicle mass (None: weight 1.0, as before).
                 c.mass_kg = mass;
                 // The jolt being played, while it lasts.
-                c.jolt = jolt.and_then(|(j, at)| {
+                c.jolt = jolt.and_then(|(j, at, _)| {
                     let elapsed = now.saturating_duration_since(at).as_millis() as u64;
                     (elapsed < u64::from(j.ms)).then_some((j, elapsed))
                 });

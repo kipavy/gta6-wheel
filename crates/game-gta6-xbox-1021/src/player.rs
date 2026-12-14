@@ -706,7 +706,6 @@ pub(crate) fn start(base: usize) {
         loop {
             let (scale, reads) = crate::slowmo::time_scale(&mut slots);
             let now_ms = ms();
-            crate::slowmo::publish(scale, now_ms);
             if !scale_told {
                 scale_told = true;
                 wheel_core::log::line(crate::slowmo::startup_line(&reads));
@@ -1333,8 +1332,9 @@ impl SpeedTrack {
 
     /// [`SpeedTrack::sample`] in game time: each frame is stamped with the game clock (advanced by the time scale
     /// `factor`, from [`crate::slowmo::speed_factor`]; 1.0 in normal play), and a reading is the displacement over
-    /// the game time between its frames, so the smoothing, the outliers and the acceleration all work on the game's
-    /// speed, ramps included. In slow motion a reading past ±400 km/h is an outlier.
+    /// the game time between its frames, so the smoothing and the outliers work on the game's speed, ramps included;
+    /// the acceleration is that game-time speed's rate of change per real second. In slow motion a reading past
+    /// ±400 km/h is an outlier.
     pub(crate) fn sample_scaled(&mut self, veh: u64, m: Option<Matrix>, now_ms: u64, factor: f32) -> Option<[f32; 3]> {
         self.fresh = false;
         let m = match m {
@@ -1472,10 +1472,11 @@ pub(crate) fn ms() -> u64 {
     START.elapsed().as_millis() as u64
 }
 
-/// The longitudinal speed (km/h, + forward, - backward) and acceleration (km/h per s) of the vehicle the wheel
-/// drives, from its entity matrix (sampled every 16 ms while driving, lightly smoothed; in the game's slow motion
-/// measured over game time, a reading past ±400 km/h dropped): `None` when not driving,
-/// the matrix is not plausible, or the sample is stale. Cheap: from any thread.
+/// The longitudinal speed (km/h, + forward, - backward) and acceleration (km/h per real second) of the vehicle the
+/// wheel drives, from its entity matrix (sampled every 16 ms while driving, lightly smoothed). In the game's slow
+/// motion the speed is measured over game time (the game's speed, a reading past ±400 km/h dropped) and the
+/// acceleration is that speed's rate of change per real second. `None` when not driving, the matrix is not
+/// plausible, or the sample is stale. Cheap: from any thread.
 pub fn vehicle_motion() -> Option<(f32, f32)> {
     let veh = wheel_vehicle();
     if veh == 0 || SPEED_VEH.load(Acquire) != veh || ms().saturating_sub(SPEED_AT.load(Acquire)) > SPEED_STALE_MS {

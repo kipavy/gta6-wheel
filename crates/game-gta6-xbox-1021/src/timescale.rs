@@ -46,7 +46,6 @@ const SLOW_MIN: f32 = 0.6;
 /// A full sweep of every range slower than this (ms) is logged once.
 pub(crate) const SLOW_SWEEP_MS: u64 = 1000;
 
-
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const SCN_MEM_WRITE: u32 = 0x8000_0000;
 
