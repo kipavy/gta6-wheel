@@ -614,10 +614,12 @@ pub fn run(dir: &Path) {
             note_sony_pad();
         }
 
-        // Directional impacts: the speed thread polls the matrix finely only while they can be felt (real wheel,
-        // force feedback on, driving); impacts = 0 leaves it exactly as before.
+        // Directional impacts: the speed thread polls the matrix finely while driving, felt with a real wheel and
+        // force feedback on; in fake-wheel mode only detected and logged ("impact:" lines), to check false positives
+        // with a pad. impacts = 0 leaves it exactly as before.
         let impacts_on = !user.fake_wheel && s.ffb && s.impacts && in_car;
-        game::set_impacts(impacts_on, s.impact_threshold_g, s.impact_threshold_long_g);
+        let impacts_detect = impacts_on || (user.fake_wheel && s.impacts && in_car);
+        game::set_impacts(impacts_detect, s.impact_threshold_g, s.impact_threshold_long_g);
         if !user.fake_wheel {
             let now = Instant::now();
             // A new jolt (each one once, only if fresh): played from when the game crate saw it.
