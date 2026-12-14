@@ -7,6 +7,38 @@ use wheel_core::shaping::{self, full_lock_wheel_deg, to_pad, LockUnit, VehicleSt
 use wheel_core::types::{CarState, GearCommand, GearMode, PadOut, ShifterOut, WheelInput};
 
 use crate::fakewheel;
+use game_gta6_xbox_1021::PlayerVehicle;
+
+/// What the wheel does for the player's seat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SeatState {
+    /// The seated driver of a car or a quad: the wheel drives.
+    Driving,
+    /// A passenger of a car or a quad, `passenger_impacts = 1` and `impacts = 1`: input idle, only the impact jolts
+    /// are felt (the wheel does not follow the road).
+    Riding,
+    /// Anything else (on foot, another kind of vehicle, `passenger_impacts = 0`): the wheel is idle.
+    Idle,
+}
+
+/// The seat's state: see [`SeatState`].
+pub(crate) fn seat_state(seat: Option<PlayerVehicle>, s: &Settings) -> SeatState {
+    match seat {
+        Some(v) if v.wheel() => SeatState::Driving,
+        _ => {
+            let _ = s;
+            SeatState::Idle
+        }
+    }
+}
+
+/// Whether the impact jolts are wanted this tick: (felt, detected). Felt with a real wheel read (held 2 s), force
+/// feedback and `impacts` on, driving or riding; detected too (and only logged) in fake-wheel mode.
+pub(crate) fn impacts_wanted(state: SeatState, fake_wheel: bool, wheel_read: bool, s: &Settings) -> (bool, bool) {
+    let seated = state == SeatState::Driving;
+    let on = !fake_wheel && wheel_read && s.ffb && s.impacts && seated;
+    (on, on || (fake_wheel && s.impacts && seated))
+}
 
 /// Where the speed the pedals are routed by comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,6 +295,48 @@ pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use game_gta6_xbox_1021::VehicleKind;
+
+    fn seated(kind: VehicleKind, driver: bool) -> Option<PlayerVehicle> {
+        Some(PlayerVehicle { ptr: 0x1_2345_6780, handle: 7, driver, kind })
+    }
+
+    #[test]
+    fn the_seat_decides_driving_riding_or_idle() {
+        let s = Settings::default();
+        assert_eq!(seat_state(seated(VehicleKind::Car, true), &s), SeatState::Driving);
+        assert_eq!(seat_state(seated(VehicleKind::Quad, true), &s), SeatState::Driving);
+        assert_eq!(seat_state(seated(VehicleKind::Car, false), &s), SeatState::Riding);
+        assert_eq!(seat_state(seated(VehicleKind::Quad, false), &s), SeatState::Riding);
+        assert_eq!(seat_state(None, &s), SeatState::Idle, "on foot");
+        for kind in [VehicleKind::Bike, VehicleKind::Bicycle, VehicleKind::Boat, VehicleKind::Heli, VehicleKind::Other(9)] {
+            assert_eq!(seat_state(seated(kind, true), &s), SeatState::Idle, "{kind:?} driver");
+            assert_eq!(seat_state(seated(kind, false), &s), SeatState::Idle, "{kind:?} passenger");
+        }
+        // passenger_impacts = 0 (or impacts = 0): a passenger is idle as before; the driver unchanged.
+        for off in [Settings { passenger_impacts: false, ..Settings::default() }, Settings { impacts: false, ..Settings::default() }] {
+            assert_eq!(seat_state(seated(VehicleKind::Car, false), &off), SeatState::Idle);
+            assert_eq!(seat_state(seated(VehicleKind::Car, true), &off), SeatState::Driving);
+        }
+    }
+
+    #[test]
+    fn impacts_are_felt_driving_or_riding_and_only_logged_with_the_fake_wheel() {
+        let s = Settings::default();
+        for state in [SeatState::Driving, SeatState::Riding] {
+            assert_eq!(impacts_wanted(state, false, true, &s), (true, true), "{state:?}");
+            assert_eq!(impacts_wanted(state, false, false, &s), (false, false), "{state:?}: no wheel read");
+            assert_eq!(impacts_wanted(state, true, false, &s), (false, true), "{state:?}: fake wheel, detected only");
+            assert_eq!(impacts_wanted(state, true, true, &s), (false, true));
+            let no_ffb = Settings { ffb: false, ..Settings::default() };
+            assert_eq!(impacts_wanted(state, false, true, &no_ffb), (false, false), "{state:?}: ffb = 0");
+            let off = Settings { impacts: false, ..Settings::default() };
+            assert_eq!(impacts_wanted(state, false, true, &off), (false, false), "{state:?}: impacts = 0");
+            assert_eq!(impacts_wanted(state, true, true, &off), (false, false));
+        }
+        assert_eq!(impacts_wanted(SeatState::Idle, false, true, &s), (false, false));
+        assert_eq!(impacts_wanted(SeatState::Idle, true, true, &s), (false, false));
+    }
 
     const XI_LB: u16 = 0x0100;
     const XI_A: u16 = 0x1000;

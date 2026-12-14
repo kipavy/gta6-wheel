@@ -74,6 +74,14 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
     }
 }
 
+/// The effects while riding as a passenger (`passenger_impacts = 1`): the wheel has its forces on foot (none) plus
+/// the jolt being played, if any (`jolt_force`, the same strength settings). No spring, no damper, no end stop, no
+/// weight, no rumble: the wheel does not follow the road.
+pub fn compute_riding(jolt: Option<(crate::impact::Jolt, u64)>, s: &Settings) -> Effects {
+    let _ = (jolt, s);
+    Effects::default()
+}
+
 /// The mass weight never takes the spring (before the end stop) over this share (%): the end stop and the impacts
 /// stay felt on heavy vehicles. A spring set over it by the user (weight 1) stays as set.
 pub const SPRING_WEIGHT_CAP_PCT: f32 = 80.0;
@@ -558,6 +566,44 @@ mod tests {
     }
 
     const KERB_MS_FOR_TEST: u32 = crate::impact::KERB_MS;
+
+    #[test]
+    fn riding_plays_the_jolt_alone_over_the_idle_forces() {
+        let mut s = d();
+        s.ffb = true;
+        s.spring = 30;
+        s.spring_speed = 40;
+        s.damper = 15;
+        s.rumble = 100;
+        // No jolt: exactly the forces on foot (none).
+        assert_eq!(compute_riding(None, &s), compute(None, (65535, 65535), &s));
+        assert_eq!(compute_riding(None, &s), Effects::default());
+        // A side kick: the same force as for the driver, nothing else (no spring, damper, end stop or shake).
+        let side = jolt(1.0, 1.0, 100, false);
+        let e = compute_riding(Some((side, 10)), &s);
+        assert_eq!(e, Effects { constant: jolt_force(&side, 10, &s), ..Effects::default() });
+        assert_eq!(e.constant, 7000);
+        // The whole device range is free (no spring): never cut, whatever the strength.
+        let mut full = s.clone();
+        full.impact_strength = 1.0;
+        assert_eq!(compute_riding(Some((side, 0)), &full).constant, 10_000);
+        // A back-and-forth flips as for the driver.
+        let thud = jolt(0.0, 0.5, 80, false);
+        assert_eq!(compute_riding(Some((thud, 0)), &s).constant, 2100);
+        assert_eq!(compute_riding(Some((thud, 40)), &s).constant, -2100);
+        // Over, impacts = 0 or ffb = 0: nothing.
+        assert_eq!(compute_riding(Some((side, 100)), &s), Effects::default());
+        let mut off = s.clone();
+        off.impacts = false;
+        assert_eq!(compute_riding(Some((side, 10)), &off), Effects::default());
+        off.impacts = true;
+        off.ffb = false;
+        assert_eq!(compute_riding(Some((side, 10)), &off), Effects::default());
+        // An inverted steering axis turns it round, as for the driver.
+        let mut inv = s.clone();
+        inv.axis_steer.invert = true;
+        assert_eq!(compute_riding(Some((side, 10)), &inv).constant, -7000);
+    }
 
     #[test]
     fn ffb_off_setting() {

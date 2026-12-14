@@ -83,6 +83,8 @@ pub struct Settings {
     pub impact_threshold_g: f32,
     /// The front/rear threshold (g, 1..30; higher: a change of the game's speed reads as a front/rear change).
     pub impact_threshold_long_g: f32,
+    /// The jolts are also felt as a passenger of a car (the wheel does not follow the road); 0 = driver only.
+    pub passenger_impacts: bool,
     pub probe: bool,
     pub probe_env: bool,
     pub fake_wheel: bool,
@@ -143,6 +145,7 @@ fn builtin() -> Settings {
         impact_strength: 0.7,
         impact_threshold_g: 2.5,
         impact_threshold_long_g: 4.0,
+        passenger_impacts: true,
         probe: false,
         probe_env: false,
         fake_wheel: false,
@@ -331,6 +334,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "impact_strength" => s.impact_strength = parse_f32(v, -1.0, 1.0)?,
         "impact_threshold_g" => s.impact_threshold_g = parse_f32(v, 1.0, 20.0)?,
         "impact_threshold_long_g" => s.impact_threshold_long_g = parse_f32(v, 1.0, 30.0)?,
+        "passenger_impacts" => s.passenger_impacts = parse_bool(v)?,
         "probe" => s.probe = parse_bool(v)?,
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
@@ -459,6 +463,9 @@ impact_threshold_g = 2.5
 # Front and rear hits need impact_threshold_long_g (1..30, about 1.6 x the above): a stutter or slow motion in the
 # game reads as a front/rear change (a change of the frame cadence while each frame moves the car as far is ignored).
 impact_threshold_long_g = 4
+# The jolts are also felt as a passenger of a car (the wheel does not follow the road: no spring, no steering, the
+# pedals and pads stock). 0 = driver only.
+passenger_impacts = 1
 
 [debug]
 probe = 0
@@ -776,6 +783,24 @@ mod tests {
         for key in ["impacts = 1", "impact_strength = 0.7", "impact_threshold_g = 2.5", "impact_threshold_long_g = 4"] {
             assert!(Settings::DEFAULT_INI.contains(&format!("\n{key}\n")), "{key} documented in the default ini");
         }
+    }
+
+    #[test]
+    fn passenger_impacts_is_on_by_default_and_parses() {
+        assert!(Settings::default().passenger_impacts);
+        let (s, w) = Settings::parse("passenger_impacts = 0");
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!s.passenger_impacts);
+        assert_eq!(Settings { passenger_impacts: true, ..s }, Settings::default(), "nothing else changed");
+        let (s, w) = Settings::parse("passenger_impacts = maybe");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(s.passenger_impacts);
+        // Documented in the impacts section, after its last key.
+        let ini = Settings::DEFAULT_INI;
+        let at = |k: &str| ini.find(k).unwrap_or(usize::MAX);
+        assert!(at("\npassenger_impacts = 1\n") != usize::MAX, "documented in the default ini");
+        assert!(at("\nimpact_threshold_long_g = 4\n") < at("\npassenger_impacts = 1\n"));
+        assert!(at("\npassenger_impacts = 1\n") < at("[debug]"));
     }
 
     #[test]

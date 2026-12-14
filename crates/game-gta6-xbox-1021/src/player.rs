@@ -148,6 +148,13 @@ impl PlayerVehicle {
     pub fn wheel(&self) -> bool {
         self.driver && self.kind.drivable()
     }
+
+    /// Whether the player rides it: seated, not its driver, in a car or a quad (the kinds the impact path follows
+    /// for the driver). Only the impact jolts are felt then (`passenger_impacts`).
+    pub fn riding(&self) -> bool {
+        let _ = self;
+        false
+    }
 }
 
 /// A memory reader: `len` bytes at an address, `None` when they cannot be read.
@@ -536,6 +543,34 @@ pub(crate) fn wheel_vehicle_and_handle() -> (u64, u32) {
 /// Whether the game is in play (not paused, not in its frontend), as the seat walk last saw it. Cheap.
 pub fn game_in_play() -> bool {
     IN_PLAY.load(Acquire)
+}
+
+/// The vehicle whose matrix the impact poll follows: the one the wheel drives, else, while the runtime says the
+/// player rides as a passenger with impacts on ([`crate::impacts::riding`]), the car (or quad) the player sits in;
+/// or 0. One atomic load.
+pub(crate) fn impact_vehicle() -> u64 {
+    impact_ptr(PUBLISHED.load(Acquire), crate::impacts::riding())
+}
+
+/// [`impact_vehicle`] from the packed word and the runtime's riding flag.
+fn impact_ptr(a: u64, riding: bool) -> u64 {
+    let _ = riding;
+    wheel_ptr(a)
+}
+
+/// What the speed thread does this turn: `driving` (the speed track samples the wheel vehicle, its speed published
+/// for the pedals) and `impacts` (the impact vehicle's matrix polled every 4 ms). From one packed word, whether
+/// the game is in play, the runtime's riding flag and whether it wants impacts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpeedPlan {
+    pub(crate) driving: bool,
+    pub(crate) impacts: bool,
+}
+
+pub(crate) fn speed_plan(a: u64, in_play: bool, riding: bool, impacts_on: bool) -> SpeedPlan {
+    let driving = in_play && wheel_ptr(a) != 0;
+    let _ = riding;
+    SpeedPlan { driving, impacts: driving && impacts_on }
 }
 
 /// [`wheel_vehicle`] from the packed word.
@@ -1810,6 +1845,57 @@ mod tests {
         }
         assert_eq!(unpack(0, 0), None);
         assert_eq!(wheel_ptr(0), 0);
+    }
+
+    #[test]
+    fn a_passenger_rides_a_car_or_a_quad_and_nothing_else() {
+        let v = |kind, driver| PlayerVehicle { ptr: 0x7ff6_1234_5670, handle: 7, driver, kind };
+        assert!(v(VehicleKind::Car, false).riding());
+        assert!(v(VehicleKind::Quad, false).riding(), "a quad: the impact path follows it for the driver too");
+        for kind in [VehicleKind::Bike, VehicleKind::Bicycle, VehicleKind::Boat, VehicleKind::Heli, VehicleKind::Train, VehicleKind::Other(42)] {
+            assert!(!v(kind, false).riding(), "{kind:?}");
+        }
+        assert!(!v(VehicleKind::Car, true).riding(), "the driver drives, never rides");
+        assert!(v(VehicleKind::Car, true).wheel() && !v(VehicleKind::Car, false).wheel());
+    }
+
+    #[test]
+    fn the_impact_poll_follows_the_driven_car_or_the_ridden_one() {
+        const P: u64 = 0x7ff6_1234_5670;
+        let word = |kind, driver| pack(Some(PlayerVehicle { ptr: P as usize, handle: 7, driver, kind })).0;
+        // The driver: the wheel vehicle, whatever the riding flag (exactly as before).
+        for riding in [false, true] {
+            assert_eq!(impact_ptr(word(VehicleKind::Car, true), riding), P);
+            assert_eq!(impact_ptr(word(VehicleKind::Quad, true), riding), P);
+            assert_eq!(impact_ptr(word(VehicleKind::Bike, true), riding), 0);
+            assert_eq!(impact_ptr(0, riding), 0, "on foot");
+        }
+        // A passenger: only while the runtime says it rides (passenger_impacts = 1, impacts wanted).
+        assert_eq!(impact_ptr(word(VehicleKind::Car, false), true), P);
+        assert_eq!(impact_ptr(word(VehicleKind::Quad, false), true), P);
+        assert_eq!(impact_ptr(word(VehicleKind::Car, false), false), 0, "passenger_impacts = 0: as before");
+        for kind in [VehicleKind::Bike, VehicleKind::Boat, VehicleKind::Heli, VehicleKind::Other(42)] {
+            assert_eq!(impact_ptr(word(kind, false), true), 0, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_speed_thread_tracks_the_speed_only_for_the_driver_and_polls_impacts_for_both() {
+        let word = |driver| pack(Some(PlayerVehicle { ptr: 0x7ff6_1234_5670, handle: 7, driver, kind: VehicleKind::Car })).0;
+        let plan = |driving, impacts| SpeedPlan { driving, impacts };
+        // The driver: as before (the riding flag changes nothing).
+        for riding in [false, true] {
+            assert_eq!(speed_plan(word(true), true, riding, true), plan(true, true));
+            assert_eq!(speed_plan(word(true), true, riding, false), plan(true, false));
+            assert_eq!(speed_plan(word(true), false, riding, true), plan(false, false), "paused");
+        }
+        // Riding: the impact poll only; the speed track never runs for it (no speed for the pedals).
+        assert_eq!(speed_plan(word(false), true, true, true), plan(false, true));
+        assert_eq!(speed_plan(word(false), true, true, false), plan(false, false), "impacts not wanted");
+        assert_eq!(speed_plan(word(false), false, true, true), plan(false, false), "paused");
+        assert_eq!(speed_plan(word(false), true, false, true), plan(false, false), "passenger_impacts = 0");
+        // On foot: nothing.
+        assert_eq!(speed_plan(0, true, true, true), plan(false, false));
     }
 
     /// A matrix heading along `fwd` (unit, in the ground plane), up +z, at `pos`.

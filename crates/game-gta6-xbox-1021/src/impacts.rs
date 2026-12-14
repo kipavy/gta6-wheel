@@ -299,6 +299,20 @@ pub(crate) fn enabled() -> bool {
     ON.load(Acquire)
 }
 
+/// The player rides as a passenger with `passenger_impacts = 1` (set by the runtime each tick): the impact poll and
+/// the jolts follow the car the player sits in ([`crate::player::impact_vehicle`]). Off: the wheel vehicle only, as
+/// before.
+static RIDING: AtomicBool = AtomicBool::new(false);
+
+/// From the runtime, each tick: whether the player rides as a passenger whose jolts are felt (or logged).
+pub fn set_impacts_riding(riding: bool) {
+    RIDING.store(riding, Release);
+}
+
+pub(crate) fn riding() -> bool {
+    RIDING.load(Acquire)
+}
+
 fn thresholds() -> Thresholds {
     Thresholds {
         side_g: f32::from_bits(THRESHOLD.load(Acquire) as u32),
