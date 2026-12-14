@@ -191,6 +191,8 @@ pub(crate) struct TimeScan {
     cursor: usize,
     sweep_started: Option<u64>,
     capped: bool,
+    /// Live candidates, kept up to date where they are added and killed.
+    alive_count: usize,
 }
 
 impl TimeScan {
@@ -207,6 +209,7 @@ impl TimeScan {
                     return;
                 }
                 self.cands.push(Candidate::new(rva));
+                self.alive_count += 1;
             }
             at += 4;
             rva = rva.saturating_add(4);
@@ -217,6 +220,7 @@ impl TimeScan {
     pub fn finish_seed(&mut self) {
         self.cands.sort_by_key(|c| c.rva);
         self.cands.dedup_by_key(|c| c.rva);
+        self.alive_count = self.cands.iter().filter(|c| c.alive).count();
         self.rebuild();
     }
 
@@ -248,7 +252,7 @@ impl TimeScan {
     }
 
     pub fn alive(&self) -> usize {
-        self.cands.iter().filter(|c| c.alive).count()
+        self.alive_count
     }
 
     pub fn any_dipped_ever(&self) -> bool {
@@ -283,6 +287,7 @@ impl TimeScan {
         }
         if !value.is_finite() || value < 0.0 || value > SCALE_MAX {
             c.alive = false;
+            self.alive_count -= 1;
             return None;
         }
         if value == 0.0 {
@@ -324,6 +329,9 @@ impl TimeScan {
         let end = start.saturating_add(len as u32);
         let from = self.cands.partition_point(|c| c.rva < start);
         for c in self.cands[from..].iter_mut().take_while(|c| c.rva < end) {
+            if c.alive {
+                self.alive_count -= 1;
+            }
             c.alive = false;
         }
     }
@@ -370,7 +378,10 @@ impl TimeScan {
                     let off = (rva - start) as usize;
                     let Some(b) = buf.get(off..off + 4) else { continue };
                     let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                    if let Some(ch) = self.observe(now_ms, rva, v) {
+                    let seen = self.observe(now_ms, rva, v);
+                    // Killed by this value (not finite, negative, above 1.5): compact once the poll is done.
+                    dead |= !self.cands[i].alive;
+                    if let Some(ch) = seen {
                         out.changes.push((rva, ch));
                     }
                 }
@@ -382,6 +393,8 @@ impl TimeScan {
             self.cursor = next;
             if wrapped {
                 out.sweep = self.sweep_started.take().map(|s| (now_ms.saturating_sub(s), n));
+                // The next sweep begins here, even in the middle of a poll.
+                self.sweep_started = Some(now_ms);
             }
             if out_of_time() {
                 break;
@@ -532,6 +545,7 @@ fn run(base: usize) {
     use std::time::{Duration, Instant};
     let mut scan: Option<TimeScan> = None;
     let mut seeds = 0u32;
+    let mut seeded_some = false;
     let mut seeded_at = 0u64;
     let mut limit = LineLimit::default();
     let mut was_on = false;
@@ -564,10 +578,11 @@ fn run(base: usize) {
             && now.saturating_sub(seeded_at) >= RESEED_AFTER_MS;
         if scan.is_none() || reseed {
             if reseed {
-                log(&mut limit, Kind::Other, format!("seed found no candidates, seeding again (attempt {})", seeds + 1));
+                log(&mut limit, Kind::Other, format!("{}, seeding again (attempt {})", if seeded_some { "no candidates left (all dropped)" } else { "seed found no candidates" }, seeds + 1));
             }
             scan = Some(seed_image(base, &mut limit));
             seeds += 1;
+            seeded_some = scan.as_ref().is_some_and(|s| s.alive() > 0);
             seeded_at = crate::player::ms();
             // The seed is slow by nature; the poll budget is measured from here.
             continue;
@@ -923,6 +938,47 @@ mod tests {
         let text = s.summary(0, 7).unwrap();
         assert!(text.contains("1 slow-mo-like of 1 dips"));
         assert!(text.ends_with("[7 line(s) dropped by the rate limit since the last summary]"));
+    }
+
+    #[test]
+    fn candidates_killed_by_observe_leave_the_ranges_after_a_poll() {
+        let mut s = scan_with(&[0x1000, 0x2000]);
+        assert_eq!((s.alive(), s.ranges.len()), (2, 2));
+        let out = s.poll(5, |rva, buf| {
+            buf.fill(0);
+            let v = if rva == 0x1000 { f32::NAN } else { 1.0 };
+            buf[0..4].copy_from_slice(&v.to_le_bytes());
+            true
+        }, || false);
+        assert!(out.changes.is_empty());
+        assert_eq!((s.alive(), s.cands.len()), (1, 1));
+        assert_eq!(s.ranges, vec![(0x2000, 4)]);
+        // The count tracks drops of unreadable ranges too.
+        s.poll(6, |_, _| false, || false);
+        assert_eq!((s.alive(), s.ranges.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_sweep_that_wraps_mid_poll_starts_the_next_one() {
+        let mut s = scan_with(&[0x1000, 0x2000, 0x3000]);
+        let ok = |_: u32, buf: &mut [u8]| {
+            buf.fill(0);
+            buf[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+            true
+        };
+        // Two ranges at t=10: cursor 2, sweep began at 10.
+        let mut n = 0;
+        s.poll(10, ok, || { n += 1; n == 2 });
+        // t=50: reads 0x3000 (wraps: sweep 40 ms), then 0x1000 and 0x2000 in the same poll.
+        let mut n = 0;
+        let a = s.poll(50, ok, || { n += 1; n == 3 });
+        assert_eq!(a.sweep, Some((40, 3)));
+        // The sweep that began at the wrap (t=50) ends at the next one (t=90): it has a duration too.
+        let b = s.poll(90, ok, || true);
+        assert_eq!(b.sweep, Some((40, 3)));
+        assert_eq!(s.poll(100, ok, || true).sweep, None);
+        assert_eq!(s.poll(130, ok, || true).sweep, None);
+        assert_eq!(s.poll(140, ok, || true).sweep, Some((50, 3)));
     }
 
     fn header(sections: &[(&str, u32, u32, u32)]) -> Vec<u8> {
