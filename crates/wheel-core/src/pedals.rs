@@ -114,10 +114,14 @@ pub struct MatrixTrust {
     /// Since when (ms) the two disagree.
     since: Option<u64>,
     untrusted: bool,
+    /// When it was dropped.
+    untrusted_at: Option<u64>,
 }
 
 /// How long the gearbox and the matrix must disagree before the matrix is dropped (ms).
 pub const DISTRUST_MS: u64 = 1000;
+/// A verdict this recent (ms) when a pause begins is revoked: see [`MatrixTrust::pause`].
+pub const PAUSE_REVOKES_MS: u64 = 150;
 
 impl MatrixTrust {
     /// Trusted again (another vehicle).
@@ -147,9 +151,24 @@ impl MatrixTrust {
         let since = *self.since.get_or_insert(now_ms);
         if now_ms.saturating_sub(since) > DISTRUST_MS {
             self.untrusted = true;
+            self.untrusted_at = Some(now_ms);
             return Some(false);
         }
         None
+    }
+
+    /// One check at `now_ms` while the game is in slow motion or just left it (the matrix speed is then not the
+    /// car's, and a crash camera spins the car): the check is paused (the disagreement starts over), and a verdict
+    /// reached at most [`PAUSE_REVOKES_MS`] before (the slow motion is seen a little late) is revoked. Returns true
+    /// when it revokes one.
+    pub fn pause(&mut self, now_ms: u64) -> bool {
+        self.since = None;
+        if self.untrusted && self.untrusted_at.is_some_and(|t| t <= now_ms && now_ms - t <= PAUSE_REVOKES_MS) {
+            self.untrusted = false;
+            self.untrusted_at = None;
+            return true;
+        }
+        false
     }
 
     pub fn trusted(&self) -> bool {
@@ -501,6 +520,46 @@ mod tests {
         assert!(!gearbox_moves_forward(-1, 0.3, 0.05));
         assert!(!gearbox_moves_forward(3, f32::NAN, 0.05));
         assert!(gearbox_moves_forward(3, 0.3, f32::NAN), "an unknown idle reading counts as 0");
+    }
+
+    #[test]
+    fn the_trust_check_pauses_in_slow_motion_and_a_late_verdict_is_revoked() {
+        // Run 13: after a crash, the crash camera's slow motion; the matrix reads -40 km/h, the gearbox 81% in 5th.
+        // Paused the whole time: never dropped.
+        let mut t = MatrixTrust::default();
+        for i in 0..60u64 {
+            assert!(!t.pause(i * 50));
+        }
+        assert!(t.trusted());
+        // Disagreeing 900 ms, paused, then disagreeing again: the count starts over (no verdict 100 ms later).
+        let mut t = MatrixTrust::default();
+        for i in 0..=18u64 {
+            assert_eq!(t.update(Some(-40.0), 5, 0.81, 0.05, i * 50), None);
+        }
+        t.pause(950);
+        for i in 0..20u64 {
+            assert_eq!(t.update(Some(-40.0), 5, 0.81, 0.05, 1000 + i * 50), None, "{i}");
+        }
+        assert!(t.trusted());
+        // A verdict reached just before the slow motion is seen: revoked; one long before stays.
+        let mut t = MatrixTrust::default();
+        let mut at = None;
+        for i in 0..30u64 {
+            if t.update(Some(-40.0), 5, 0.81, 0.05, i * 50) == Some(false) {
+                at = Some(i * 50);
+                break;
+            }
+        }
+        let at = at.expect("a verdict");
+        assert!(t.pause(at + PAUSE_REVOKES_MS), "revoked");
+        assert!(t.trusted());
+        let mut t = MatrixTrust::default();
+        for i in 0..30u64 {
+            t.update(Some(-40.0), 5, 0.81, 0.05, i * 50);
+        }
+        assert!(!t.trusted());
+        assert!(!t.pause(30 * 50 + PAUSE_REVOKES_MS), "stays");
+        assert!(!t.trusted());
     }
 
     #[test]

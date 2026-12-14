@@ -711,17 +711,27 @@ pub(crate) fn start(base: usize) {
                 scale_told = true;
                 wheel_core::log::line(crate::slowmo::startup_line(&reads));
             }
-            if let Some(edge) = gate.update(scale, now_ms) {
-                // Both edges: the impact and speed histories start over (no window across two clocks).
-                feed.reset();
-                track.edge_reset();
-                if let crate::slowmo::Edge::Entered { cancel: true, .. } = edge {
+            for line in slots.armed_lines() {
+                wheel_core::log::line(line);
+            }
+            if let Some(edge) = gate.update(scale, slots.request_low(), now_ms) {
+                use crate::slowmo::Edge;
+                // Both edges (not a late cancel): the impact and speed histories start over (no window across two
+                // clocks).
+                if !matches!(edge, Edge::Cancel) {
+                    feed.reset();
+                    track.edge_reset();
+                }
+                // Only a weapon wheel or aim slow motion retracts the jolt just before it (a crash camera follows a
+                // real crash).
+                if matches!(edge, Edge::Entered { cancel: true, .. } | Edge::Cancel) {
                     crate::impacts::retract();
                 }
                 if let Some(line) = gate.line(&edge, now_ms) {
                     wheel_core::log::line(line);
                 }
             }
+            crate::slowmo::publish_gate(&gate);
             if let Some(line) = gate.long_line(now_ms, slots.lowest()) {
                 wheel_core::log::line(line);
             }
@@ -1934,7 +1944,7 @@ mod tests {
         let mut gate = SlowGate::default();
         let mut seen = Vec::new();
         for now in (0..4000u64).step_by(4) {
-            if gate.update(Some(scale(now) as f32), now).is_some() {
+            if gate.update(Some(scale(now) as f32), false, now).is_some() {
                 t.edge_reset();
             }
             if now % 16 == 0 {
@@ -1984,7 +1994,7 @@ mod tests {
             let mut seen = Vec::new();
             for now in (0..8000u64).step_by(4) {
                 let scale = if (2000 + lag..6000 + lag).contains(&now) { 0.1 } else { 1.0 };
-                if gate.update(Some(scale), now).is_some() {
+                if gate.update(Some(scale), false, now).is_some() {
                     t.edge_reset();
                 }
                 if now % 16 == 0 {

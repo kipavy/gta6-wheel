@@ -35,6 +35,8 @@ const NEVER_OPENED: Duration = Duration::from_secs(3);
 const FAKE_SLOT: u32 = 0;
 /// A jolt seen later than this (ms) after the game crate found it is not played (it would come after the hit).
 const JOLT_FRESH_MS: u64 = 100;
+/// The matrix trust check is paused in the game's slow motion and this long (ms) after it.
+const TRUST_PAUSE_MS: u64 = 1000;
 
 /// The game window, looked for at most once a second while missing.
 struct GameWindow {
@@ -515,7 +517,15 @@ pub fn run(dir: &Path) {
                 if let Some(c) = car {
                     let now_ms = started.elapsed().as_millis() as u64;
                     let matrix_kmh = motion.map(|m| m.0);
-                    if trust.update(matrix_kmh, c.gear, c.speed_fraction, c.idle_fraction, now_ms) == Some(false) {
+                    // In the game's slow motion and 1 s after it, the check is paused (run 13: the crash camera
+                    // spun the car, -40 km/h against 81% in 5th, and the matrix was dropped for the vehicle).
+                    if game::slow_motion_within(TRUST_PAUSE_MS) {
+                        if trust.pause(now_ms) {
+                            log::line(
+                                "speed: the vehicle's matrix trusted again (its distrust came with a slow motion)",
+                            );
+                        }
+                    } else if trust.update(matrix_kmh, c.gear, c.speed_fraction, c.idle_fraction, now_ms) == Some(false) {
                         log::line(format!(
                             "speed: the vehicle's matrix reads {:.1} km/h while the gearbox says {:.0}% of top speed \
                              in gear {} for over 1 s: not trusted in this vehicle, the pedals use the gearbox estimate",

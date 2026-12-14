@@ -400,7 +400,7 @@ mod tests {
             let mut passed: Vec<(u64, Jolt)> = Vec::new();
             for now in (0..6000u64).step_by(4) {
                 let scale = if (1000 + lag..4000 + lag).contains(&now) { 0.1 } else { 1.0 };
-                if let Some(e) = gate.update(Some(scale), now) {
+                if let Some(e) = gate.update(Some(scale), scale < 1.0, now) {
                     feed.reset();
                     if let Edge::Entered { cancel: true, .. } = e {
                         passed.pop();
@@ -434,13 +434,13 @@ mod tests {
             out
         };
         let mut gate = SlowGate::default();
-        gate.update(Some(0.1), 0);
+        gate.update(Some(0.1), false, 0);
         assert!(run(&mut gate).is_empty(), "slow motion the whole time");
         let mut gate = SlowGate::default();
         let at = run(&mut gate);
         assert_eq!(at.len(), 1);
         // Noted: a slow motion 100 ms later cancels it.
-        assert!(matches!(gate.update(Some(0.1), at[0] + 100), Some(crate::slowmo::Edge::Entered { cancel: true, .. })));
+        assert!(matches!(gate.update(Some(0.1), true, at[0] + 100), Some(crate::slowmo::Edge::Entered { cancel: true, .. })));
     }
 
     #[test]
