@@ -105,6 +105,11 @@ fn apply_research(s: &Settings) {
              inputs every 250 ms while driving a linked car, auto-drive scan every 100 ms while driving a car; reads \
              only)",
         );
+        log::line(format!(
+            "research = 1: per-wheel tyre data in gta6_wheel-tyres.log while driving a linked car; step markers on key \
+             {:#04x} (mark_key) or View + D-pad Up held 0.5 s",
+            s.mark_key
+        ));
     }
 }
 
@@ -525,6 +530,10 @@ pub fn run(dir: &Path) {
             now_ms: started.elapsed().as_millis() as u64,
             direct_installed: game::direct_installed(),
         });
+        // The research build's step marker (mark_key, or View + Up held on a pad): `mark: <n>` in both logs.
+        if menu.take_mark() {
+            game::research_mark();
+        }
         let user_input = raw.map(|r| {
             let mut i = to_input(&r, &s);
             mask.input(&mut i);

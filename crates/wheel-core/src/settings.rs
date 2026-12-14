@@ -314,7 +314,7 @@ pub const VK_HOME: u8 = 0x24;
 /// Windows virtual-key code of F9, the research build's default step-marker key (`mark_key`).
 pub const VK_F9: u8 = 0x78;
 
-/// A key name for `fake_mode_key`, `autotest_key` and `menu_key`: its Windows virtual-key code.
+/// A key name for `fake_mode_key`, `autotest_key`, `menu_key` and `mark_key`: its Windows virtual-key code.
 pub fn parse_key(v: &str) -> Result<u8, String> {
     let name = v.to_ascii_lowercase();
     let vk = match name.as_str() {
@@ -412,6 +412,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "autotest" => s.autotest = parse_bool(v)?,
         "autotest_key" => s.autotest_key = parse_key(v)?,
         "research" => s.research = parse_bool(v)?,
+        "mark_key" => s.mark_key = parse_key(v)?,
         "menu_key" => s.menu_key = parse_key(v)?,
         "menu_combo" => s.menu_combo = parse_u8_list(v)?,
         "language" => s.language = parse_language(v)?,
@@ -565,7 +566,8 @@ autotest = 0
 autotest_key = Delete
 # Discovery build (development): with research = 1, logs per-vehicle game data while driving a car whose gearbox
 # is linked (steering lock, steering and wheel angles every 250 ms, velocity, a mass scan at each entry) in
-# gta6_wheel.log. Reads only; nothing is written to the game.
+# gta6_wheel.log. Reads only; nothing is written to the game. Per-wheel tyre data goes to gta6_wheel-tyres.log;
+# mark_key (F9 by default, same key names) or View + D-pad Up held 0.5 s writes a step marker to both logs.
 research = 0
 
 [menu]

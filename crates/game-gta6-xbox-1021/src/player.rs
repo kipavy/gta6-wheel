@@ -652,6 +652,7 @@ pub(crate) fn start(base: usize) {
         let mut lock = crate::vehicle::LockTrack::default();
         let mut mass = crate::vehicle::MassTrack::default();
         let mut research = crate::research::Research::default();
+        let mut tyres = crate::tyres::Tyres::default();
         let mut direct = crate::steering::News::default();
         let mut autodrive = crate::autodrive::Detect::default();
         let mut next = Instant::now();
@@ -736,9 +737,13 @@ pub(crate) fn start(base: usize) {
                     for line in research.tick(&mem, base as u64, veh, handle, gearbox != 0, ms(), kmh) {
                         wheel_core::log::line(line);
                     }
+                    // Phase 2: tyres, surface, damage (its own file; reads only).
+                    let out = tyres.tick(&mem, base as u64, veh, handle, gearbox != 0, ms(), kmh.map(|v| v / 3.6));
+                    crate::tyres::emit(veh, out);
                 }
             } else {
                 research = crate::research::Research::default();
+                tyres = crate::tyres::Tyres::default();
             }
             crate::gearbox::calibrate_pending();
             next += Duration::from_millis(POLL_MS);

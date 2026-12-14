@@ -636,8 +636,8 @@ impl Masker {
     /// [`Masker::update`] with `extra` pad buttons hidden this tick too, latched like the rest (the research
     /// build's step marker, [`mark_mask`]).
     pub fn update_with(&mut self, open: bool, held: Held, s: &Settings, extra: u16) -> Mask {
-        let base = input_mask(open, held.pad & (XI_VIEW | XI_MENU) == XI_VIEW | XI_MENU, s);
-        let _ = extra;
+        let mut base = input_mask(open, held.pad & (XI_VIEW | XI_MENU) == XI_VIEW | XI_MENU, s);
+        base.pad |= extra;
         let l = &mut self.latched;
         // Released: no longer latched. Hidden and held: latched.
         l.pad = (l.pad | base.pad) & held.pad;
@@ -659,8 +659,11 @@ pub const XI_MARK: u16 = XI_VIEW | XI_UP;
 /// the menu closed), so the game does not take them as its own. Given to [`Masker::update_with`], each then stays
 /// hidden until its own release.
 pub fn mark_mask(enabled: bool, pad: u16) -> u16 {
-    let _ = (enabled, pad);
-    0
+    if enabled && pad & XI_MARK == XI_MARK {
+        XI_MARK
+    } else {
+        0
+    }
 }
 
 /// When to write a step marker (`research = 1`): `mark_key` pressed, or View + Up held [`PAD_COMBO_MS`] on a pad.
@@ -674,8 +677,10 @@ pub struct MarkTrigger {
 impl MarkTrigger {
     /// One tick: `key` whether `mark_key` is down, `pad` the real pads' buttons (XInput bits). Whether to mark.
     pub fn update(&mut self, enabled: bool, key: bool, pad: u16, now_ms: u64) -> bool {
-        let _ = (enabled, key, pad, now_ms, &mut self.key, &mut self.pad);
-        false
+        // Both followed while off too, so a press or hold begun then is used up, never fired later.
+        let key = self.key.update(key);
+        let pad = self.pad.update(pad & XI_MARK == XI_MARK, now_ms);
+        enabled && (key || pad)
     }
 }
 

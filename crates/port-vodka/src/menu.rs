@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use wheel_core::log;
-use wheel_core::menu::{self, Event, Held, Lang, Mask, Masker, Menu, Nav, Pending, ITEMS};
+use wheel_core::menu::{self, Event, Held, Lang, MarkTrigger, Mask, Masker, Menu, Nav, Pending, ITEMS, XI_MARK};
 use wheel_core::settings::{self, Settings};
 use wheel_core::types::RawWheel;
 use windows_sys::Win32::Foundation::HWND;
@@ -75,6 +75,9 @@ pub struct MenuRt {
     next_scan: Instant,
     /// What the overlay was last given.
     sent: Option<(usize, Option<Frame>)>,
+    /// The research build's step marker (`mark_key`, View + Up held on a pad), and one fired not yet taken.
+    mark: MarkTrigger,
+    marked: bool,
 }
 
 impl MenuRt {
@@ -93,6 +96,24 @@ impl MenuRt {
             xi_slots: [false; 4],
             next_scan: Instant::now(),
             sent: None,
+            mark: MarkTrigger::default(),
+            marked: false,
+        }
+    }
+
+    /// Whether a step marker fired since the last call (`research = 1` only).
+    pub fn take_mark(&mut self) -> bool {
+        std::mem::take(&mut self.marked)
+    }
+
+    /// The step marker this tick: `mark_key` (game window focused) or View + Up held on a pad, with `research = 1`
+    /// and the menu closed.
+    fn mark_tick(&mut self, t: &Tick, pads: u16) {
+        let research = t.user.research;
+        let key = research && t.focused && key_down(i32::from(t.user.mark_key));
+        let pad = if t.focused { pads } else { 0 };
+        if self.mark.update(research && !self.menu.is_open(), key, pad, t.now_ms) {
+            self.marked = true;
         }
     }
 
@@ -135,17 +156,25 @@ impl MenuRt {
                 log::line("menu: closed");
             }
             self.flush(t.now_ms);
-            self.masker.clear();
             // The overlay told closed too: it never redraws a frozen menu.
             let game = t.game.map_or(0, |h| h as usize);
             if self.sent.as_ref() != Some(&(game, None)) {
                 overlay::set(game, None);
                 self.sent = Some((game, None));
             }
+            if t.user.research {
+                // The step marker still works: only its View + Up are hidden (and latched until released).
+                let pads = self.pads(t.sdl_on, t.xinput_hooked);
+                self.mark_tick(t, pads);
+                let held = Held { pad: pads & XI_MARK, ..Held::default() };
+                return self.masker.update_with(false, held, t.active, menu::mark_mask(true, pads));
+            }
+            self.masker.clear();
             return Mask::default();
         }
         // Read focused or not: a button held through a focus change is still released on time.
         let pads = self.pads(t.sdl_on, t.xinput_hooked);
+        self.mark_tick(t, pads);
         let mut nav = Nav::default();
         if t.focused {
             nav = keyboard(t.user.menu_key).or(menu::pad_nav(pads));
@@ -186,7 +215,9 @@ impl MenuRt {
             wheel: t.raw.map_or(0, |r| r.buttons),
             hat: t.raw.is_some_and(|r| r.pov.is_some()),
         };
-        self.masker.update(self.menu.is_open(), held, t.active)
+        // The step marker's View + Up (research = 1, the menu closed): hidden from the game, latched like the menu's.
+        let mark = menu::mark_mask(t.user.research && !self.menu.is_open(), pads);
+        self.masker.update_with(self.menu.is_open(), held, t.active, mark)
     }
 
     /// Writes the changes whose delay has passed.

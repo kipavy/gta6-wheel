@@ -1,10 +1,74 @@
 //! Phase-2 research (`research = 1`): what the game computes for each road wheel, for tyre feel, surface feel and
 //! damage. Logging spec: `.superpowers/sdd/2026-12-14-wheel-mod-phase15/research-phase2.md` §D (offsets in §B and
 //! §C).
+//!
+//! For the vehicle the wheel drives, once its drivetrain is walked: the `wheels:` block once per car; while moving
+//! (|v| > 1 m/s) the compact `w{i}:` lines every 200 ms and the raw blocks every second; at once, a dump (change
+//! line, compact lines, raw blocks) when W+0x1190 changes on any wheel, at any speed. All of it goes to
+//! `gta6_wheel-tyres.log` next to the log (each line prefixed with the process ms and the vehicle, capped at
+//! 50 MiB); the main log gets a `tyres:` summary every second, the W+0x1190 changes and the step markers.
+//!
+//! Reads only, every one guarded, on the seat poller's thread (never a game hook); nothing is written to the game.
+//! With `research = 0` nothing runs and the file is never created. Names as in the research: O the vehicle's
+//! component 0x32, S the drivetrain sim, Y = S+0x2e30, D = `*(S+0x48)`, W_i = `*(S+0x2f8+8i)` a wheel.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::Mutex;
+
+use crate::player::{drivetrain_of, ptr_ok, Mem};
+
+/// In O: the wheel count (i32), the wheel list, the wheel-id → index map (22 u8 from +0xc8), a flag byte.
+const O_WHEEL_COUNT: u64 = 0x94;
+const O_WHEEL_LIST: u64 = 0x98;
+const O_IDMAP: u64 = 0xc8;
+const IDMAP_LEN: usize = 22;
+const O_182: u64 = 0x182;
+/// In S: D, the wheel pointers, Y. In Y: the steering mode (u32), the in-contact bytes (one per wheel).
+const SIM_D: u64 = 0x48;
+const SIM_WHEELS: u64 = 0x2f8;
+const SIM_Y: u64 = 0x2e30;
+const Y_MODE: u64 = 0x1cc;
+const Y_ON: u64 = 0x1428;
+/// In D: the Ackermann term (f32) and the flags (u32).
+const D_2C: u64 = 0x2c;
+const D_208: u64 = 0x208;
+/// In W (§B2, §C).
+const W_OMEGA: u64 = 0x14;
+const W_DEPTH: u64 = 0x84;
+const W_MAT: u64 = 0x90;
+const MAT_LEN: usize = 0x0e;
+const W_HIT: u64 = 0xa0;
+const W_GROUND: u64 = 0x118;
+const W_C134: u64 = 0x134;
+const W_TYRE_PARAMS: u64 = 0xae0;
+const W_SLIPK: u64 = 0xb64;
+const W_VLAT: u64 = 0xb90;
+const W_VLONG: u64 = 0xb94;
+const W_LOAD: u64 = 0xbbc;
+const W_PEAK: u64 = 0xbc8;
+const W_GRIP: u64 = 0xbcc;
+const W_CAMBER: u64 = 0xbd0;
+const W_T: u64 = 0x1188;
+const W_F1190: u64 = 0x1190;
+const W_F1198: u64 = 0x1198;
+const W_STEER: u64 = 0x12bc;
+const W_RADIUS: u64 = 0x1290;
+const W_RATIO: u64 = 0x1300;
+
+/// More wheels than this: not a wheel count.
+pub(crate) const MAX_WHEELS: u32 = 16;
+/// The compact lines' period while moving, the raw blocks' and the summary's.
+pub(crate) const LINE_MS: u64 = 200;
+pub(crate) const RAW_MS: u64 = 1000;
+pub(crate) const SUMMARY_MS: u64 = 1000;
+/// Moving: faster than this (m/s, either way).
+pub(crate) const MOVING: f32 = 1.0;
+/// The data file: its name (next to the log) and its cap.
+pub(crate) const FILE_NAME: &str = "gta6_wheel-tyres.log";
+pub(crate) const FILE_CAP: u64 = 50 * 1024 * 1024;
 
 /// The raw blocks of a wheel W logged every second: name, start, end (W-relative, end excluded).
 pub(crate) const BLOCKS: [(&str, u64, u64); 4] =
@@ -33,38 +97,92 @@ pub(crate) struct WheelSample {
 
 /// A line of the tyre log: process ms (the log's clock) and the vehicle, then the text.
 pub(crate) fn file_line(ms: u64, veh: u64, text: &str) -> String {
-    let _ = (ms, veh, text);
-    String::new()
+    format!("{ms} veh={veh:#x} {text}")
 }
 
 /// Bytes as contiguous lowercase hex, in memory order.
 pub(crate) fn hex_bytes(b: &[u8]) -> String {
-    let _ = b;
-    String::new()
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// One raw block: `raw w0 R1 W+0x0ae0..0x0bf0: 3f800000 …` (little-endian u32 words), or `: unreadable`.
 pub(crate) fn raw_line(i: usize, name: &str, start: u64, end: u64, bytes: Option<&[u8]>) -> String {
-    let _ = (i, name, start, end, bytes);
-    String::new()
+    let mut line = format!("raw w{i} {name} W+{start:#06x}..{end:#06x}:");
+    let Some(bytes) = bytes else {
+        line.push_str(" unreadable");
+        return line;
+    };
+    let words = bytes.chunks_exact(4);
+    let tail = words.remainder();
+    for w in words {
+        line.push_str(&format!(" {:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])));
+    }
+    if !tail.is_empty() {
+        line.push(' ');
+        line.push_str(&hex_bytes(tail));
+    }
+    line
+}
+
+fn f(v: Option<f32>, prec: usize) -> String {
+    v.map_or("?".to_owned(), |v| format!("{v:.prec$}"))
+}
+
+fn hex(v: Option<u64>) -> String {
+    v.map_or("?".to_owned(), |v| format!("{v:#x}"))
+}
+
+fn num<T: std::fmt::Display>(v: Option<T>) -> String {
+    v.map_or("?".to_owned(), |v| v.to_string())
+}
+
+fn mat(v: &Option<Vec<u8>>) -> String {
+    v.as_deref().map_or("?".to_owned(), hex_bytes)
 }
 
 /// The compact per-wheel line (§D).
 pub(crate) fn compact_line(i: usize, s: &WheelSample) -> String {
-    let _ = (i, s);
-    String::new()
+    format!(
+        "w{i}: on={} omega={} load={} peak={} vlat={} vlong={} grip={} camber={} slipk={} depth={} hit={} ground={} \
+         mat?={} c134={} steer={} f1190={}",
+        num(s.on),
+        f(s.omega, 3),
+        f(s.load, 1),
+        f(s.peak, 1),
+        f(s.vlat, 3),
+        f(s.vlong, 3),
+        f(s.grip, 3),
+        f(s.camber, 4),
+        f(s.slipk, 4),
+        f(s.depth, 4),
+        num(s.hit),
+        hex(s.ground.map(u64::from)),
+        mat(&s.mat),
+        f(s.c134, 3),
+        f(s.steer, 4),
+        hex(s.f1190)
+    )
 }
 
 /// The slip angle (degrees) from the contact-patch velocities: atan2(vlat, |vlong|).
 pub(crate) fn slip_deg(vlat: Option<f32>, vlong: Option<f32>) -> Option<f32> {
-    let _ = (vlat, vlong);
-    None
+    let (lat, long) = (vlat?, vlong?);
+    let d = lat.atan2(long.abs()).to_degrees();
+    d.is_finite().then_some(d)
 }
 
 /// The main log's line every second.
 pub(crate) fn summary_line(s: &[WheelSample]) -> String {
-    let _ = s;
-    String::new()
+    let list = |g: &dyn Fn(&WheelSample) -> String| s.iter().map(g).collect::<Vec<_>>().join(",");
+    format!(
+        "tyres: on=[{}] load(N)=[{}] slip=[{}] grip=[{}] mat?=[{}] f1190=[{}]",
+        list(&|w| num(w.on)),
+        list(&|w| f(w.load, 0)),
+        list(&|w| slip_deg(w.vlat, w.vlong).map_or("?".to_owned(), |d| format!("{d:+.1}"))),
+        list(&|w| f(w.grip, 2)),
+        list(&|w| mat(&w.mat)),
+        list(&|w| hex(w.f1190))
+    )
 }
 
 /// W+0x1190 per wheel, edge-triggered: a change against the last reading.
@@ -76,27 +194,351 @@ pub(crate) struct Edges {
 impl Edges {
     /// Wheel `i` reads `v` (`None`: unreadable, the last reading kept): `(old, new)` when it changed.
     pub(crate) fn feed(&mut self, i: usize, v: Option<u64>) -> Option<(u64, u64)> {
-        let _ = (i, v, &mut self.last);
-        None
+        if self.last.len() <= i {
+            self.last.resize(i + 1, None);
+        }
+        let v = v?;
+        let old = self.last[i].replace(v)?;
+        (old != v).then_some((old, v))
     }
 }
 
 /// The change line: old and new values, the bits set and cleared.
 pub(crate) fn edge_line(i: usize, old: u64, new: u64) -> String {
-    let _ = (i, old, new);
-    String::new()
+    format!("f1190 w{i}: {old:#x} -> {new:#x} (set {:#x}, cleared {:#x})", new & !old, old & !new)
 }
 
 /// The next step marker's number: 1, 2, 3…
 pub(crate) fn next_mark(counter: &AtomicU32) -> u32 {
-    let _ = counter.load(Relaxed);
-    0
+    counter.fetch_add(1, Relaxed).wrapping_add(1)
 }
 
 /// `mark: <n>`.
 pub(crate) fn mark_line(n: u32) -> String {
-    let _ = n;
-    String::new()
+    format!("mark: {n}")
+}
+
+/// One wheel's compact reading: W the wheel, `y` Y, `i` its index. Guarded reads only.
+pub(crate) fn read_sample(m: &Mem, w: u64, y: u64, i: u64) -> WheelSample {
+    WheelSample {
+        on: m.u8(y + Y_ON + i),
+        omega: m.f32(w + W_OMEGA),
+        load: m.f32(w + W_LOAD),
+        peak: m.f32(w + W_PEAK),
+        vlat: m.f32(w + W_VLAT),
+        vlong: m.f32(w + W_VLONG),
+        grip: m.f32(w + W_GRIP),
+        camber: m.f32(w + W_CAMBER),
+        slipk: m.f32(w + W_SLIPK),
+        depth: m.f32(w + W_DEPTH),
+        hit: m.u32(w + W_HIT),
+        ground: m.u32(w + W_GROUND),
+        mat: (m.0)(w + W_MAT, MAT_LEN).filter(|b| b.len() == MAT_LEN),
+        c134: m.f32(w + W_C134),
+        steer: m.f32(w + W_STEER),
+        f1190: m.u64(w + W_F1190),
+    }
+}
+
+/// The raw blocks of wheel `i` at `w` (0: no wheel pointer, every block unreadable).
+fn raw_lines(m: &Mem, i: usize, w: u64, out: &mut Vec<String>) {
+    for (name, start, end) in BLOCKS {
+        let len = (end - start) as usize;
+        let bytes = if w != 0 { (m.0)(w + start, len).filter(|b| b.len() == len) } else { None };
+        out.push(raw_line(i, name, start, end, bytes.as_deref()));
+    }
+}
+
+/// What one poll produced: lines for the tyre log, lines for the main log.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Out {
+    pub file: Vec<String>,
+    pub log: Vec<String>,
+}
+
+/// The tyre research for the vehicle the wheel drives.
+#[derive(Debug, Default)]
+pub(crate) struct Tyres {
+    veh: u64,
+    handle: u32,
+    /// The `wheels:` block written for this car.
+    found: bool,
+    /// The wheel pointers last read (0: unreadable or not a pointer).
+    wheels: Vec<u64>,
+    edges: Edges,
+    next_line: u64,
+    next_raw: u64,
+    next_summary: u64,
+    /// Problems already told for this car.
+    told: Vec<&'static str>,
+}
+
+impl Tyres {
+    /// One poll: `veh`/`handle` the vehicle the wheel drives (0: none), `linked` whether its gearbox link holds,
+    /// `now` in ms, `speed` its speed in m/s (`None`: unknown, not moving).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tick(
+        &mut self,
+        m: &Mem,
+        base: u64,
+        veh: u64,
+        handle: u32,
+        linked: bool,
+        now: u64,
+        speed: Option<f32>,
+    ) -> Out {
+        if (veh, handle) != (self.veh, self.handle) {
+            *self = Tyres { veh, handle, ..Tyres::default() };
+        }
+        if veh == 0 || !linked {
+            return Out::default();
+        }
+        match drivetrain_of(m, base, veh, handle) {
+            Ok(d) => self.poll(m, d.comp, d.sim, now, speed),
+            Err(miss) => {
+                let mut out = Out::default();
+                self.tell(&mut out, "drivetrain", format!("no drivetrain ({})", miss.reason()));
+                out
+            }
+        }
+    }
+
+    /// Tells a problem once per car, in both logs.
+    fn tell(&mut self, out: &mut Out, what: &'static str, line: String) {
+        if !self.told.contains(&what) {
+            self.told.push(what);
+            let line = format!("tyres: {line}");
+            out.file.push(line.clone());
+            out.log.push(line);
+        }
+    }
+
+    /// One poll with the drivetrain walked: `o` O, `s` S.
+    pub(crate) fn poll(&mut self, m: &Mem, o: u64, s: u64, now: u64, speed: Option<f32>) -> Out {
+        let mut out = Out::default();
+        let y = s + SIM_Y;
+        let n = match m.u32(o + O_WHEEL_COUNT) {
+            Some(n) if (1..=MAX_WHEELS).contains(&n) => n,
+            v => {
+                let v = v.map_or("unreadable".to_owned(), |v| (v as i32).to_string());
+                self.tell(&mut out, "count", format!("wheel count O+0x94 = {v}: no wheel data for this car"));
+                return out;
+            }
+        };
+        let wheels: Vec<u64> =
+            (0..u64::from(n)).map(|i| m.u64(s + SIM_WHEELS + 8 * i).filter(|&p| ptr_ok(p)).unwrap_or(0)).collect();
+        if !self.found {
+            self.found = true;
+            out.file.extend(wheels_block(m, o, s, &wheels));
+            out.log.push(format!(
+                "tyres: {n} wheels (O={o:#x} S={s:#x}); per-wheel data in {FILE_NAME} (every 200 ms while moving, raw \
+                 blocks every second, a dump when W+0x1190 changes)"
+            ));
+        } else if wheels != self.wheels {
+            for (i, (&new, old)) in wheels.iter().zip(self.wheels.iter().copied().chain(std::iter::repeat(0))).enumerate() {
+                if new != old {
+                    let line = format!("tyres: wheel w{i} pointer {old:#x} -> {new:#x}");
+                    out.file.push(line.clone());
+                    out.log.push(line);
+                }
+            }
+        }
+        self.wheels = wheels;
+        // W+0x1190 on every poll, at any speed (a tyre shot at a standstill).
+        let mut changes = Vec::new();
+        for (i, &w) in self.wheels.iter().enumerate() {
+            let v = if w != 0 { m.u64(w + W_F1190) } else { None };
+            if let Some((old, new)) = self.edges.feed(i, v) {
+                changes.push(edge_line(i, old, new));
+            }
+        }
+        let dump = !changes.is_empty();
+        let moving = speed.is_some_and(|v| v.abs() > MOVING);
+        let lines = dump || (moving && now >= self.next_line);
+        let raw = dump || (moving && now >= self.next_raw);
+        let summary = now >= self.next_summary;
+        if !(lines || raw || summary) {
+            return out;
+        }
+        let samples: Vec<WheelSample> = self
+            .wheels
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| if w != 0 { read_sample(m, w, y, i as u64) } else { WheelSample::default() })
+            .collect();
+        for c in changes {
+            out.log.push(format!("tyres: {c}"));
+            out.file.push(c);
+        }
+        if lines {
+            self.next_line = now + LINE_MS;
+            out.file.extend(samples.iter().enumerate().map(|(i, s)| compact_line(i, s)));
+        }
+        if raw {
+            self.next_raw = now + RAW_MS;
+            for (i, &w) in self.wheels.iter().enumerate() {
+                raw_lines(m, i, w, &mut out.file);
+            }
+        }
+        if summary {
+            self.next_summary = now + SUMMARY_MS;
+            out.log.push(summary_line(&samples));
+        }
+        out
+    }
+}
+
+/// The `wheels:` block, once per car (§D): the car's line, then one line per wheel.
+fn wheels_block(m: &Mem, o: u64, s: u64, wheels: &[u64]) -> Vec<String> {
+    let y = s + SIM_Y;
+    let d = m.u64(s + SIM_D).filter(|&p| ptr_ok(p));
+    let list = m.u64(o + O_WHEEL_LIST).filter(|&p| ptr_ok(p));
+    let idmap = (m.0)(o + O_IDMAP, IDMAP_LEN).filter(|b| b.len() == IDMAP_LEN);
+    let mut out = vec![format!(
+        "wheels: n={} S+0x74={} idmap={} mode={} O+0x182={} D={} D+0x2c={} D+0x208={} O={o:#x} S={s:#x} list={}",
+        num(m.u32(o + O_WHEEL_COUNT).map(|n| n as i32)),
+        num(m.u32(s + 0x74).map(|n| n as i32)),
+        idmap.as_deref().map_or("?".to_owned(), hex_bytes),
+        num(m.u32(y + Y_MODE)),
+        hex(m.u8(o + O_182).map(u64::from)),
+        hex(d),
+        f(d.and_then(|d| m.f32(d + D_2C)), 4),
+        hex(d.and_then(|d| m.u32(d + D_208)).map(u64::from)),
+        hex(list)
+    )];
+    for (i, &w) in wheels.iter().enumerate() {
+        if w == 0 {
+            out.push(format!("wheels: w{i}: no wheel pointer at S+{:#x}", SIM_WHEELS + 8 * i as u64));
+            continue;
+        }
+        let via_o = list.and_then(|l| m.u64(l + 8 * i as u64));
+        let t = m.u64(w + W_T);
+        out.push(format!(
+            "wheels: w{i}: W={w:#x} viaO={} flags1198={} flags1190={} radius={} T={} ratio={} tyreParams={}",
+            match via_o {
+                Some(p) if p == w => "same".to_owned(),
+                p => hex(p),
+            },
+            hex(m.u32(w + W_F1198).map(u64::from)),
+            hex(m.u64(w + W_F1190)),
+            f(m.f32(w + W_RADIUS), 4),
+            match t {
+                Some(t) if t == w => format!("{t:#x} (== W)"),
+                t => format!("{} (!= W)", hex(t)),
+            },
+            f(m.f32(w + W_RATIO), 4),
+            hex(m.u64(w + W_TYRE_PARAMS))
+        ));
+    }
+    out
+}
+
+// ---- The tyre log and the step markers ---------------------------------------------------------------------------
+
+/// The tyre log's writer: lines up to `cap` bytes, then nothing more (told once).
+#[derive(Debug)]
+pub(crate) struct CapFile<W: Write> {
+    w: W,
+    written: u64,
+    cap: u64,
+    full: bool,
+}
+
+impl<W: Write> CapFile<W> {
+    pub(crate) fn new(w: W, cap: u64) -> Self {
+        CapFile { w, written: 0, cap, full: false }
+    }
+
+    /// Appends `line` and a newline. The line that would pass the cap is not written: the file is closed and the
+    /// line to log is returned, once. A write error closes it too.
+    pub(crate) fn line(&mut self, line: &str) -> Option<String> {
+        if self.full {
+            return None;
+        }
+        let n = line.len() as u64 + 1;
+        if self.written + n > self.cap {
+            self.full = true;
+            let _ = self.w.flush();
+            return Some(format!("tyres: {FILE_NAME} reached its {} MiB cap: no more lines this session", self.cap >> 20));
+        }
+        if let Err(e) = writeln!(self.w, "{line}") {
+            self.full = true;
+            return Some(format!("tyres: writing {FILE_NAME} failed ({e}): no more lines this session"));
+        }
+        self.written += n;
+        None
+    }
+
+    pub(crate) fn flush(&mut self) {
+        let _ = self.w.flush();
+    }
+
+    #[cfg(test)]
+    fn get_ref(&self) -> &W {
+        &self.w
+    }
+}
+
+static FILE: Mutex<Option<CapFile<std::io::BufWriter<std::fs::File>>>> = Mutex::new(None);
+/// The file was tried (created, or its creation failed and was told): never tried again this session.
+static FILE_TRIED: AtomicBool = AtomicBool::new(false);
+static MARKS: AtomicU32 = AtomicU32::new(0);
+
+/// Appends `lines` to the tyre log (prefixed with `ms` and `veh`), created (truncated) next to the log on the first
+/// line of this session, then flushes. Nothing before the log exists, after the cap, or if the file cannot be
+/// created (told once). Called only with `research = 1`.
+pub(crate) fn write_file(ms: u64, veh: u64, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    let mut g = FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if g.is_none() {
+        let Some(dir) = wheel_core::log::dir() else { return };
+        if FILE_TRIED.swap(true, Relaxed) {
+            return;
+        }
+        let path = dir.join(FILE_NAME);
+        match std::fs::File::create(&path) {
+            Ok(f) => {
+                *g = Some(CapFile::new(std::io::BufWriter::with_capacity(64 * 1024, f), FILE_CAP));
+                wheel_core::log::line(format!(
+                    "tyres: per-wheel data written to {} (lines: process ms, vehicle, text; capped at {} MiB)",
+                    path.display(),
+                    FILE_CAP >> 20
+                ));
+            }
+            Err(e) => {
+                wheel_core::log::line(format!("tyres: {} not created ({e}): no tyre log", path.display()));
+                return;
+            }
+        }
+    }
+    let Some(c) = g.as_mut() else { return };
+    for l in lines {
+        if let Some(told) = c.line(&file_line(ms, veh, l)) {
+            wheel_core::log::line(told);
+        }
+    }
+    c.flush();
+}
+
+/// What a poll produced, written: the tyre log's lines, then the main log's.
+pub(crate) fn emit(veh: u64, out: Out) {
+    write_file(wheel_core::log::ms(), veh, &out.file);
+    for l in out.log {
+        wheel_core::log::line(l);
+    }
+}
+
+/// A step marker (`mark_key`, or View + Up held on a pad): `mark: <n>` in the tyre log and the main log, n = 1, 2,
+/// 3… Only with `research = 1`; from the runtime thread.
+pub fn research_mark() {
+    if !crate::research::on() {
+        return;
+    }
+    let line = mark_line(next_mark(&MARKS));
+    write_file(wheel_core::log::ms(), crate::player::wheel_vehicle(), std::slice::from_ref(&line));
+    wheel_core::log::line(line);
 }
 
 #[cfg(test)]
@@ -202,6 +644,124 @@ mod tests {
             edge_line(1, 0x20, 0x8000_0004),
             "f1190 w1: 0x20 -> 0x80000004 (set 0x80000004, cleared 0x20)"
         );
+    }
+
+    /// Sparse fake memory: any byte not written is unreadable.
+    #[derive(Default)]
+    struct Fake(std::collections::BTreeMap<u64, u8>);
+
+    impl Fake {
+        fn put(&mut self, at: u64, bytes: &[u8]) {
+            for (i, b) in bytes.iter().enumerate() {
+                self.0.insert(at + i as u64, *b);
+            }
+        }
+        fn read(&self, at: u64, len: usize) -> Option<Vec<u8>> {
+            (0..len as u64).map(|i| self.0.get(&(at + i)).copied()).collect()
+        }
+    }
+
+    const O: u64 = 0x10_0000;
+    const S: u64 = 0x20_0000;
+    const W: [u64; 2] = [0x30_0000, 0x40_0000];
+
+    /// A car with two wheels, every field zero except the count, the pointers, W0's load and the in-contact bytes.
+    fn car() -> Fake {
+        let mut f = Fake::default();
+        f.put(O, &[0; 0x200]);
+        f.put(O + O_WHEEL_COUNT, &2u32.to_le_bytes());
+        f.put(S, &[0; 0x400]);
+        f.put(S + SIM_Y, &[0; 0x1500]);
+        f.put(S + SIM_Y + Y_ON, &[1, 0]);
+        for (i, w) in W.iter().enumerate() {
+            f.put(S + SIM_WHEELS + 8 * i as u64, &w.to_le_bytes());
+            f.put(*w, &[0; 0x1320]);
+            f.put(w + W_T, &w.to_le_bytes());
+        }
+        f.put(W[0] + W_LOAD, &3870.0f32.to_le_bytes());
+        f
+    }
+
+    #[test]
+    fn a_car_gets_its_block_once_the_lines_while_moving_and_a_dump_when_f1190_changes() {
+        let mut f = car();
+        let mut t = Tyres::default();
+        let poll = |f: &Fake, t: &mut Tyres, now, speed| {
+            let read = |at, len| f.read(at, len);
+            t.poll(&Mem(&read), O, S, now, speed)
+        };
+        // Found: the block (the car, then each wheel) and the summary.
+        let out = poll(&f, &mut t, 0, None);
+        assert_eq!(out.file.len(), 3, "{:?}", out.file);
+        assert!(out.file[0].starts_with("wheels: n=2 S+0x74=0 idmap=00000000000000000000000000000000000000000000 mode=0"), "{}", out.file[0]);
+        assert!(out.file[1].starts_with("wheels: w0: W=0x300000 viaO=? flags1198=0x0 flags1190=0x0 radius=0.0000 T=0x300000 (== W)"), "{}", out.file[1]);
+        assert_eq!(out.log.len(), 2, "{:?}", out.log);
+        assert!(out.log[0].starts_with("tyres: 2 wheels"), "{}", out.log[0]);
+        assert_eq!(out.log[1], "tyres: on=[1,0] load(N)=[3870,0] slip=[+0.0,+0.0] grip=[0.00,0.00] \
+             mat?=[0000000000000000000000000000,0000000000000000000000000000] f1190=[0x0,0x0]");
+        // Stopped: nothing until the next summary.
+        assert_eq!(poll(&f, &mut t, 100, None), Out::default());
+        assert_eq!(poll(&f, &mut t, 150, Some(0.9)), Out::default(), "under 1 m/s");
+        // Moving: the compact lines and the raw blocks at once, then the lines every 200 ms.
+        let out = poll(&f, &mut t, 200, Some(5.0));
+        assert_eq!(out.file.len(), 2 + 2 * BLOCKS.len());
+        assert!(out.file[0].starts_with("w0: on=1 omega=0.000 load=3870.0"), "{}", out.file[0]);
+        assert!(out.file[2].starts_with("raw w0 T W+0x0000..0x0080: 00000000"), "{}", out.file[2]);
+        assert!(out.log.is_empty());
+        assert_eq!(poll(&f, &mut t, 300, Some(5.0)), Out::default());
+        let out = poll(&f, &mut t, 400, Some(-5.0));
+        assert_eq!(out.file.len(), 2, "reversing counts as moving: lines only");
+        // A tyre shot at a standstill: the change, the lines and the raw blocks at once, and a main-log line.
+        f.put(W[1] + W_F1190, &0x8000_0004u64.to_le_bytes());
+        let out = poll(&f, &mut t, 500, Some(0.0));
+        assert_eq!(out.file.len(), 1 + 2 + 2 * BLOCKS.len(), "{:?}", out.file);
+        assert_eq!(out.file[0], "f1190 w1: 0x0 -> 0x80000004 (set 0x80000004, cleared 0x0)");
+        assert!(out.file[2].ends_with("f1190=0x80000004"), "{}", out.file[2]);
+        assert_eq!(out.log, ["tyres: f1190 w1: 0x0 -> 0x80000004 (set 0x80000004, cleared 0x0)"]);
+        assert_eq!(poll(&f, &mut t, 600, None), Out::default(), "once");
+        // The summary every second.
+        let out = poll(&f, &mut t, 1000, None);
+        assert!(out.file.is_empty());
+        assert_eq!(out.log.len(), 1);
+        assert!(out.log[0].ends_with("f1190=[0x0,0x80000004]"), "{}", out.log[0]);
+        // A wheel pointer lost (a detached wheel?): told, and its data read as unreadable.
+        f.put(S + SIM_WHEELS + 8, &0u64.to_le_bytes());
+        let out = poll(&f, &mut t, 1500, Some(5.0));
+        assert_eq!(out.log, ["tyres: wheel w1 pointer 0x400000 -> 0x0"]);
+        assert!(out.file.iter().any(|l| l.starts_with("w1: on=? omega=? load=?")), "{:?}", out.file);
+        assert!(out.file.iter().any(|l| l == "raw w1 R1 W+0x0ae0..0x0bf0: unreadable"), "{:?}", out.file);
+    }
+
+    #[test]
+    fn a_bad_wheel_count_is_told_once_and_nothing_else_runs() {
+        let mut f = car();
+        f.put(O + O_WHEEL_COUNT, &40u32.to_le_bytes());
+        let read = |at, len| f.read(at, len);
+        let m = Mem(&read);
+        let mut t = Tyres::default();
+        let out = t.poll(&m, O, S, 0, Some(5.0));
+        assert_eq!(out.log, ["tyres: wheel count O+0x94 = 40: no wheel data for this car"]);
+        assert_eq!(out.file, out.log);
+        assert_eq!(t.poll(&m, O, S, 1000, Some(5.0)), Out::default());
+        // Off the car, not linked, or unreadable: nothing, or the reason once.
+        assert_eq!(t.tick(&m, 0x1_4000_0000, 0, 0, true, 0, None), Out::default());
+        assert_eq!(t.tick(&m, 0x1_4000_0000, 0x5000_0000, 0x0004_0007, false, 0, None), Out::default());
+        let out = t.tick(&m, 0x1_4000_0000, 0x5000_0000, 0x0004_0007, true, 0, None);
+        assert_eq!(out.log.len(), 1);
+        assert!(out.log[0].starts_with("tyres: no drivetrain"), "{:?}", out.log);
+        assert_eq!(t.tick(&m, 0x1_4000_0000, 0x5000_0000, 0x0004_0007, true, 50, None), Out::default());
+    }
+
+    #[test]
+    fn the_tyre_log_stops_at_its_cap_and_says_so_once() {
+        let mut c = CapFile::new(Vec::new(), 10);
+        assert_eq!(c.line("12345"), None);
+        assert_eq!(c.line("abc"), None, "6 + 4 bytes: exactly the cap");
+        let told = c.line("x");
+        assert!(told.is_some_and(|t| t.contains("gta6_wheel-tyres.log reached its 0 MiB cap")));
+        assert_eq!(c.line("y"), None, "told once");
+        assert_eq!(c.get_ref().as_slice(), b"12345\nabc\n");
+        assert_eq!(FILE_CAP, 50 << 20);
     }
 
     #[test]
