@@ -64,6 +64,10 @@ pub(crate) const MAX_WHEELS: u32 = 16;
 pub(crate) const LINE_MS: u64 = 200;
 pub(crate) const RAW_MS: u64 = 1000;
 pub(crate) const SUMMARY_MS: u64 = 1000;
+/// A W+0x1190 change dump (compact lines and raw blocks) at most this often; its main-log lines at most this many
+/// a second.
+pub(crate) const DUMP_MS: u64 = 1000;
+pub(crate) const LOG_PER_SECOND: u32 = 2;
 /// Moving: faster than this (m/s, either way).
 pub(crate) const MOVING: f32 = 1.0;
 /// The data file: its name (next to the log) and its cap.
@@ -269,8 +273,49 @@ pub(crate) struct Tyres {
     next_line: u64,
     next_raw: u64,
     next_summary: u64,
+    /// A W+0x1190 change not dumped yet, and when the next dump may come.
+    dump_pending: bool,
+    next_dump: u64,
+    /// The main log's W+0x1190 lines.
+    log_limit: LogLimit,
     /// Problems already told for this car.
     told: Vec<&'static str>,
+}
+
+/// At most [`LOG_PER_SECOND`] lines a second to the main log; the rest counted and told as `+N more` once the
+/// second is over.
+#[derive(Debug, Default)]
+pub(crate) struct LogLimit {
+    start: u64,
+    n: u32,
+    more: u32,
+}
+
+impl LogLimit {
+    /// The second is over: tells what was held back, starts a new one.
+    pub(crate) fn roll(&mut self, now: u64, out: &mut Vec<String>) {
+        if now.saturating_sub(self.start) >= 1000 {
+            if self.more > 0 {
+                out.push(format!(
+                    "tyres: f1190 +{} more changes in the last second (main log: {LOG_PER_SECOND} a second; all in \
+                     {FILE_NAME})",
+                    self.more
+                ));
+            }
+            *self = LogLimit { start: now, n: 0, more: 0 };
+        }
+    }
+
+    /// `line` if this second still has room, else counted.
+    pub(crate) fn admit(&mut self, now: u64, line: String, out: &mut Vec<String>) {
+        self.roll(now, out);
+        if self.n < LOG_PER_SECOND {
+            self.n += 1;
+            out.push(line);
+        } else {
+            self.more += 1;
+        }
+    }
 }
 
 impl Tyres {
@@ -294,7 +339,7 @@ impl Tyres {
             return Out::default();
         }
         match drivetrain_of(m, base, veh, handle) {
-            Ok(d) => self.poll(m, d.comp, d.sim, now, speed),
+            Ok(d) => self.poll(m, d.comp, d.sim, now, speed, file_open()),
             Err(miss) => {
                 let mut out = Out::default();
                 self.tell(&mut out, "drivetrain", format!("no drivetrain ({})", miss.reason()));
@@ -313,8 +358,9 @@ impl Tyres {
         }
     }
 
-    /// One poll with the drivetrain walked: `o` O, `s` S.
-    pub(crate) fn poll(&mut self, m: &Mem, o: u64, s: u64, now: u64, speed: Option<f32>) -> Out {
+    /// One poll with the drivetrain walked: `o` O, `s` S. `file`: the tyre log still takes lines (not capped or
+    /// failed); without it only the main log's lines are made (no file-only formatting, no block reads).
+    pub(crate) fn poll(&mut self, m: &Mem, o: u64, s: u64, now: u64, speed: Option<f32>, file: bool) -> Out {
         let mut out = Out::default();
         let y = s + SIM_Y;
         let n = match m.u32(o + O_WHEEL_COUNT) {
@@ -329,7 +375,9 @@ impl Tyres {
             (0..u64::from(n)).map(|i| m.u64(s + SIM_WHEELS + 8 * i).filter(|&p| ptr_ok(p)).unwrap_or(0)).collect();
         if !self.found {
             self.found = true;
-            out.file.extend(wheels_block(m, o, s, &wheels));
+            if file {
+                out.file.extend(wheels_block(m, o, s, &wheels));
+            }
             out.log.push(format!(
                 "tyres: {n} wheels (O={o:#x} S={s:#x}); per-wheel data in {FILE_NAME} (every 200 ms while moving, raw \
                  blocks every second, a dump when W+0x1190 changes)"
@@ -338,7 +386,9 @@ impl Tyres {
             for (i, (&new, old)) in wheels.iter().zip(self.wheels.iter().copied().chain(std::iter::repeat(0))).enumerate() {
                 if new != old {
                     let line = format!("tyres: wheel w{i} pointer {old:#x} -> {new:#x}");
-                    out.file.push(line.clone());
+                    if file {
+                        out.file.push(line.clone());
+                    }
                     out.log.push(line);
                 }
             }
@@ -352,11 +402,31 @@ impl Tyres {
                 changes.push(edge_line(i, old, new));
             }
         }
-        let dump = !changes.is_empty();
+        // Each change line goes to the tyre log; to the main log at most 2 a second (then a "+N more" line).
+        self.log_limit.roll(now, &mut out.log);
+        for c in &changes {
+            self.log_limit.admit(now, format!("tyres: {c}"), &mut out.log);
+        }
+        // The dump (compact lines and raw blocks) at most once a second: a flag toggling every frame must not fill
+        // the file before the tyre-shot and detach steps. A change in between is dumped once the second is up.
+        if !changes.is_empty() {
+            self.dump_pending = true;
+        }
+        let dump = file && self.dump_pending && now >= self.next_dump;
         let moving = speed.is_some_and(|v| v.abs() > MOVING);
-        let lines = dump || (moving && now >= self.next_line);
-        let raw = dump || (moving && now >= self.next_raw);
+        let lines = file && (dump || (moving && now >= self.next_line));
+        let raw = file && (dump || (moving && now >= self.next_raw));
         let summary = now >= self.next_summary;
+        if file {
+            out.file.extend(changes.iter().cloned());
+            if !changes.is_empty() && !dump {
+                out.file.push(format!("f1190 dump deferred (at most one a second; next at {} ms)", self.next_dump));
+            }
+        }
+        if dump {
+            self.dump_pending = false;
+            self.next_dump = now + DUMP_MS;
+        }
         if !(lines || raw || summary) {
             return out;
         }
@@ -366,10 +436,6 @@ impl Tyres {
             .enumerate()
             .map(|(i, &w)| if w != 0 { read_sample(m, w, y, i as u64) } else { WheelSample::default() })
             .collect();
-        for c in changes {
-            out.log.push(format!("tyres: {c}"));
-            out.file.push(c);
-        }
         if lines {
             self.next_line = now + LINE_MS;
             out.file.extend(samples.iter().enumerate().map(|(i, s)| compact_line(i, s)));
@@ -469,6 +535,11 @@ impl<W: Write> CapFile<W> {
         None
     }
 
+    /// Capped or failed: takes no more lines.
+    pub(crate) fn is_full(&self) -> bool {
+        self.full
+    }
+
     pub(crate) fn flush(&mut self) {
         let _ = self.w.flush();
     }
@@ -482,13 +553,22 @@ impl<W: Write> CapFile<W> {
 static FILE: Mutex<Option<CapFile<std::io::BufWriter<std::fs::File>>>> = Mutex::new(None);
 /// The file was tried (created, or its creation failed and was told): never tried again this session.
 static FILE_TRIED: AtomicBool = AtomicBool::new(false);
+/// The file takes no more lines (capped, a write error, or not created): the poller skips the file-only work.
+static FILE_CLOSED: AtomicBool = AtomicBool::new(false);
+/// The step markers issued (the runtime thread) and written to the tyre log (the poller).
 static MARKS: AtomicU32 = AtomicU32::new(0);
+static MARKS_WRITTEN: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the tyre log still takes lines (true before it is created).
+pub(crate) fn file_open() -> bool {
+    !FILE_CLOSED.load(Relaxed)
+}
 
 /// Appends `lines` to the tyre log (prefixed with `ms` and `veh`), created (truncated) next to the log on the first
 /// line of this session, then flushes. Nothing before the log exists, after the cap, or if the file cannot be
-/// created (told once). Called only with `research = 1`.
+/// created (told once). Called only with `research = 1`, from the seat poller.
 pub(crate) fn write_file(ms: u64, veh: u64, lines: &[String]) {
-    if lines.is_empty() {
+    if lines.is_empty() || !file_open() {
         return;
     }
     let mut g = FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -508,6 +588,7 @@ pub(crate) fn write_file(ms: u64, veh: u64, lines: &[String]) {
                 ));
             }
             Err(e) => {
+                FILE_CLOSED.store(true, Relaxed);
                 wheel_core::log::line(format!("tyres: {} not created ({e}): no tyre log", path.display()));
                 return;
             }
@@ -520,25 +601,42 @@ pub(crate) fn write_file(ms: u64, veh: u64, lines: &[String]) {
         }
     }
     c.flush();
+    if c.is_full() {
+        FILE_CLOSED.store(true, Relaxed);
+    }
 }
 
-/// What a poll produced, written: the tyre log's lines, then the main log's.
+/// What a poll produced, written: the step markers queued since the last poll and the tyre log's lines, then the
+/// main log's. On the seat poller (`research = 1`).
 pub(crate) fn emit(veh: u64, out: Out) {
-    write_file(wheel_core::log::ms(), veh, &out.file);
+    let mut file = marks_due(&MARKS, &MARKS_WRITTEN).map(mark_line).collect::<Vec<_>>();
+    file.extend(out.file);
+    write_file(wheel_core::log::ms(), veh, &file);
     for l in out.log {
         wheel_core::log::line(l);
     }
 }
 
-/// A step marker (`mark_key`, or View + Up held on a pad): `mark: <n>` in the tyre log and the main log, n = 1, 2,
-/// 3… Only with `research = 1`; from the runtime thread.
+/// The markers issued and not yet written (their numbers, in order); they count as written from now.
+pub(crate) fn marks_due(issued: &AtomicU32, written: &AtomicU32) -> std::ops::RangeInclusive<u32> {
+    let last = issued.load(Relaxed);
+    let from = written.swap(last, Relaxed);
+    from.wrapping_add(1)..=last
+}
+
+/// Research turned off: markers issued and not written are dropped (no file work while off).
+pub(crate) fn drop_marks() {
+    MARKS_WRITTEN.store(MARKS.load(Relaxed), Relaxed);
+}
+
+/// A step marker (`mark_key`, or View + Up held on a pad): `mark: <n>` in the main log at once, and in the tyre log
+/// at the seat poller's next poll (no file work here), n = 1, 2, 3… Only with `research = 1`; from the runtime
+/// thread.
 pub fn research_mark() {
     if !crate::research::on() {
         return;
     }
-    let line = mark_line(next_mark(&MARKS));
-    write_file(wheel_core::log::ms(), crate::player::wheel_vehicle(), std::slice::from_ref(&line));
-    wheel_core::log::line(line);
+    wheel_core::log::line(mark_line(next_mark(&MARKS)));
 }
 
 #[cfg(test)]
@@ -690,7 +788,7 @@ mod tests {
         let mut t = Tyres::default();
         let poll = |f: &Fake, t: &mut Tyres, now, speed| {
             let read = |at, len| f.read(at, len);
-            t.poll(&Mem(&read), O, S, now, speed)
+            t.poll(&Mem(&read), O, S, now, speed, true)
         };
         // Found: the block (the car, then each wheel) and the summary.
         let out = poll(&f, &mut t, 0, None);
@@ -735,16 +833,103 @@ mod tests {
     }
 
     #[test]
+    fn a_flag_toggling_every_poll_dumps_once_a_second_and_the_main_log_gets_2_lines_a_second() {
+        let mut f = car();
+        let mut t = Tyres::default();
+        let poll = |f: &Fake, t: &mut Tyres, now| {
+            let read = |at, len| f.read(at, len);
+            t.poll(&Mem(&read), O, S, now, None, true)
+        };
+        poll(&f, &mut t, 0);
+        let set = |f: &mut Fake, v: u64| f.put(W[0] + W_F1190, &v.to_le_bytes());
+        // The first change: dumped at once.
+        set(&mut f, 1);
+        let out = poll(&f, &mut t, 50);
+        assert_eq!(out.file.len(), 1 + 2 + 2 * BLOCKS.len(), "{:?}", out.file);
+        assert_eq!(out.log, ["tyres: f1190 w0: 0x0 -> 0x1 (set 0x1, cleared 0x0)"]);
+        // Within the second: each change line in the file, the dump deferred; 2 lines a second in the main log.
+        set(&mut f, 0);
+        let out = poll(&f, &mut t, 100);
+        assert_eq!(
+            out.file,
+            ["f1190 w0: 0x1 -> 0x0 (set 0x0, cleared 0x1)", "f1190 dump deferred (at most one a second; next at 1050 ms)"]
+        );
+        assert_eq!(out.log, ["tyres: f1190 w0: 0x1 -> 0x0 (set 0x0, cleared 0x1)"]);
+        for (now, v) in [(150, 1), (200, 0), (250, 1)] {
+            set(&mut f, v);
+            let out = poll(&f, &mut t, now);
+            assert_eq!(out.file.len(), 2, "change + deferred at {now}");
+            assert!(out.log.is_empty(), "over 2 a second at {now}: counted");
+        }
+        // The second is up: the count told, the summary, and the deferred dump once (the flag now reads 1).
+        let out = poll(&f, &mut t, 1050);
+        assert_eq!(out.file.len(), 2 + 2 * BLOCKS.len(), "{:?}", out.file);
+        assert!(out.file[0].starts_with("w0: ") && out.file[0].ends_with("f1190=0x1"), "{}", out.file[0]);
+        assert_eq!(out.log.len(), 2, "{:?}", out.log);
+        assert!(out.log[0].starts_with("tyres: f1190 +3 more changes in the last second"), "{}", out.log[0]);
+        assert!(out.log[1].starts_with("tyres: on="), "{}", out.log[1]);
+        assert_eq!(poll(&f, &mut t, 1100), Out::default(), "nothing pending");
+        // A whole minute of toggling every 50 ms: at most 60 dumps, and 2 main-log lines a second plus the counts.
+        let (mut dumps, mut logged) = (0, 0);
+        for k in 0..1200u64 {
+            set(&mut f, k & 1);
+            let out = poll(&f, &mut t, 2000 + 50 * k);
+            dumps += usize::from(out.file.iter().any(|l| l.starts_with("raw w0 T")));
+            logged += out.log.iter().filter(|l| l.starts_with("tyres: f1190 w0")).count();
+        }
+        assert!(dumps <= 61, "{dumps}");
+        assert!(logged <= 2 * 61, "{logged}");
+    }
+
+    #[test]
+    fn a_closed_tyre_log_skips_the_file_work_but_keeps_the_main_log() {
+        let mut f = car();
+        let lens = std::cell::RefCell::new(Vec::new());
+        let mut t = Tyres::default();
+        let mut poll = |f: &Fake, now, speed| {
+            let read = |at, len| {
+                lens.borrow_mut().push(len);
+                f.read(at, len)
+            };
+            t.poll(&Mem(&read), O, S, now, speed, false)
+        };
+        let out = poll(&f, 0, Some(5.0));
+        assert!(out.file.is_empty(), "{:?}", out.file);
+        assert_eq!(out.log.len(), 2, "the found line and the summary: {:?}", out.log);
+        f.put(W[1] + W_F1190, &4u64.to_le_bytes());
+        let out = poll(&f, 200, Some(5.0));
+        assert!(out.file.is_empty());
+        assert_eq!(out.log, ["tyres: f1190 w1: 0x0 -> 0x4 (set 0x4, cleared 0x0)"]);
+        let out = poll(&f, 1000, Some(5.0));
+        assert!(out.file.is_empty());
+        assert_eq!(out.log.len(), 1, "the summary stays");
+        assert!(lens.borrow().iter().all(|&l| l < IDMAP_LEN), "no block read: {:?}", lens.borrow());
+    }
+
+    #[test]
+    fn queued_markers_are_written_once_in_order() {
+        let (issued, written) = (AtomicU32::new(0), AtomicU32::new(0));
+        assert!(marks_due(&issued, &written).next().is_none());
+        for _ in 0..3 {
+            next_mark(&issued);
+        }
+        assert_eq!(marks_due(&issued, &written).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(marks_due(&issued, &written).next().is_none(), "once");
+        next_mark(&issued);
+        assert_eq!(marks_due(&issued, &written).map(mark_line).collect::<Vec<_>>(), ["mark: 4"]);
+    }
+
+    #[test]
     fn a_bad_wheel_count_is_told_once_and_nothing_else_runs() {
         let mut f = car();
         f.put(O + O_WHEEL_COUNT, &40u32.to_le_bytes());
         let read = |at, len| f.read(at, len);
         let m = Mem(&read);
         let mut t = Tyres::default();
-        let out = t.poll(&m, O, S, 0, Some(5.0));
+        let out = t.poll(&m, O, S, 0, Some(5.0), true);
         assert_eq!(out.log, ["tyres: wheel count O+0x94 = 40: no wheel data for this car"]);
         assert_eq!(out.file, out.log);
-        assert_eq!(t.poll(&m, O, S, 1000, Some(5.0)), Out::default());
+        assert_eq!(t.poll(&m, O, S, 1000, Some(5.0), true), Out::default());
         // Off the car, not linked, or unreadable: nothing, or the reason once.
         assert_eq!(t.tick(&m, 0x1_4000_0000, 0, 0, true, 0, None), Out::default());
         assert_eq!(t.tick(&m, 0x1_4000_0000, 0x5000_0000, 0x0004_0007, false, 0, None), Out::default());

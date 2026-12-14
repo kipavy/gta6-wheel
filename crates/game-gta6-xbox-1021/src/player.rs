@@ -748,6 +748,7 @@ pub(crate) fn start(base: usize) {
             } else {
                 research = crate::research::Research::default();
                 tyres = crate::tyres::Tyres::default();
+                crate::tyres::drop_marks();
             }
             crate::gearbox::calibrate_pending();
             next += Duration::from_millis(POLL_MS);

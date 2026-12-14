@@ -167,7 +167,7 @@ impl MenuRt {
                 let pads = self.pads(t.sdl_on, t.xinput_hooked);
                 self.mark_tick(t, pads);
                 let held = Held { pad: pads & XI_MARK, ..Held::default() };
-                return self.masker.update_with(false, held, t.active, menu::mark_mask(true, pads));
+                return self.masker.update_with(false, held, t.active, menu::mark_mask(t.focused, pads));
             }
             self.masker.clear();
             return Mask::default();
@@ -215,8 +215,8 @@ impl MenuRt {
             wheel: t.raw.map_or(0, |r| r.buttons),
             hat: t.raw.is_some_and(|r| r.pov.is_some()),
         };
-        // The step marker's View + Up (research = 1, the menu closed): hidden from the game, latched like the menu's.
-        let mark = menu::mark_mask(t.user.research && !self.menu.is_open(), pads);
+        // The step marker's View + Up (research = 1, game window focused, the menu closed): hidden from the game, latched like the menu's.
+        let mark = menu::mark_mask(t.user.research && t.focused && !self.menu.is_open(), pads);
         self.masker.update_with(self.menu.is_open(), held, t.active, mark)
     }
 
