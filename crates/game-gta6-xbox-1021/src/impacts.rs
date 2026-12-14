@@ -26,7 +26,8 @@ pub(crate) const IMPACT_POLL_MS: u64 = 4;
 pub(crate) const STILL_MS: u64 = 40;
 /// At most one jolt line this often (ms).
 const LOG_MS: u64 = 500;
-/// Polls whose factor is kept (about 4 s at 4 ms: the 230 game ms looked back at a scale of 0.1 are 2.3 s).
+/// Polls whose factor is kept: about 4 s at 4 ms. The look-back (230 game ms) fits for scales of at least about
+/// 0.06 (230 / 4096); below, it is capped to the oldest poll kept.
 const FACTORS_KEPT: usize = 1024;
 /// A front/rear-only jolt is muted when the scale at its hit is under [`FAST_BELOW`] and changed by more than
 /// [`FAST_CHANGE`] within [`FAST_SPAN_MS`] of game time before (see [`ImpactFeed::scale_changing_fast`]).
@@ -55,6 +56,9 @@ pub(crate) struct ImpactFeed {
     factors: std::collections::VecDeque<(f64, f32)>,
     /// A front/rear jolt muted for a fast-changing scale, not logged yet.
     fast_muted: Option<(f32, f32)>,
+    /// The lateness given with the last frame (game ms; for the tests and the log).
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_err: u64,
 }
 
 impl ImpactFeed {
@@ -86,6 +90,11 @@ impl ImpactFeed {
         let factor = crate::slowmo::speed_factor(Some(factor));
         if let Some(at) = self.clock_at {
             self.clock += 0.5 * f64::from(self.clock_factor + factor) * now_ms.saturating_sub(at) as f64;
+            // Normal play at both ends: back to whole ms (after a slow motion the frames are timed, and their
+            // lateness counted, exactly as in real time again).
+            if self.clock_factor == 1.0 && factor == 1.0 {
+                self.clock = self.clock.round();
+            }
         }
         self.clock_at = Some(now_ms);
         self.clock_factor = factor;
@@ -104,6 +113,7 @@ impl ImpactFeed {
         let Stable::Read(m) = read else { return None };
         let game = self.clock;
         let err = self.last_poll.map_or(wheel_core::impact::MAX_ERR_MS, |g| game_err(game - g, g, game));
+        self.last_err = err;
         self.last_poll = Some(game);
         let Some(m) = m.filter(|m| m.plausible()) else {
             self.det.reset();
@@ -173,7 +183,9 @@ impl ImpactFeed {
             })
         };
         let (_, hit_max) = span(hit_from, hit_to);
-        let from = hit_from - FAST_SPAN_MS;
+        // Capped to the polls kept (a scale under about 0.06).
+        let oldest = self.factors.front().map_or(f64::MIN, |&(at, _)| at);
+        let from = (hit_from - FAST_SPAN_MS).max(oldest);
         let (lo, hi) = span(from, hit_to);
         (hit_max < FAST_BELOW && hi - lo > FAST_CHANGE).then(|| (self.factor_at(from), self.factor_at(hit_to)))
     }
@@ -647,6 +659,39 @@ mod tests {
         let passed = sim(3000, crash_cam, |_| false, 20, shoved(36.1, game_at(1150, crash_cam), 8.0));
         assert_eq!(passed.len(), 1, "{passed:?}");
         assert!(passed[0].0 >= 1150 && passed[0].1.dir > 0.5, "{passed:?}");
+    }
+
+    #[test]
+    fn normal_play_after_a_slow_motion_is_timed_as_before() {
+        // A side hit 1000 ms into a drive; once fresh, once after 1 s of a slow motion at 0.13 (fractional clock).
+        let pos = |t: u64| {
+            let s = t as f32 / 1000.0;
+            let x = if s > 1.0 { 4.0 * (s - 1.0) } else { 0.0 };
+            [100.0 + x, 13.9 * s, 5.0]
+        };
+        let run = |feed: &mut ImpactFeed, start: u64| {
+            let mut out = Vec::new();
+            let mut errs = Vec::new();
+            for t in (0..2000u64).step_by(4) {
+                if let Some(j) = feed.poll_at(VEH, north(pos(t / 17 * 17)), start + t, 1.0, THR) {
+                    out.push(j);
+                }
+                errs.push(feed.last_err);
+            }
+            (out, errs)
+        };
+        let (fresh, fresh_errs) = run(&mut ImpactFeed::default(), 0);
+        let mut after = ImpactFeed::default();
+        for t in (0..1000u64).step_by(4) {
+            after.poll_at(0, Stable::Read(None), t, 0.13, THR);
+        }
+        assert!(after.clock.fract() != 0.0, "the slow motion left a fractional clock");
+        let (later, later_errs) = run(&mut after, 1000);
+        assert_eq!(after.clock.fract(), 0.0, "whole ms again");
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(later, fresh, "the same jolt, the same strength");
+        assert!(later_errs[10..].iter().all(|&e| e == 4), "err 4 ms at 4 ms polls: {:?}", &later_errs[..20]);
+        assert_eq!(later_errs[10..], fresh_errs[10..]);
     }
 
     #[test]

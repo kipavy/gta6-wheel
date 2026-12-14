@@ -1942,8 +1942,12 @@ mod tests {
         let mut gate = SlowGate::default();
         let mut seen = Vec::new();
         for now in (0..4000u64).step_by(4) {
-            if gate.update(Some(scale(now) as f32), false, now).is_some() {
-                t.edge_reset();
+            let s = scale(now) as f32;
+            if let Some(e) = gate.update(Some(s), s < 0.98, now) {
+                // As in production: only a step edge resets the speed track (this aim is one).
+                if e.step() {
+                    t.edge_reset();
+                }
             }
             if now % 16 == 0 {
                 let y = (v * game(now) / 1000.0) as f32;
@@ -1992,8 +1996,11 @@ mod tests {
             let mut seen = Vec::new();
             for now in (0..8000u64).step_by(4) {
                 let scale = if (2000 + lag..6000 + lag).contains(&now) { 0.1 } else { 1.0 };
-                if gate.update(Some(scale), false, now).is_some() {
-                    t.edge_reset();
+                // A weapon wheel (a step): as in production, its edges reset the speed track.
+                if let Some(e) = gate.update(Some(scale), scale < 1.0, now) {
+                    if e.step() {
+                        t.edge_reset();
+                    }
                 }
                 if now % 16 == 0 {
                     let m = heading([0.0, 1.0], pos(now / 17 * 17));
@@ -2006,6 +2013,57 @@ mod tests {
             // Fresh speeds in the slow motion, and after it.
             assert!(seen.iter().any(|&(at, _)| (2400..6000).contains(&at)), "lag {lag}");
             assert!(seen.iter().any(|&(at, _)| (6400..8000).contains(&at)), "lag {lag}");
+        }
+    }
+
+    /// The fresh forward speeds of a car at `kmh` (game speed) for `total` ms: the true scale `scale(t)` and the
+    /// step slots `request(t)` read `lag` ms late; frames every 17 ms at the exact game clock; the loop every 4 ms,
+    /// the speed every 16 ms, the speed track reset at step edges only (as in production).
+    fn fresh_speeds(
+        kmh: f32,
+        total: u64,
+        scale: impl Fn(u64) -> f32,
+        request: impl Fn(u64) -> bool,
+        lag: u64,
+    ) -> Vec<(u64, f32)> {
+        use crate::slowmo::SlowGate;
+        let mut game = vec![0.0f64; total as usize + 1];
+        for t in 1..=total as usize {
+            game[t] = game[t - 1] + f64::from(scale(t as u64 - 1));
+        }
+        let mut t = SpeedTrack::default();
+        let mut gate = SlowGate::default();
+        let mut seen = Vec::new();
+        for now in (0..total).step_by(4) {
+            let read = now.saturating_sub(lag);
+            if let Some(e) = gate.update(Some(scale(read)), request(read), now) {
+                if e.step() {
+                    t.edge_reset();
+                }
+            }
+            if now % 16 == 0 {
+                let y = (f64::from(kmh) / 3.6 * game[(now / 17 * 17) as usize] / 1000.0) as f32;
+                let out = t.sample_scaled(VEH, Some(heading([0.0, 1.0], [0.0, y, 0.0])), now, gate.factor());
+                if let (Some(v), true) = (out, t.fresh) {
+                    seen.push((now, v[1]));
+                }
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn a_ramp_path_edge_read_late_never_reads_a_moving_car_as_stopped() {
+        // 15 km/h. The main scale steps 1.0 → 0.1 at 2000 ms with no step slot low (the ramp path: no reset), and a
+        // crash camera's exit ramps 0.1 → 1.0 over 300 ms from 2000 ms; both read 40 ms late.
+        let step = |t: u64| if t >= 2000 { 0.1 } else { 1.0 };
+        let exit = |t: u64| if t < 2000 { 0.1 } else { (0.1 + 0.003 * (t - 2000) as f32).min(1.0) };
+        for (what, seen) in [
+            ("step", fresh_speeds(15.0, 5000, step, |_| false, 40)),
+            ("exit", fresh_speeds(15.0, 5000, exit, |_| false, 40)),
+        ] {
+            assert!(seen.iter().all(|&(_, v)| v > STOPPED_KMH), "{what}: {seen:?}");
+            assert!(seen.iter().any(|&(at, _)| at > 2500), "{what}: fresh again");
         }
     }
 

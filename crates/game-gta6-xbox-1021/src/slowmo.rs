@@ -223,8 +223,8 @@ impl SlowGate {
         if slow_now {
             self.scale = scale;
         }
-        // The jolt just before the drop, if any (a jolt let through since counts too).
-        let recent = |g: &SlowGate| g.last_jolt.is_some_and(|t| t <= now_ms && t.saturating_add(CANCEL_MS) >= g.since);
+        // The jolt confirmed just before the drop (at most [`CANCEL_MS`] before it, never one let through after it).
+        let recent = |g: &SlowGate| g.last_jolt.is_some_and(|t| t <= g.since && t.saturating_add(CANCEL_MS) >= g.since);
         match (self.slow, slow_now) {
             (false, true) => {
                 self.slow = true;
@@ -626,6 +626,18 @@ mod tests {
     }
 
     #[test]
+    fn a_late_step_never_retracts_a_jolt_let_through_after_the_drop() {
+        let mut g = SlowGate::default();
+        g.update(Some(0.9), false, 1000);
+        g.note_jolt(1020);
+        assert_eq!(g.update(Some(0.5), true, 1060), Some(Edge::BecameStep { cancel: false }));
+        let mut g = SlowGate::default();
+        g.note_jolt(990);
+        g.update(Some(0.9), false, 1000);
+        assert_eq!(g.update(Some(0.5), true, 1060), Some(Edge::BecameStep { cancel: true }), "confirmed before");
+    }
+
+    #[test]
     fn every_entry_and_exit_is_told_and_a_flicker_is_counted() {
         let mut g = SlowGate::default();
         let e = g.update(Some(0.1), true, 1000).expect("entry");
@@ -716,7 +728,6 @@ mod tests {
         assert!(!within(gate_word(g.state()), 4000, 1000), "1000 ms after");
         assert!(!within(gate_word((false, Some(0))), 1000, 1000) && within(gate_word((false, Some(0))), 999, 1000));
     }
-
 
     #[test]
     fn a_slow_motion_of_20_s_is_told_once_with_its_slot() {
