@@ -330,6 +330,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "impacts" => s.impacts = parse_bool(v)?,
         "impact_strength" => s.impact_strength = parse_f32(v, -1.0, 1.0)?,
         "impact_threshold_g" => s.impact_threshold_g = parse_f32(v, 1.0, 20.0)?,
+        "impact_threshold_long_g" => s.impact_threshold_long_g = parse_f32(v, 1.0, 30.0)?,
         "probe" => s.probe = parse_bool(v)?,
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,

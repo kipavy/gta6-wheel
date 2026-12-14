@@ -197,7 +197,7 @@ impl ImpactDetector {
                 return self.restart(f);
             }
             // Waiting: the strongest reading meanwhile sets the jolt (a side or front/rear one before a kerb).
-            if let Some(j) = reading.and_then(|(r, wb)| candidate(&r, &wb, thr)) {
+            if let Some(j) = reading.filter(|(r, wb)| !clock_like(r, wb)).and_then(|(r, _)| jolt_of(&r, thr)) {
                 if (!j.kerb && p.best.kerb) || (j.kerb == p.best.kerb && j.g_net > p.best.g_net) {
                     p.best = j;
                 }
@@ -209,7 +209,10 @@ impl ImpactDetector {
             return None;
         }
         if let Some((r, wb)) = reading {
-            if let Some(best) = candidate(&r, &wb, thr) {
+            if let Some(best) = jolt_of(&r, thr) {
+                if clock_like(&r, &wb) {
+                    return self.restart(f);
+                }
                 self.pending = Some(Pending { c: f, vb: wb.v, frac_b: wb.frac, dv: r.dv, best });
             }
         }
@@ -268,7 +271,7 @@ impl ImpactDetector {
         let part = |ax: V3, g: f32, n: f32| scale(ax, n.copysign(g) * mid * G);
         let raw = dv;
         let dv = plus(plus(part(c.right, gl, nl), part(c.fwd, gf, nf)), part(c.up, gu, nu));
-        let r = Reading { g: [gl, gf, gu], net: [nl, nf, nu], dv, raw };
+        let r = Reading { g: [gl, gf, gu], net: [nl, nf, nu], dv, raw, va: wa.v };
         r.g.iter().chain(r.net.iter()).all(|v| v.is_finite()).then_some((r, wb))
     }
 }
@@ -282,6 +285,8 @@ struct Reading {
     dv: V3,
     /// The raw velocity change (world, m/s).
     raw: V3,
+    /// The velocity of the window after (world, m/s).
+    va: V3,
 }
 
 /// A window's velocity (world, m/s) and how far off it can be, as a share of itself (its ends' times are each only
@@ -300,23 +305,21 @@ fn window(a: &Frame, b: &Frame) -> Option<Window> {
     Some(Window { v, frac })
 }
 
-/// A velocity change along the travel (cosine with the velocity before at least this) and under [`SCALE_SHARE`] of
-/// it reads like the game's clock changing against the wall clock (a stutter with a clamped game step, slow
-/// motion): every position then moves k times as far, the apparent velocity steps to k x v. Never a candidate.
+/// A velocity change along the travel (cosine with the faster window's velocity at least this) and under
+/// [`SCALE_SHARE`] of that speed reads like the game's clock changing against the wall clock (a stutter with a
+/// clamped game step, slow motion): every position then moves k times as far, the apparent velocity steps to k x v.
+/// Never a candidate, and the history starts over (a rebound measured against the slowed window would be one).
 pub const SCALE_COS: f32 = 0.95;
 pub const SCALE_SHARE: f32 = 0.9;
 /// Under this speed (m/s) a clock change cannot be told: no such guard.
 const SCALE_MIN_MPS: f32 = 1.0;
 
-/// The candidate jolt for a reading (`wb` the window before), None if it is under the thresholds or looks like a
-/// change of the game's clock.
-fn candidate(r: &Reading, wb: &Window, thr: Thresholds) -> Option<Jolt> {
-    let (vb, raw) = (norm(wb.v), norm(r.raw));
-    let along = vb >= SCALE_MIN_MPS && raw > 0.0 && dot(r.raw, wb.v).abs() >= SCALE_COS * raw * vb;
-    if along && raw <= SCALE_SHARE * vb {
-        return None;
-    }
-    jolt_of(r, thr)
+/// Whether a reading looks like a change of the game's clock (see [`SCALE_SHARE`]): measured against the faster of
+/// the two windows, so a car stopped dead (or shoved from a stop) is never one.
+fn clock_like(r: &Reading, wb: &Window) -> bool {
+    let fast = if norm(r.va) >= norm(wb.v) { r.va } else { wb.v };
+    let (v, raw) = (norm(fast), norm(r.raw));
+    v >= SCALE_MIN_MPS && raw > 0.0 && raw <= SCALE_SHARE * v && dot(r.raw, fast).abs() >= SCALE_COS * raw * v
 }
 
 /// The jolt for a reading over the thresholds (side or front/rear first, else a kerb), None under them. The
