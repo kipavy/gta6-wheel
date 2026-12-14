@@ -111,6 +111,12 @@ pub struct Settings {
     pub autodrive_follow: bool,
     /// The follow's largest force (0..1 of the wheel's full force).
     pub autodrive_follow_strength: f32,
+    /// Tyre feel (0..100): the front tyres' self-aligning torque takes over from the speed spring with speed.
+    pub tyre_feel: u32,
+    /// Surface feel (0..100): a road texture off the road (grass, dirt).
+    pub surface_feel: u32,
+    /// Damage feel (0..100): a flat tyre's pull and vibration.
+    pub damage_feel: u32,
     pub probe: bool,
     pub probe_env: bool,
     pub fake_wheel: bool,
@@ -185,6 +191,9 @@ fn builtin() -> Settings {
         autodrive: true,
         autodrive_follow: true,
         autodrive_follow_strength: 0.3,
+        tyre_feel: 60,
+        surface_feel: 50,
+        damage_feel: 60,
         probe: false,
         probe_env: false,
         fake_wheel: false,
@@ -398,6 +407,9 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "autodrive_follow_strength" => {
             s.autodrive_follow_strength = parse_f32(v, AUTODRIVE_FOLLOW_STRENGTH.0, AUTODRIVE_FOLLOW_STRENGTH.1)?
         }
+        "tyre_feel" => s.tyre_feel = parse_pct(v)?,
+        "surface_feel" => s.surface_feel = parse_pct(v)?,
+        "damage_feel" => s.damage_feel = parse_pct(v)?,
         "probe" => s.probe = parse_bool(v)?,
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
@@ -530,7 +542,9 @@ weight_by_mass = 1
 weight_max = 2
 # Directional impacts (real wheel): when the car is shoved (side hit, rear-end, kerb) the wheel gives a short kick
 # the way the car is shoved (hit on its left: kick to the right); a front or rear hit and a kerb a short
-# back-and-forth. impact_strength -1..1 (negative: the other way round, if the kick goes toward the hit);
+# back-and-forth. impact_strength -1..1 (negative: the other way round, if the kick goes toward the hit; a negative
+# value, like an inverted steering axis, also reverses the tyre forces: if the wheel pushes away from centre while
+# driving, make impact_strength negative);
 # impact_threshold_g 1..20 (hard braking is about 1 g, cornering up to about 1.2 g). Each kick is logged with its
 # g values (at most 2 a second). 0 = off.
 impacts = 1
@@ -550,6 +564,15 @@ autodrive = 1
 # the wheel's full force). 0 = the wheel is left alone.
 autodrive_follow = 1
 autodrive_follow_strength = 0.3
+# Tyres and road (0..100; real wheel, while driving; fake wheel: computed and logged only). tyre_feel: the front
+# tyres' self-aligning torque takes over from the speed spring with speed (lighter when the fronts slide); its
+# direction follows impact_strength's sign and the steering axis invert: if the wheel pushes away from centre while
+# driving, make impact_strength negative.
+# surface_feel: a road texture off the road (grass, dirt). damage_feel: a flat tyre's pull and vibration, and the
+# wheelspin rumble.
+tyre_feel = 60
+surface_feel = 50
+damage_feel = 60
 
 [debug]
 probe = 0
@@ -1048,6 +1071,21 @@ mod tests {
         assert!(s.autodrive_follow);
         assert_eq!(s.autodrive_follow_strength, 0.3);
         for key in ["\nautodrive_follow = 1\n", "\nautodrive_follow_strength = 0.3\n"] {
+            assert!(Settings::DEFAULT_INI.contains(key), "documented in the default ini: {key:?}");
+        }
+    }
+
+    #[test]
+    fn tyre_keys_parse_as_percentages() {
+        let d = Settings::default();
+        assert_eq!((d.tyre_feel, d.surface_feel, d.damage_feel), (60, 50, 60));
+        let (s, w) = Settings::parse("tyre_feel = 0\nsurface_feel = 100\ndamage_feel = 35");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!((s.tyre_feel, s.surface_feel, s.damage_feel), (0, 100, 35));
+        let (s, w) = Settings::parse("tyre_feel = 101\nsurface_feel = -1\ndamage_feel = x");
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert_eq!(s, Settings::default());
+        for key in ["\ntyre_feel = 60\n", "\nsurface_feel = 50\n", "\ndamage_feel = 60\n"] {
             assert!(Settings::DEFAULT_INI.contains(key), "documented in the default ini: {key:?}");
         }
     }

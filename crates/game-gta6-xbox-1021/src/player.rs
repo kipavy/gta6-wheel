@@ -653,6 +653,7 @@ pub(crate) fn start(base: usize) {
         let mut mass = crate::vehicle::MassTrack::default();
         let mut research = crate::research::Research::default();
         let mut tyres = crate::tyres::Tyres::default();
+        let mut feel = crate::tyres::Feel::default();
         let mut direct = crate::steering::News::default();
         let mut autodrive = crate::autodrive::Detect::default();
         let mut next = Instant::now();
@@ -734,6 +735,18 @@ pub(crate) fn start(base: usize) {
             } else {
                 walk_time.restart();
             }
+            // Phase 2 force feedback: the tyre signals of the vehicle the wheel drives (reads only), published with
+            // their time for the runtime; nothing while paused (the walk reads the pause flags: NotInPlay) or while
+            // the time scale reads 0.
+            let (state, lines) = if IN_PLAY.load(Acquire) && !crate::slowmo::time_stopped() {
+                feel.poll(&mem, veh, handle, link.comp, link.sim, ms())
+            } else {
+                (None, Vec::new())
+            };
+            crate::tyres::publish_feel(veh, handle, ms(), state);
+            for line in lines {
+                wheel_core::log::line(line);
+            }
             // Discovery build (`research = 1`): reads only, after the walk is timed; state kept while paused.
             if crate::research::on() {
                 if IN_PLAY.load(Acquire) {
@@ -781,6 +794,8 @@ pub(crate) fn start(base: usize) {
         let mut scale_told = false;
         loop {
             let (scale, reads) = crate::slowmo::time_scale(&mut slots);
+            // A pause reads 0 on the main scale: the tyre feel publishes nothing then.
+            crate::slowmo::publish_stopped(&reads);
             let now_ms = ms();
             if !scale_told {
                 scale_told = true;

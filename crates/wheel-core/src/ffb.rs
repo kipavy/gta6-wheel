@@ -11,6 +11,16 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
     };
     let speed = if car.speed_fraction.is_nan() { 0.0 } else { car.speed_fraction.clamp(0.0, 1.0) };
 
+    // The tyres (phase 2): the aligning torque, the surface, flats and wheelspin; None: nothing (as before).
+    // The steady forces as a ramp eased them (`steady`), else as the state gives them.
+    let tyre = car.tyres.map(|t| {
+        let mut out = crate::tyre::effects(&t.state, t.game_ms, s);
+        if let Some(st) = t.steady {
+            (out.blend, out.sat, out.pull) = (st.blend, st.sat, st.pull);
+        }
+        (out, t.time_factor)
+    });
+
     // Heavier wheel by vehicle mass (1.0 while the mass is not read: as before), on the whole speed curve.
     let weight = weight_factor(car.mass_kg, s);
     let raw_pct = s.spring as f32 + s.spring_speed as f32 * speed;
@@ -21,6 +31,11 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
         weighted.min(raw_pct.clamp(0.0, 100.0).max(SPRING_WEIGHT_CAP_PCT))
     } else {
         weighted
+    };
+    // With speed the aligning torque takes over the centring: the spring keeps SPRING_KEEP of itself at full blend.
+    let spring_pct = match tyre {
+        Some((t, _)) if t.blend > 0.0 => spring_pct * (1.0 - (1.0 - crate::tyre::SPRING_KEEP) * t.blend.min(1.0)),
+        _ => spring_pct,
     };
     // In steps of 1% (100 units): the speed changes every tick, the spring needs no finer steps.
     // End stop past the game's full lock (real wheel, lock known): stiffer the further past, capped.
@@ -51,18 +66,52 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
         }
     }
 
+    // The tyres' periodic effects ride the shake channel with the game's rumble: summed, at the loudest one's period.
+    // Their frequencies run in game time (slowed in slow motion, as the jolts are).
+    if let Some((t, factor)) = tyre {
+        let factor = if factor.is_finite() { factor.clamp(TIME_FACTOR_MIN, 1.0) } else { 1.0 };
+        let mut loudest = (shake_magnitude, shake_period_us);
+        let mut add = |mag: u32, period_us: u32| {
+            if mag > 0 && period_us > 0 {
+                shake_magnitude = shake_magnitude.saturating_add(mag);
+                if mag > loudest.0 {
+                    loudest = (mag, period_us);
+                }
+            }
+        };
+        let periodic = |share: f32, hz: f32| -> (u32, u32) {
+            let mag = (share.clamp(0.0, 1.0) * 10_000.0).round() as u32;
+            // In 1 Hz steps (at least 1 Hz): the period does not change on every tick.
+            let hz = (hz * factor).round().max(1.0);
+            (mag, if hz.is_finite() && hz > 0.0 { (1e6 / hz).round().min(u32::MAX as f32) as u32 } else { 0 })
+        };
+        for (share, hz) in [t.texture, t.flat_vib].into_iter().flatten() {
+            let (m, p) = periodic(share, hz);
+            add(m, p);
+        }
+        if t.spin {
+            // Scaled by `rumble` and by `damage_feel` (0 silences it).
+            let mag = (crate::tyre::SPIN_SHARE * s.rumble.min(100) as f32 * s.damage_feel.min(100) as f32).round() as u32;
+            let period = (crate::tyre::SPIN_PERIOD_US as f32 / factor).round() as u32;
+            add(mag, period);
+        }
+        shake_period_us = loudest.1;
+    }
+
     // Directional impacts (`impacts = 1`): the jolt being played, if any.
-    let constant = match car.jolt {
+    let jolt = match car.jolt {
         Some((j, elapsed)) if s.impacts => jolt_force(&j, elapsed, s),
         _ => 0,
     };
-    // While a jolt plays: the game's shake is silenced (the kick is felt clean), and the kick fits in what the
-    // spring leaves of the device's 10000 (the spring is never weakened: the end stop stays).
+    // The tyres' steady forces (aligning torque, flat pull) in the device's direction, as the jolts.
+    let tyre_force = tyre.map_or(0, |(t, _)| device_force(t.sat + t.pull, s));
+    // Everything fits in what the spring leaves of the device's 10000 (the spring is never weakened: the end stop
+    // stays). While a jolt plays the shakes are silenced (the kick is felt clean).
     let room = (10_000 - spring_coeff).max(0);
-    let constant = constant.clamp(-room, room);
-    if constant != 0 {
+    if jolt.clamp(-room, room) != 0 {
         shake_magnitude = 0;
     }
+    let constant = jolt.saturating_add(tyre_force).clamp(-room, room);
 
     Effects {
         spring_coeff,
@@ -94,6 +143,9 @@ pub fn compute_riding(jolt: Option<(crate::impact::Jolt, u64)>, s: &Settings) ->
 /// servo's force, [`Follow::tick`]) in place of the centring spring (a spring toward the centre would fight it), the
 /// damper and the game's rumble as when driving, and the jolt being played, if any, on top of the servo's force.
 pub fn compute_follow(car: Option<&CarState>, rumble: (u16, u16), follow: i32, s: &Settings) -> Effects {
+    // No tyre effects while the game drives: the servo alone turns the wheel.
+    let car = car.map(|c| CarState { tyres: None, ..*c });
+    let car = car.as_ref();
     let base = compute(car, rumble, s);
     if !s.ffb {
         return base;
@@ -104,6 +156,21 @@ pub fn compute_follow(car: Option<&CarState>, rumble: (u16, u16), follow: i32, s
     };
     let constant = follow.saturating_add(jolt).clamp(-10_000, 10_000);
     Effects { spring_coeff: 0, constant, ..base }
+}
+
+/// The tyres' vibrations slow down with the game's time factor, at most this far (a paused game holds its last state).
+pub const TIME_FACTOR_MIN: f32 = 0.05;
+
+/// A steady force given as a share of the full force (+ right) in device units: in the direction the jolts use (a
+/// negative `impact_strength` or an inverted steering axis turn it round), in steps of 100, within the device's range.
+pub fn device_force(share: f32, s: &Settings) -> i32 {
+    if !share.is_finite() {
+        return 0;
+    }
+    let dir = if s.impact_strength < 0.0 { -1.0 } else { 1.0 };
+    let push = share.clamp(-1.0, 1.0) * dir;
+    let push = if s.axis_steer.invert { -push } else { push };
+    ((push * 100.0).round() as i32).saturating_mul(100).clamp(-10_000, 10_000)
 }
 
 /// The auto-drive follow: the target is slewed at most this fast (wheel degrees per second).
@@ -1028,6 +1095,210 @@ mod tests {
         // No force feedback: nothing.
         off.ffb = false;
         assert_eq!(compute_follow(Some(&car(0.2)), (0, 0), 2500, &off), Effects::default());
+    }
+
+    use crate::tyre::{test_state, texture, Steady, TyreFeel, TyreState, ALPHA_DEADBAND_DEG, FLAT_PULL, SAT_PEAK_DEG, SPIN_PERIOD_US};
+
+    /// The peak of the torque after the slip-angle deadband.
+    const PEAK: f32 = SAT_PEAK_DEG + ALPHA_DEADBAND_DEG;
+
+    /// The tyre tests' settings: spring 30 + 40 with speed, every tyre setting at 100, rumble 50.
+    fn ts() -> Settings {
+        Settings { ffb: true, spring: 30, spring_speed: 40, tyre_feel: 100, surface_feel: 100, damage_feel: 100, ..d() }
+    }
+
+    fn tyred(speed: f32, t: TyreState) -> CarState {
+        CarState { tyres: Some(TyreFeel { state: t, game_ms: 0, time_factor: 1.0, steady: None }), ..car(speed) }
+    }
+
+    #[test]
+    fn the_tyre_feel_takes_over_the_spring_with_speed_and_self_centres() {
+        let s = ts();
+        // At speed, at the peak slip angle: the spring keeps 40% (70% -> 28%), the aligning torque 17% of full force.
+        let e = compute(Some(&tyred(1.0, test_state(80.0, PEAK))), (0, 0), &s);
+        assert_eq!((e.spring_coeff, e.constant), (2800, 1700), "right slip: pushed right (+), back toward the centre");
+        let e = compute(Some(&tyred(1.0, test_state(80.0, -PEAK))), (0, 0), &s);
+        assert_eq!((e.spring_coeff, e.constant), (2800, -1700));
+        // The default tyre_feel (60): spring 70% x (1 - 0.6 x 0.6) = 44.8% -> 4500, torque 0.6 x 17% = 10.2% -> 1000.
+        let mut sixty = s.clone();
+        sixty.tyre_feel = 60;
+        let e = compute(Some(&tyred(1.0, test_state(80.0, PEAK))), (0, 0), &sixty);
+        assert_eq!((e.spring_coeff, e.constant), (4500, 1000));
+        // Under 5 km/h, or tyre_feel = 0: exactly the spring as before.
+        assert_eq!(compute(Some(&tyred(0.0, test_state(3.0, PEAK))), (0, 0), &s), compute(Some(&car(0.0)), (0, 0), &s));
+        let mut off = s.clone();
+        off.tyre_feel = 0;
+        assert_eq!(compute(Some(&tyred(1.0, test_state(80.0, PEAK))), (0, 0), &off), compute(Some(&car(1.0)), (0, 0), &off));
+        // Understeer: past the peak the wheel goes light.
+        let slide = compute(Some(&tyred(1.0, test_state(80.0, 25.0))), (0, 0), &s).constant;
+        assert!(slide > 0 && slide < 1500, "{slide}");
+        // The device's direction as for the jolts: an inverted steering axis or a negative impact_strength turn it.
+        let mut inv = s.clone();
+        inv.axis_steer.invert = true;
+        assert_eq!(compute(Some(&tyred(1.0, test_state(80.0, PEAK))), (0, 0), &inv).constant, -1700);
+        inv.impact_strength = -0.7;
+        assert_eq!(compute(Some(&tyred(1.0, test_state(80.0, PEAK))), (0, 0), &inv).constant, 1700);
+        // No force feedback: nothing.
+        let mut none = s.clone();
+        none.ffb = false;
+        assert_eq!(compute(Some(&tyred(1.0, test_state(80.0, PEAK))), (0, 0), &none), Effects::default());
+    }
+
+    #[test]
+    fn tyre_forces_sum_with_the_jolt_and_are_clamped_to_the_device() {
+        let s = ts();
+        let hit = |dir: f32, t: TyreState| CarState { jolt: Some((jolt(dir, 1.0, 100, false), 10)), ..tyred(1.0, t) };
+        // Spring 2800 leaves 7200: 7000 + 1700 is cut there; the other way 1700 - 7000.
+        let e = compute(Some(&hit(1.0, test_state(80.0, PEAK))), (0, 0), &s);
+        assert_eq!((e.spring_coeff, e.constant), (2800, 7200));
+        assert_eq!(compute(Some(&hit(-1.0, test_state(80.0, PEAK))), (0, 0), &s).constant, -5300);
+        // A front-left flat pulls left; with the torque.
+        let mut fl = test_state(80.0, 0.0);
+        if let Some(w) = fl.wheels[0].as_mut() {
+            w.integrity = 0.0;
+        }
+        assert_eq!(compute(Some(&tyred(1.0, fl)), (0, 0), &s).constant, -(FLAT_PULL * 10_000.0).round() as i32);
+        let mut fr = test_state(80.0, PEAK);
+        if let Some(w) = fr.wheels[1].as_mut() {
+            w.integrity = 0.0;
+        }
+        assert_eq!(compute(Some(&tyred(1.0, fr)), (0, 0), &s).constant, 1700 + 800);
+        // No spring at all: the whole device range, never past it.
+        let mut free = s.clone();
+        free.spring = 0;
+        free.spring_speed = 0;
+        free.impact_strength = 1.0;
+        let e = compute(Some(&hit(1.0, test_state(80.0, PEAK))), (0, 0), &free);
+        assert_eq!((e.spring_coeff, e.constant), (0, 10_000));
+        let e = compute(Some(&hit(-1.0, test_state(80.0, -PEAK))), (0, 0), &free);
+        assert_eq!(e.constant, -10_000);
+        // Steps of 100 everywhere.
+        for a in [0.3f32, 1.7, 4.4, 9.9, 33.3] {
+            assert_eq!(compute(Some(&tyred(0.77, test_state(61.0, a))), (0, 0), &s).constant % 100, 0, "{a}");
+        }
+    }
+
+    #[test]
+    fn the_surface_and_flat_vibrations_ride_the_shake_channel_in_game_time() {
+        let mut s = ts();
+        s.rumble = 50;
+        let mut off = test_state(80.0, 0.0);
+        if let Some(w) = off.wheels[0].as_mut() {
+            w.offroad = true;
+            w.material = 0x15;
+        }
+        let (amp, hz) = texture(off.speed_kmh(), 0x15, 0, 100);
+        let mag = (amp * 10_000.0).round() as u32;
+        let e = compute(Some(&tyred(1.0, off)), (0, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us), (mag, (1e6 / hz.round()).round() as u32), "in 1 Hz steps");
+        let played = 1e6 / e.shake_period_us as f32;
+        assert!((played - played.round()).abs() < 0.01, "a whole number of Hz: {played}");
+        // Slow motion at half speed: half the frequency.
+        let slow = CarState { tyres: Some(TyreFeel { state: off, game_ms: 0, time_factor: 0.5, steady: None }), ..car(1.0) };
+        assert_eq!(compute(Some(&slow), (0, 0), &s).shake_period_us, (1e6 / (hz * 0.5).round()).round() as u32);
+        // With the game's louder rumble: summed, at the loudest's period.
+        let e = compute(Some(&tyred(1.0, off)), (65_535, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us), (5000 + mag, 60_000));
+        // A jolt silences every shake while it plays; the aligning torque does not silence the game's rumble.
+        let hit = CarState { jolt: Some((jolt(1.0, 1.0, 100, false), 10)), ..tyred(1.0, off) };
+        assert_eq!(compute(Some(&hit), (65_535, 0), &s).shake_magnitude, 0);
+        let e = compute(Some(&tyred(1.0, test_state(80.0, PEAK))), (65_535, 0), &s);
+        assert_eq!((e.constant, e.shake_magnitude, e.shake_period_us), (1700, 5000, 60_000));
+        // A flat: at the wheel's rotation frequency, 4%.
+        let mut rl = test_state(80.0, 0.0);
+        if let Some(w) = rl.wheels[2].as_mut() {
+            w.integrity = 0.0;
+            w.omega = std::f32::consts::TAU * 12.0;
+        }
+        let e = compute(Some(&tyred(1.0, rl)), (0, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us, e.constant), (400, 83_333, 0));
+        // On the road, intact: no shake.
+        let e = compute(Some(&tyred(1.0, test_state(80.0, 0.0))), (0, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us), (0, 0));
+    }
+
+    #[test]
+    fn wheelspin_rumbles_on_the_rumble_channel_scaled_by_rumble_and_damage_feel() {
+        let mut s = ts();
+        s.rumble = 50;
+        let burnout = TyreState { burnout: true, ..test_state(80.0, 0.0) };
+        let e = compute(Some(&tyred(1.0, burnout)), (0, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us), (1000, SPIN_PERIOD_US));
+        let mut spin = test_state(40.0, 0.0);
+        if let Some(w) = spin.wheels[3].as_mut() {
+            w.slipk = 4.0;
+        }
+        assert_eq!(compute(Some(&tyred(0.5, spin)), (0, 0), &s).shake_magnitude, 1000);
+        // damage_feel scales it too; 0 silences it.
+        s.damage_feel = 50;
+        assert_eq!(compute(Some(&tyred(1.0, burnout)), (0, 0), &s).shake_magnitude, 500);
+        s.damage_feel = 0;
+        let e = compute(Some(&tyred(1.0, burnout)), (0, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us), (0, 0));
+        s.damage_feel = 100;
+        s.rumble = 0;
+        let e = compute(Some(&tyred(1.0, burnout)), (0, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us), (0, 0));
+    }
+
+    #[test]
+    fn reversing_gives_no_tyre_torque_and_the_plain_spring() {
+        let s = ts();
+        for kmh in [10.0f32, 30.0] {
+            for alpha in [-PEAK, -3.0, 3.0, PEAK, 20.0] {
+                let e = compute(Some(&tyred(0.4, test_state(-kmh, alpha))), (0, 0), &s);
+                assert_eq!(e, compute(Some(&car(0.4)), (0, 0), &s), "reversing at {kmh} km/h, steered {alpha}");
+                assert_eq!(e.constant, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_ramped_steady_forces_replace_the_states() {
+        let s = ts();
+        // Half-way through a ramp: half the hand-over (70% x (1 - 0.6 x 0.5) = 49%) and half the torque.
+        let half = Steady { blend: 0.5, sat: 0.09, pull: 0.0 };
+        let c = CarState {
+            tyres: Some(TyreFeel { state: test_state(80.0, PEAK), game_ms: 0, time_factor: 1.0, steady: Some(half) }),
+            ..car(1.0)
+        };
+        let e = compute(Some(&c), (0, 0), &s);
+        assert_eq!((e.spring_coeff, e.constant), (4900, 900));
+        // Eased out on a dropped state (no wheels): the last forces fading, nothing periodic.
+        let fading = CarState {
+            tyres: Some(TyreFeel { state: TyreState::default(), game_ms: 0, time_factor: 1.0, steady: Some(half) }),
+            ..car(1.0)
+        };
+        let e = compute(Some(&fading), (0, 0), &s);
+        assert_eq!((e.spring_coeff, e.constant, e.shake_magnitude), (4900, 900, 0));
+        // Fully out: the plain spring.
+        let out = CarState {
+            tyres: Some(TyreFeel { state: TyreState::default(), game_ms: 0, time_factor: 1.0, steady: Some(Steady::default()) }),
+            ..car(1.0)
+        };
+        assert_eq!(compute(Some(&out), (0, 0), &s), compute(Some(&car(1.0)), (0, 0), &s));
+    }
+
+    #[test]
+    fn zero_tyre_settings_change_nothing() {
+        let s = Settings { tyre_feel: 0, surface_feel: 0, damage_feel: 0, ..ts() };
+        let mut t = test_state(80.0, PEAK);
+        if let Some(w) = t.wheels[0].as_mut() {
+            w.integrity = 0.0;
+            w.offroad = true;
+            w.material = 0xb9;
+        }
+        for (speed, rumble) in [(1.0, (0, 0)), (0.5, (30_000, 0)), (0.0, (0, 65_535))] {
+            assert_eq!(compute(Some(&tyred(speed, t)), rumble, &s), compute(Some(&car(speed)), rumble, &s), "{speed}");
+        }
+    }
+
+    #[test]
+    fn the_follow_and_riding_get_no_tyre_effects() {
+        let s = ts();
+        let t = tyred(1.0, test_state(80.0, PEAK));
+        assert_eq!(compute_follow(Some(&t), (0, 0), 1200, &s), compute_follow(Some(&car(1.0)), (0, 0), 1200, &s));
+        assert_eq!(compute_follow(Some(&t), (0, 0), 1200, &s).constant, 1200);
     }
 
     #[test]

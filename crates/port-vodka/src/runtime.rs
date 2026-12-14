@@ -354,6 +354,14 @@ pub fn run(dir: &Path) {
     // The follow's short gaps, and the hand-back's refused-gear line.
     let mut follow_gap = drive::FollowGap::default();
     let mut hand_back = drive::HandBack::default();
+    // The tyre effects (phase 2): the game's clock (ms, slowed in slow motion) and when it last advanced, the "feel
+    // on" line told for this seating, the fake wheel's tyre lines.
+    let mut game_clock_ms = 0.0f64;
+    let mut clock_at = Instant::now();
+    let mut feel_told = false;
+    let mut tyre_news = drive::TyreNews::default();
+    // Eases the aligning torque, the spring hand-over and the flat pull in and out (reversing, stale, dropped).
+    let mut tyre_ramp = wheel_core::tyre::TyreRamp::default();
     let mut next_tick = Instant::now();
 
     loop {
@@ -412,6 +420,9 @@ pub fn run(dir: &Path) {
             trust.reset();
             told_handbrake = false;
             riding_told = false;
+            feel_told = false;
+            tyre_news.reset();
+            tyre_ramp.reset();
             handbrake_held = pedals::HoldState::default();
             after_pilot.clear();
             play.reset();
@@ -790,6 +801,45 @@ pub fn run(dir: &Path) {
         } else {
             None
         };
+        // The tyres, the surface and damage (phase 2): from the poller's state while driving, not while the game's
+        // auto-drive drives (nor as a passenger: no state then). Vibrations run in game time (the jolts' slow motion).
+        let clock_now = Instant::now();
+        let factor = game::time_factor();
+        let real_dt_s = clock_now.saturating_duration_since(clock_at).as_secs_f32();
+        game_clock_ms += f64::from(real_dt_s) * 1000.0 * f64::from(factor);
+        clock_at = clock_now;
+        let state = if in_car && !autodrive { game::tyre_state() } else { None };
+        // The steady forces through the ramp: live while the fronts roll forward; on reversing, a stale or a dropped
+        // state the last ones ease to 0 over 0.3 s (a dropped state keeps a wheel-less state while easing out).
+        let live = state.filter(|t| t.forward()).map(|t| wheel_core::tyre::effects(&t, game_clock_ms as u64, &s).steady());
+        let was_active = tyre_ramp.active();
+        let steady = tyre_ramp.step(live, real_dt_s);
+        let feel = state
+            .or_else(|| was_active.then(wheel_core::tyre::TyreState::default))
+            .map(|state| wheel_core::tyre::TyreFeel {
+                state,
+                game_ms: game_clock_ms as u64,
+                time_factor: factor,
+                steady: Some(steady),
+            });
+        let tyre_out = feel.map(|f| {
+            let mut o = wheel_core::tyre::effects(&f.state, f.game_ms, &s);
+            (o.blend, o.sat, o.pull) = (steady.blend, steady.sat, steady.pull);
+            o
+        });
+        game::set_tyre_sat(tyre_out.map(|o| o.sat));
+        if feel.is_some() && !feel_told {
+            feel_told = true;
+            log::line(drive::tyre_feel_line(&s, user.fake_wheel));
+        }
+        // The fake wheel: computed and logged, not applied.
+        if user.fake_wheel {
+            if let (Some(f), Some(o)) = (feel, tyre_out) {
+                if tyre_news.due(started.elapsed().as_millis() as u64, &o, &f.state) {
+                    log::line(drive::tyre_fake_line(&o, &f.state));
+                }
+            }
+        }
         if user.fake_wheel {
             if let Some(t) = follow_deg {
                 if follow_logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
@@ -835,6 +885,8 @@ pub fn run(dir: &Path) {
                 c.mass_kg = mass;
                 // The jolt being played, while it lasts.
                 c.jolt = jolt_now;
+                // The tyres (the follow and riding leave them out).
+                c.tyres = feel;
             }
             // The title's rumble request: from the SDL pads (any of them, VODKA routes it to the last pad used) on
             // the SDL path, else from the XInput virtual pad.

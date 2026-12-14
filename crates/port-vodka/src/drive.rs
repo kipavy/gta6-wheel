@@ -5,6 +5,7 @@ use wheel_core::pedals;
 use wheel_core::settings::Settings;
 use wheel_core::shaping::{self, full_lock_wheel_deg, to_pad, LockUnit, VehicleSteer};
 use wheel_core::types::{CarState, GearCommand, GearMode, PadOut, ShifterOut, WheelInput};
+use wheel_core::tyre::{TyreOut, TyreState};
 
 use crate::fakewheel;
 use game_gta6_xbox_1021::PlayerVehicle;
@@ -391,6 +392,63 @@ impl WeightNews {
     }
 }
 
+/// The line told once per seating when the tyre signals first come in.
+pub(crate) fn tyre_feel_line(s: &Settings, fake_wheel: bool) -> String {
+    format!(
+        "tyres: feel on (tyre_feel {}, surface_feel {}, damage_feel {}; {})",
+        s.tyre_feel,
+        s.surface_feel,
+        s.damage_feel,
+        if fake_wheel { "fake wheel: computed and logged, not applied" } else { "real wheel" }
+    )
+}
+
+/// The fake wheel's tyre line: what the real wheel would get.
+pub(crate) fn tyre_fake_line(o: &TyreOut, st: &TyreState) -> String {
+    let periodic = |p: Option<(f32, f32)>| p.map_or("-".to_owned(), |(a, hz)| format!("{:.1}%@{hz:.1}Hz", a * 100.0));
+    format!(
+        "tyres: fake wheel (not applied): {:.0} km/h sat={:+.3} spring_kept={:.2} pull={:+.3} texture={} flat={} spin={} \
+         alpha_f={} alpha_r={}{}",
+        st.speed_kmh(),
+        o.sat,
+        1.0 - (1.0 - wheel_core::tyre::SPRING_KEEP) * o.blend,
+        o.pull,
+        periodic(o.texture),
+        periodic(o.flat_vib),
+        u8::from(o.spin),
+        st.alpha_f_deg.map_or("?".to_owned(), |a| format!("{a:+.1}")),
+        st.alpha_r_deg.map_or("?".to_owned(), |a| format!("{a:+.1}")),
+        if st.oversteer() { " (oversteer)" } else { "" }
+    )
+}
+
+/// When the fake wheel's tyre line is due: every [`TYRE_LOG_MS`], and at once when the surface, a flat or the spin
+/// changes.
+#[derive(Debug, Default)]
+pub(crate) struct TyreNews {
+    last: Option<(u64, (bool, [bool; 4], bool))>,
+}
+
+pub(crate) const TYRE_LOG_MS: u64 = 5000;
+
+impl TyreNews {
+    pub(crate) fn due(&mut self, now_ms: u64, o: &TyreOut, st: &TyreState) -> bool {
+        let key = (o.texture.is_some(), st.flats(), o.spin);
+        let due = match self.last {
+            None => true,
+            Some((at, k)) => k != key || now_ms.saturating_sub(at) >= TYRE_LOG_MS,
+        };
+        if due {
+            self.last = Some((now_ms, key));
+        }
+        due
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
 /// One tick.
 pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
     let (gas, brake) = (d.input.gas, d.input.brake);
@@ -454,6 +512,30 @@ pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
 mod tests {
     use super::*;
     use game_gta6_xbox_1021::VehicleKind;
+
+    #[test]
+    fn the_tyre_lines_say_what_is_on_and_what_the_fake_wheel_would_feel() {
+        let s = Settings::default();
+        assert_eq!(tyre_feel_line(&s, false), "tyres: feel on (tyre_feel 60, surface_feel 50, damage_feel 60; real wheel)");
+        assert!(tyre_feel_line(&s, true).ends_with("; fake wheel: computed and logged, not applied)"));
+        let st = TyreState { alpha_f_deg: Some(2.04), alpha_r_deg: Some(-7.0), ..TyreState::default() };
+        let o = TyreOut { blend: 0.5, sat: 0.1, pull: -0.08, texture: Some((0.05, 20.0)), flat_vib: None, spin: true };
+        assert_eq!(
+            tyre_fake_line(&o, &st),
+            "tyres: fake wheel (not applied): 0 km/h sat=+0.100 spring_kept=0.70 pull=-0.080 texture=5.0%@20.0Hz flat=- \
+             spin=1 alpha_f=+2.0 alpha_r=-7.0 (oversteer)"
+        );
+        // Every 5 s, and at once on a change of surface, flats or spin.
+        let mut n = TyreNews::default();
+        assert!(n.due(0, &o, &st));
+        assert!(!n.due(4999, &o, &st));
+        assert!(n.due(5000, &o, &st));
+        let road = TyreOut { texture: None, ..o };
+        assert!(n.due(5100, &road, &st), "back on the road");
+        assert!(!n.due(5200, &road, &st));
+        n.reset();
+        assert!(n.due(5300, &road, &st));
+    }
 
     fn seated(kind: VehicleKind, driver: bool) -> Option<PlayerVehicle> {
         Some(PlayerVehicle { ptr: 0x1_2345_6780, handle: 7, driver, kind })

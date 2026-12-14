@@ -58,6 +58,7 @@ fn tr(lang: Lang, (fr, en): (&'static str, &'static str)) -> &'static str {
 pub enum Group {
     Ffb,
     Impacts,
+    Tyres,
     Steering,
     Autodrive,
     Gearbox,
@@ -70,6 +71,7 @@ impl Group {
             match self {
                 Group::Ffb => ("Retour de force", "Force feedback"),
                 Group::Impacts => ("Chocs", "Impacts"),
+                Group::Tyres => ("Pneus et route", "Tyres & road"),
                 Group::Steering => ("Direction", "Steering"),
                 Group::Autodrive => ("Conduite auto du jeu", "Game's auto-drive"),
                 Group::Gearbox => ("Boîte", "Gearbox"),
@@ -112,7 +114,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 16] = [
+pub const ITEMS: [Item; 19] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -168,6 +170,30 @@ pub const ITEMS: [Item; 16] = [
         kind: Kind::Toggle,
         label: ("Chocs en passager", "Impacts as a passenger"),
         hint: ("Ressentir les chocs assis en passager", "Feel the jolts while riding as a passenger"),
+    },
+    Item {
+        key: "tyre_feel",
+        group: Group::Tyres,
+        kind: PCT,
+        label: ("Ressenti des pneus", "Tyre feel"),
+        hint: (
+            "Les pneus avant prennent le relais du rappel avec la vitesse",
+            "The front tyres take over from the spring as speed rises",
+        ),
+    },
+    Item {
+        key: "surface_feel",
+        group: Group::Tyres,
+        kind: PCT,
+        label: ("Ressenti du terrain", "Surface feel"),
+        hint: ("Vibration hors de la route (herbe, terre)", "A texture off the road (grass, dirt)"),
+    },
+    Item {
+        key: "damage_feel",
+        group: Group::Tyres,
+        kind: PCT,
+        label: ("Ressenti des crevaisons", "Damage feel"),
+        hint: ("Un pneu crevé tire et fait vibrer le volant", "A flat tyre pulls and shakes the wheel"),
     },
     Item {
         key: "steer_direct",
@@ -255,6 +281,9 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "impacts" => Bool(s.impacts),
         "impact_strength" => Num(s.impact_strength),
         "passenger_impacts" => Bool(s.passenger_impacts),
+        "tyre_feel" => Num(s.tyre_feel as f32),
+        "surface_feel" => Num(s.surface_feel as f32),
+        "damage_feel" => Num(s.damage_feel as f32),
         "steer_direct" => Bool(s.steer_direct),
         "steer_ratio" => Num(s.steer_ratio),
         "wheel_range_deg" => Num(s.wheel_range_deg),
@@ -846,6 +875,9 @@ mod tests {
                 "impacts",
                 "impact_strength",
                 "passenger_impacts",
+                "tyre_feel",
+                "surface_feel",
+                "damage_feel",
                 "steer_direct",
                 "steer_ratio",
                 "wheel_range_deg",
@@ -859,7 +891,11 @@ mod tests {
         let groups: Vec<Group> = ITEMS.iter().map(|i| i.group).collect();
         let mut seen: Vec<Group> = groups.clone();
         seen.dedup();
-        assert_eq!(seen, [Group::Ffb, Group::Impacts, Group::Steering, Group::Autodrive, Group::Gearbox], "contiguous groups");
+        assert_eq!(
+            seen,
+            [Group::Ffb, Group::Impacts, Group::Tyres, Group::Steering, Group::Autodrive, Group::Gearbox],
+            "contiguous groups"
+        );
         assert_eq!(Group::Ffb.title(Lang::Fr), "Retour de force");
         assert_eq!(Group::Gearbox.title(Lang::En), "Gearbox");
     }
@@ -969,6 +1005,26 @@ mod tests {
         assert_eq!(it("autodrive_follow_strength").label, ("Force du suivi", "Follow strength"));
         let r = rows(&Settings::default(), Lang::Fr, true);
         assert_eq!(r[idx("autodrive")].label, "Détecter la conduite auto");
+    }
+
+    #[test]
+    fn the_tyres_and_road_section_has_the_three_feel_settings() {
+        assert_eq!(Group::Tyres.title(Lang::Fr), "Pneus et route");
+        assert_eq!(Group::Tyres.title(Lang::En), "Tyres & road");
+        let keys: Vec<&str> = ITEMS.iter().filter(|i| i.group == Group::Tyres).map(|i| i.key).collect();
+        assert_eq!(keys, ["tyre_feel", "surface_feel", "damage_feel"]);
+        let s = Settings::default();
+        let r = rows(&s, Lang::En, true);
+        assert_eq!(r[idx("tyre_feel")].value, "60%");
+        assert_eq!(r[idx("surface_feel")].value, "50%");
+        assert_eq!(r[idx("damage_feel")].value, "60%");
+        // Stepped by 5 within 0..100, as the other percentages.
+        let k = ITEMS[idx("damage_feel")].kind;
+        assert_eq!(step_value(k, Value::Num(60.0), 1), Value::Num(65.0));
+        assert_eq!(step_value(k, Value::Num(0.0), -1), Value::Num(0.0));
+        let mut t = s.clone();
+        t.set("surface_feel", &ini_value(k, Value::Num(0.0))).unwrap();
+        assert_eq!(t.surface_feel, 0);
     }
 
     #[test]
