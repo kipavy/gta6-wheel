@@ -74,7 +74,8 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `default_mode` | hpattern | Mode au démarrage : `automatic`, `sequential` ou `hpattern` |
 | `require_clutch` | 0 | 1 : pas d'embrayage, pas de vitesse |
 | `buttons` | vide | Bouton du volant vers bouton de manette, ex. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
-| `keep_sdl` | 0 | 0 : le mod force VODKA à lire les manettes via XInput (nécessaire pour que le volant arrive au jeu ; les manettes PlayStation ne sont alors pas vues). 1 : garde SDL3 (manettes PlayStation OK, mais le volant n'arrive pas au jeu). Lu au démarrage seulement |
+| `input_path` | auto | Comment le volant arrive au jeu. `auto` : VODKA garde SDL3 (toutes les manettes marchent, DualSense compris) ; le volant devient une manette SDL de plus pendant la conduite, et le stick gauche X et les gâchettes de vos manettes sont coupés pendant ce temps (sauf une manette PlayStation lue par VODKA lui-même, qui ne peut pas être coupée : n'y touchez pas en conduisant) ; si VODKA passe par XInput, les crochets XInput prennent le relais. `sdl` : la voie SDL3 seule. `xinput` : comme en phase 1, VODKA forcé sur XInput. Lu au démarrage seulement |
+| `keep_sdl` | — | Obsolète (phase 1) : `keep_sdl = 1` équivaut à `input_path = auto` ; `keep_sdl = 0` ne fait plus rien |
 | `ffb` | 1 | 1 : retour de force activé |
 | `spring` | 30 | 0 à 100 : force de rappel au centre |
 | `spring_speed` | 40 | 0 à 100 : renforcement du rappel avec la vitesse |
@@ -96,7 +97,9 @@ vitesses se passent au clavier, touches du haut ou pavé numérique (verrouillag
 
 - La direction passe encore par le stick virtuel du jeu (avec son lissage) : pas encore du 1:1.
 - Pédales sur 8 bits (256 pas).
-- Les manettes PlayStation ne sont pas vues pendant que le mod tourne (voir `keep_sdl`).
+- Une manette PlayStation (DualSense, DualShock 4) reste lue par VODKA lui-même : le mod ne peut pas couper son stick
+  ni ses gâchettes pendant la conduite (voir `input_path`). Avec le réglage « PlayStation : Native » du lanceur
+  (`LARP_DUALSENSE=native`), VODKA ignore toutes les autres manettes, volant compris, dès qu'elle est branchée.
 - En marche arrière (boîte manuelle), l'accélérateur fait reculer ; la boîte d'une voiture électrique n'est pas gérée
   (elle n'en a pas).
 - Si le lien exact véhicule → boîte échoue (autre version du jeu), la boîte n'est reconnue qu'après un instant de gaz
@@ -187,7 +190,8 @@ To start, only touch `probe`; everything else has defaults.
 | `default_mode` | hpattern | Mode at start: `automatic`, `sequential` or `hpattern` |
 | `require_clutch` | 0 | 1: no clutch, no gear |
 | `buttons` | empty | Wheel button to pad button, e.g. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
-| `keep_sdl` | 0 | 0: the mod makes VODKA read pads through XInput (required for the wheel to reach the game; PlayStation pads are then not seen). 1: keep SDL3 (PlayStation pads work, the wheel does not reach the game). Read at start only |
+| `input_path` | auto | How the wheel reaches the game. `auto`: VODKA keeps SDL3 (every pad works, DualSense too); the wheel is one more SDL gamepad while you drive, and your pads' left stick X and triggers are muted then (except a PlayStation pad read by VODKA itself, which cannot be muted: leave it alone while driving); if VODKA ends up on XInput, the XInput hooks take over. `sdl`: the SDL3 way only. `xinput`: as in phase 1, VODKA forced onto XInput. Read at start only |
+| `keep_sdl` | — | Deprecated (phase 1): `keep_sdl = 1` is `input_path = auto`; `keep_sdl = 0` does nothing any more |
 | `ffb` | 1 | 1: force feedback on |
 | `spring` | 30 | 0 to 100: centring spring strength |
 | `spring_speed` | 40 | 0 to 100: how much the spring grows with speed |
@@ -209,7 +213,9 @@ automatic until you press a gear key (after the test pilot: neutral, as it leave
 
 - Steering still goes through the game's virtual stick (with its smoothing): not 1:1 yet.
 - Pedals have 8 bits (256 steps).
-- PlayStation pads are not seen while the mod runs (see `keep_sdl`).
+- A PlayStation pad (DualSense, DualShock 4) stays read by VODKA itself: the mod cannot mute its stick or triggers
+  while you drive (see `input_path`). With the launcher's "PlayStation: Native" setting (`LARP_DUALSENSE=native`),
+  VODKA drops every other pad, the wheel included, while one is connected.
 - In manual modes, in reverse the throttle drives backward; electric cars have no gearbox to take over.
 - If the exact vehicle → gearbox link fails (another game build), the gearbox is recognised only after a moment of part
   throttle.

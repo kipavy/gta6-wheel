@@ -60,6 +60,13 @@ fn optional_header(rd: Rd) -> Result<usize, String> {
 
 /// Offset (RVA) of the import slot for `func` imported from the first DLL whose name contains `dll_contains`.
 pub(crate) fn find_slot_rva(rd: Rd, dll_contains: &str, func: &str) -> Result<usize, String> {
+    find_slot_rvas(rd, dll_contains, func)?.first().copied().ok_or_else(|| format!("{func} not found"))
+}
+
+/// Offsets (RVAs) of every import slot for `func` imported by name from a DLL whose name contains `dll_contains`
+/// (`""`: any DLL), in descriptor order: a function can be imported through several descriptors (`kernel32.dll`
+/// and an `api-ms-win-*` set). Never empty when `Ok`.
+pub(crate) fn find_slot_rvas(rd: Rd, dll_contains: &str, func: &str) -> Result<Vec<usize>, String> {
     let opt = optional_header(rd)?;
     // DataDirectory[1] (imports) of a PE32+ optional header.
     let imports = rd32(rd, opt + 0x78).ok_or("unreadable import directory")?;
@@ -68,6 +75,7 @@ pub(crate) fn find_slot_rva(rd: Rd, dll_contains: &str, func: &str) -> Result<us
     }
     let want = dll_contains.to_ascii_lowercase();
     let mut dlls: Vec<String> = Vec::new();
+    let mut found = Vec::new();
     for i in 0..4096 {
         let d = imports + i * 20;
         let (Some(oft), Some(name), Some(ft)) = (rd32(rd, d), rd32(rd, d + 12), rd32(rd, d + 16)) else {
@@ -92,20 +100,28 @@ pub(crate) fn find_slot_rva(rd: Rd, dll_contains: &str, func: &str) -> Result<us
             }
             let hint_name = (entry & 0x7fff_ffff) as usize;
             if cstr(rd, hint_name + 2).as_deref() == Some(func) {
-                return Ok(ft + j * 8);
+                found.push(ft + j * 8);
+                break;
             }
         }
         dlls.push(dll);
     }
-    if dlls.is_empty() {
+    if !found.is_empty() {
+        Ok(found)
+    } else if dlls.is_empty() {
         Err(format!("no import from a DLL containing '{dll_contains}'"))
     } else {
         Err(format!("{func} not imported by name from {}", dlls.join(", ")))
     }
 }
 
-/// Address of `module`'s import slot for `func` from the DLL whose name contains `dll_contains`.
+/// Address of `module`'s import slot for `func` from the first DLL whose name contains `dll_contains`.
 pub fn find(module: HMODULE, dll_contains: &str, func: &str) -> Result<usize, String> {
+    find_all(module, dll_contains, func)?.first().copied().ok_or_else(|| format!("{func} not found"))
+}
+
+/// Addresses of all of `module`'s import slots for `func` from DLLs whose names contain `dll_contains` (`""`: any).
+pub fn find_all(module: HMODULE, dll_contains: &str, func: &str) -> Result<Vec<usize>, String> {
     let base = module as usize;
     if base == 0 {
         return Err("null module".into());
@@ -118,11 +134,15 @@ pub fn find(module: HMODULE, dll_contains: &str, func: &str) -> Result<usize, St
     // SAFETY: every offset below SizeOfImage is inside the mapped image (all of an image's sections are
     // committed; the import data and names are in readable sections).
     let image = |off: usize| (off < size).then(|| unsafe { ((base + off) as *const u8).read_volatile() });
-    let rva = find_slot_rva(&image, dll_contains, func)?;
-    if rva % 8 != 0 || rva + 8 > size {
-        return Err(format!("import slot at bad offset {rva:#x}"));
+    let rvas = find_slot_rvas(&image, dll_contains, func)?;
+    let mut slots = Vec::with_capacity(rvas.len());
+    for rva in rvas {
+        if rva % 8 != 0 || rva + 8 > size {
+            return Err(format!("import slot at bad offset {rva:#x}"));
+        }
+        slots.push(base + rva);
     }
-    Ok(base + rva)
+    Ok(slots)
 }
 
 /// Current pointer in an import slot found by [`find`].
@@ -235,6 +255,27 @@ mod tests {
         let short = &img[..0x100];
         let rd = |off: usize| short.get(off).copied();
         assert!(find_slot_rva(&rd, "xinput", "XInputGetState").is_err());
+    }
+
+    #[test]
+    fn finds_every_slot_of_a_function_imported_through_several_dlls() {
+        // The test image plus a third descriptor: api-ms-win-core-libraryloader importing "Sleep" (by the same
+        // name as KERNEL32's), so "Sleep" has two slots, one per descriptor.
+        let mut img = image();
+        put(&mut img, 0x1028, 0x1b00, 4);
+        put(&mut img, 0x1034, 0x1c00, 4);
+        put(&mut img, 0x1038, 0x1d00, 4);
+        put(&mut img, 0x1b00, 0x1e00, 8);
+        put(&mut img, 0x1b08, 0x1500, 8);
+        let name = b"api-ms-win-core-libraryloader-l1-2-0.dll";
+        img[0x1c00..0x1c00 + name.len()].copy_from_slice(name);
+        img[0x1e02..0x1e0c].copy_from_slice(b"FreeLibrar");
+        let rd = |off: usize| img.get(off).copied();
+        assert_eq!(find_slot_rvas(&rd, "", "Sleep"), Ok(vec![0x1300, 0x1d08]), "both descriptors, in order");
+        assert_eq!(find_slot_rva(&rd, "", "Sleep"), Ok(0x1300), "the first one");
+        assert_eq!(find_slot_rvas(&rd, "libraryloader", "Sleep"), Ok(vec![0x1d08]));
+        assert_eq!(find_slot_rvas(&rd, "", "XInputGetState"), Ok(vec![0x1800]));
+        assert!(find_slot_rvas(&rd, "", "GetProcAddress").is_err());
     }
 
     #[test]

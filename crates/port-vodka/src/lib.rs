@@ -8,6 +8,7 @@ mod fakewheel;
 mod iat;
 mod probe;
 mod runtime;
+mod sdl_hook;
 mod window;
 mod xinput_hook;
 

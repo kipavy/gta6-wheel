@@ -23,6 +23,17 @@ pub struct AxisMap {
     pub invert: bool,
 }
 
+/// How the wheel reaches VODKA's pads (`input_path`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputPath {
+    /// SDL3 wrapper installed and VODKA left on SDL3; the XInput hooks stay as the fallback when VODKA uses XInput.
+    Auto,
+    /// The SDL3 wrapper only (no XInput hooks).
+    Sdl,
+    /// Phase 1: VODKA forced onto XInput (`LARP_SDL_PATH` pointed at an empty folder), XInput hooks only.
+    Xinput,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub device: String,
@@ -65,7 +76,10 @@ pub struct Settings {
     pub fake_wheel: bool,
     /// Fake-wheel mode: the key (Windows virtual-key code) that cycles the gear mode.
     pub fake_mode_key: u8,
-    /// Leave VODKA reading pads through SDL3 (DualShock/DualSense support); the wheel then cannot reach the game.
+    /// How the wheel reaches VODKA's pads (read at start only).
+    pub input_path: InputPath,
+    /// Deprecated (phase 1): `keep_sdl = 1` meant "do not force VODKA onto XInput"; it now sets
+    /// `input_path = auto`. Kept so the log can say so.
     pub keep_sdl: bool,
     /// The test pilot (development): `autotest_key` drives a short scripted test and logs PASS/FAIL per step.
     pub autotest: bool,
@@ -115,6 +129,7 @@ fn builtin() -> Settings {
         probe_env: false,
         fake_wheel: false,
         fake_mode_key: VK_INSERT,
+        input_path: InputPath::Auto,
         keep_sdl: false,
         autotest: false,
         autotest_key: VK_DELETE,
@@ -373,10 +388,13 @@ require_clutch = 0
 buttons =
 
 [input]
-# 0: VODKA reads pads through XInput while this mod runs, so the wheel (and the fake wheel's hidden pad) reach
-# the game; DualShock 4 / DualSense pads are then not seen. 1: keep VODKA on SDL3 (PlayStation pads work, the
-# wheel does not reach the game). Read at start only.
-keep_sdl = 0
+# How the wheel reaches the game's pad (read at start only):
+# auto   = VODKA keeps SDL3 (every pad works, DualSense too); the wheel is an extra SDL gamepad while you drive and
+#          your pads' left stick X and triggers are muted then. If VODKA ends up on XInput, the XInput hooks take over.
+# sdl    = the SDL3 way only.
+# xinput = as phase 1: VODKA forced onto XInput (pads only SDL3 sees, e.g. Switch Pro, are then not seen).
+# (keep_sdl, from phase 1, is deprecated: keep_sdl = 1 means input_path = auto.)
+input_path = auto
 
 [ffb]
 ffb = 1
@@ -582,14 +600,38 @@ mod tests {
     }
 
     #[test]
-    fn keep_sdl_parses_and_defaults_off() {
-        assert!(!Settings::default().keep_sdl, "default: force VODKA onto XInput");
-        assert!(!Settings::parse("").0.keep_sdl, "missing ini: same");
+    fn keep_sdl_is_still_accepted_and_means_auto() {
+        assert!(!Settings::default().keep_sdl);
         let (s, w) = Settings::parse("keep_sdl = 1");
-        assert!(s.keep_sdl && w.is_empty());
+        assert!(s.keep_sdl && w.is_empty(), "{w:?}");
+        assert_eq!(s.input_path, InputPath::Auto);
+        let (s, w) = Settings::parse("input_path = xinput\nkeep_sdl = 1");
+        assert!(w.is_empty());
+        assert_eq!(s.input_path, InputPath::Auto, "keep_sdl = 1 is input_path = auto (the last line wins)");
+        let (s, w) = Settings::parse("keep_sdl = 0");
+        assert!(w.is_empty() && !s.keep_sdl);
+        assert_eq!(s.input_path, InputPath::Auto, "keep_sdl = 0 (phase 1's default line) no longer forces XInput");
+        let (s, w) = Settings::parse("keep_sdl = 0\ninput_path = xinput");
+        assert!(w.is_empty());
+        assert_eq!(s.input_path, InputPath::Xinput);
         let (s, w) = Settings::parse("keep_sdl = maybe");
         assert!(!s.keep_sdl);
         assert_eq!(w.len(), 1);
+        assert!(!Settings::DEFAULT_INI.contains("\nkeep_sdl"), "deprecated: no longer in the default ini");
+    }
+
+    #[test]
+    fn input_path_parses_and_defaults_to_auto() {
+        assert_eq!(Settings::default().input_path, InputPath::Auto);
+        assert_eq!(Settings::parse("").0.input_path, InputPath::Auto, "missing ini: same");
+        for (v, want) in [("auto", InputPath::Auto), ("SDL", InputPath::Sdl), ("xinput", InputPath::Xinput), (" XInput", InputPath::Xinput)] {
+            let (s, w) = Settings::parse(&format!("input_path = {v}"));
+            assert!(w.is_empty(), "{v}: {w:?}");
+            assert_eq!(s.input_path, want, "{v}");
+        }
+        let (s, w) = Settings::parse("input_path = hid");
+        assert_eq!((s.input_path, w.len()), (InputPath::Auto, 1), "bad value: default with a warning");
+        assert!(Settings::DEFAULT_INI.contains("\ninput_path = auto\n"), "documented in the default ini");
     }
 
     #[test]

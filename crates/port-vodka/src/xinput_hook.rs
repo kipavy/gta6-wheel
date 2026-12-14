@@ -187,7 +187,7 @@ impl Hook {
     }
 
     /// Enters this hook on this thread: the depth before (0: the outermost call).
-    fn enter(&self) -> usize {
+    pub(crate) fn enter(&self) -> usize {
         self.depth
             .try_with(|d| {
                 let v = d.get();
@@ -197,7 +197,7 @@ impl Hook {
             .unwrap_or(MAX_DEPTH)
     }
 
-    fn leave(&self) {
+    pub(crate) fn leave(&self) {
         let _ = self.depth.try_with(|d| d.set(d.get().saturating_sub(1)));
     }
 }
@@ -208,7 +208,7 @@ thread_local! {
 }
 
 /// Calls deeper than this in our own hooks are refused (a chain that loops anyway).
-const MAX_DEPTH: usize = LEVELS + 1;
+pub(crate) const MAX_DEPTH: usize = LEVELS + 1;
 
 /// After a steal is seen, this long before judging whether our hook is still called.
 pub(crate) const STEAL_WAIT: Duration = Duration::from_secs(2);

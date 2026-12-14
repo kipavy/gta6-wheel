@@ -64,10 +64,14 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
   d-pad, buttons) works as usual (camera, minigames).
 
 ### Known phase 1 limits
-- **PlayStation pads off while the mod runs**: VODKA reads pads through SDL3, which the mod cannot reach, so the mod
-  makes VODKA use XInput instead (it points `LARP_SDL_PATH` at an empty folder, `gta6_wheel_nosdl`). Xbox pads keep
-  working; a DualShock 4 / DualSense is not seen. `keep_sdl = 1` in the ini keeps SDL3 (PlayStation pads work, the
-  wheel does not reach the game).
+- **Input path** (`input_path`, phase 1.5): VODKA keeps reading pads through SDL3 (`auto`, the default). The mod
+  wraps the SDL3 gamepad functions VODKA binds (a `GetProcAddress` hook on `vodka.exe`): while you drive, the wheel
+  is one more SDL gamepad ("gta6_wheel virtual wheel") and the real pads' left stick X and triggers (and LB in fake
+  wheel mode) read 0. A DualSense / DualShock 4 is read by VODKA's own HID reader in its default PlayStation mode: it
+  keeps working but cannot be muted. If VODKA uses XInput instead, the phase-1 XInput hooks carry the wheel;
+  `input_path = xinput` forces that (points `LARP_SDL_PATH` at an empty folder, `gta6_wheel_nosdl`). `keep_sdl` is
+  deprecated. With `LARP_DUALSENSE=native` and a PlayStation pad connected, VODKA drops every other pad (the log
+  warns).
 - Steering still goes through the game's virtual stick (with its smoothing): not 1:1 yet.
 - Pedals have 256 steps.
 - Electric cars: steering, pedals and force feedback work, but no gearbox (they have none); the log says so as soon
