@@ -126,14 +126,197 @@ impl ImpactDetector {
     /// Whether the car is stopped (its last frame step under [`STOPPED_MPS`]; true with fewer than two frames): a
     /// repeated position is then a still frame, not a frozen one.
     pub fn stopped(&self) -> bool {
-        true
+        match (self.back(0), self.back(1)) {
+            (Some(a), Some(b)) => {
+                let dt = a.t_ms.saturating_sub(b.t_ms).max(1) as f32 / 1000.0;
+                norm(sub(a.pos, b.pos)) / dt < STOPPED_MPS
+            }
+            _ => true,
+        }
     }
 
     /// One new frame; `threshold_g` the impact threshold. Returns a jolt once a candidate is confirmed.
     pub fn feed(&mut self, f: Frame, threshold_g: f32) -> Option<Jolt> {
-        let _ = (f, threshold_g);
+        if !frame_ok(&f) {
+            self.reset();
+            return None;
+        }
+        // A threshold that is not a number never jolts.
+        let thr = if threshold_g.is_finite() && threshold_g > 0.0 { threshold_g.max(0.5) } else { f32::INFINITY };
+        if let Some(last) = self.back(0).copied() {
+            let Some(dt) = f.t_ms.checked_sub(last.t_ms) else { return self.restart(f) };
+            if dt < MIN_DT_MS {
+                return None;
+            }
+            if dt > GAP_MS || f.err_ms > MAX_ERR_MS {
+                return self.restart(f);
+            }
+            // The step over the longest the time between the two frames can have been.
+            let span = (dt + last.err_ms) as f32 / 1000.0;
+            let teleport = norm(sub(f.pos, last.pos)) > TELEPORT_MPS * span;
+            if teleport || dot(f.fwd, last.fwd) < TURN_COS || dot(f.up, last.up) < TURN_COS {
+                return self.restart(f);
+            }
+        }
+        self.push(f);
+        let reading = self.reading();
+        if let Some(mut p) = self.pending {
+            if f.t_ms.saturating_sub(p.c.t_ms) >= CONFIRM_MS {
+                self.pending = None;
+                if confirmed(&p, &f) {
+                    self.last_jolt = Some(f.t_ms);
+                    return Some(p.best);
+                }
+                // It came back: a spike (a teleport, a hitch), not an impact. Nothing before it is used again.
+                return self.restart(f);
+            }
+            // Waiting: the strongest reading meanwhile sets the jolt (a side or front/rear one before a kerb).
+            if let Some(j) = reading.and_then(|(r, _)| jolt_of(&r, thr)) {
+                if (!j.kerb && p.best.kerb) || (j.kerb == p.best.kerb && j.g_net > p.best.g_net) {
+                    p.best = j;
+                }
+            }
+            self.pending = Some(p);
+            return None;
+        }
+        if self.last_jolt.is_some_and(|t| f.t_ms.saturating_sub(t) < REFRACTORY_MS) {
+            return None;
+        }
+        if let Some((r, wb)) = reading {
+            if let Some(best) = jolt_of(&r, thr) {
+                self.pending = Some(Pending { c: f, vb: wb.v, frac_b: wb.frac, dv: r.dv, best });
+            }
+        }
         None
     }
+
+    /// Starts the history over from `f` (the refractory time is kept).
+    fn restart(&mut self, f: Frame) -> Option<Jolt> {
+        let (restarts, last_jolt) = (self.restarts.saturating_add(1), self.last_jolt);
+        *self = ImpactDetector { restarts, last_jolt, ..ImpactDetector::default() };
+        self.push(f);
+        None
+    }
+
+    fn push(&mut self, f: Frame) {
+        if let Some(slot) = self.ring.get_mut(self.next) {
+            *slot = f;
+        }
+        self.next = (self.next + 1) % HISTORY;
+        self.len = (self.len + 1).min(HISTORY);
+    }
+
+    /// The `k`-th newest frame (0: the newest).
+    fn back(&self, k: usize) -> Option<&Frame> {
+        if k >= self.len {
+            return None;
+        }
+        self.ring.get((self.next + HISTORY - 1 - k) % HISTORY)
+    }
+
+    /// The newest frame at least `age` ms before `t`.
+    fn at_least(&self, t: u64, age: u64) -> Option<Frame> {
+        (0..self.len).filter_map(|k| self.back(k)).find(|f| t.saturating_sub(f.t_ms) >= age).copied()
+    }
+
+    /// The reading at the newest frame C: windows [A, B] and [B, C] of at least [`WINDOW_MS`] each.
+    fn reading(&self) -> Option<(Reading, Window)> {
+        let c = *self.back(0)?;
+        let b = self.at_least(c.t_ms, WINDOW_MS)?;
+        let a = self.at_least(b.t_ms, WINDOW_MS)?;
+        let (wb, wa) = (window(&a, &b)?, window(&b, &c)?);
+        // Between the windows' middles.
+        let mid = c.t_ms.saturating_sub(a.t_ms) as f32 / 2000.0;
+        if mid <= 0.0 {
+            return None;
+        }
+        let dv = sub(wa.v, wb.v);
+        let axis = |ax: V3| {
+            let g = dot(dv, ax) / mid / G;
+            let noise = (dot(wa.v, ax).abs() * wa.frac + dot(wb.v, ax).abs() * wb.frac + 2.0 * NOISE_FLOOR_MPS) / mid / G;
+            (g, (g.abs() - noise).max(0.0))
+        };
+        let ((gl, nl), (gf, nf), (gu, nu)) = (axis(c.right), axis(c.fwd), axis(c.up));
+        let r = Reading { g: [gl, gf, gu], net: [nl, nf, nu], dv };
+        r.g.iter().chain(r.net.iter()).all(|v| v.is_finite()).then_some((r, wb))
+    }
+}
+
+/// One acceleration reading: measured (g, signed) and over the timing noise (g, unsigned), lateral, longitudinal,
+/// vertical; the velocity change (world, m/s).
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    g: V3,
+    net: V3,
+    dv: V3,
+}
+
+/// A window's velocity (world, m/s) and how far off it can be, as a share of itself (its ends' times are each only
+/// known within their `err_ms`).
+#[derive(Clone, Copy, Debug)]
+struct Window {
+    v: V3,
+    frac: f32,
+}
+
+fn window(a: &Frame, b: &Frame) -> Option<Window> {
+    let dt = b.t_ms.checked_sub(a.t_ms).filter(|&dt| dt > 0)?;
+    let v = scale(sub(b.pos, a.pos), 1000.0 / dt as f32);
+    // The true time is in [dt - err_b, dt + err_a]: the speed is off by at most max(err) / (dt - err_b) of itself.
+    let frac = a.err_ms.max(b.err_ms) as f32 / (dt as f32 - b.err_ms as f32).max(1.0);
+    Some(Window { v, frac })
+}
+
+/// The jolt for a reading over the threshold `thr` (side or front/rear first, else a kerb), None under it.
+fn jolt_of(r: &Reading, thr: f32) -> Option<Jolt> {
+    let ([gl, _, _], [nl, nf, nu]) = (r.g, r.net);
+    let h = (nl * nl + nf * nf).sqrt();
+    if h >= thr {
+        let dir = if h > 0.0 { (nl / h).copysign(gl).clamp(-1.0, 1.0) } else { 0.0 };
+        let magnitude = (h / (FULL_SCALE * thr)).clamp(MIN_MAGNITUDE, 1.0);
+        let ms = JOLT_MS + (JOLT_MS_SPAN as f32 * magnitude).round() as u32;
+        return Some(Jolt { dir, magnitude, ms, kerb: false, g: r.g, g_net: h });
+    }
+    if nu >= thr {
+        let magnitude = (nu / (FULL_SCALE * thr)).clamp(KERB_MIN, KERB_MAX);
+        return Some(Jolt { dir: 0.0, magnitude, ms: KERB_MS, kerb: true, g: r.g, g_net: nu });
+    }
+    None
+}
+
+/// Whether the window after a candidate keeps at least [`CONFIRM_SHARE`] of its change (over the timing noise).
+fn confirmed(p: &Pending, f: &Frame) -> bool {
+    let Some(wc) = window(&p.c, f) else { return false };
+    let size = norm(p.dv);
+    if !(size > 0.0) {
+        return false;
+    }
+    let n = scale(p.dv, 1.0 / size);
+    let kept = dot(sub(wc.v, p.vb), n);
+    let noise = dot(wc.v, n).abs() * wc.frac + dot(p.vb, n).abs() * p.frac_b + 2.0 * NOISE_FLOOR_MPS;
+    kept - noise >= CONFIRM_SHARE * size
+}
+
+/// A frame of finite numbers whose axes are of unit length.
+fn frame_ok(f: &Frame) -> bool {
+    let finite = [f.pos, f.right, f.fwd, f.up].iter().flatten().all(|v| v.is_finite());
+    finite && [f.right, f.fwd, f.up].iter().all(|a| (dot(*a, *a) - 1.0).abs() < 0.1)
+}
+
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scale(a: V3, k: f32) -> V3 {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+
+fn dot(a: V3, b: V3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn norm(a: V3) -> f32 {
+    dot(a, a).sqrt()
 }
 
 #[cfg(test)]

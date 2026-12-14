@@ -13,7 +13,15 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
 
     // Heavier wheel by vehicle mass (1.0 while the mass is not read: as before), on the whole speed curve.
     let weight = weight_factor(car.mass_kg, s);
-    let spring_pct = ((s.spring as f32 + s.spring_speed as f32 * speed) * weight).clamp(0.0, 100.0);
+    let raw_pct = s.spring as f32 + s.spring_speed as f32 * speed;
+    let weighted = (raw_pct * weight).clamp(0.0, 100.0);
+    // A heavier vehicle's spring stops at 80% (or the unweighted one, if higher), leaving room for the end stop and
+    // the impacts.
+    let spring_pct = if weight > 1.0 {
+        weighted.min(raw_pct.clamp(0.0, 100.0).max(SPRING_WEIGHT_CAP_PCT))
+    } else {
+        weighted
+    };
     // In steps of 1% (100 units): the speed changes every tick, the spring needs no finer steps.
     // End stop past the game's full lock (real wheel, lock known): stiffer the further past, capped.
     let past = if car.past_lock_deg > 0.0 { (car.past_lock_deg / END_STOP_DEG).min(1.0) } else { 0.0 };
@@ -72,8 +80,22 @@ pub const THUD_SHARE: f32 = 0.6;
 /// × magnitude × 10000, toward `dir` (the way the car was shoved), the sign flipped for an inverted steering axis;
 /// 0 once it is over.
 pub fn jolt_force(j: &crate::impact::Jolt, elapsed_ms: u64, s: &Settings) -> i32 {
-    let _ = (j, elapsed_ms, s);
-    0
+    let ms = u64::from(j.ms);
+    if elapsed_ms >= ms || !j.magnitude.is_finite() || !j.dir.is_finite() || !s.impact_strength.is_finite() {
+        return 0;
+    }
+    let force = s.impact_strength.clamp(-1.0, 1.0) * j.magnitude.clamp(0.0, 1.0);
+    let push = if j.kerb || j.dir.abs() < THUD_DIR {
+        // First half right, second half left (each half at least 25 ms: the 20 ms pacing keeps both).
+        let side = if elapsed_ms < ms / 2 { 1.0 } else { -1.0 };
+        force * THUD_SHARE * side
+    } else {
+        force * j.dir.clamp(-1.0, 1.0)
+    };
+    // An inverted steering axis turns the device's axis round.
+    let push = if s.axis_steer.invert { -push } else { push };
+    // In steps of 100, within the device's range.
+    ((push * 100.0).round() as i32).saturating_mul(100).clamp(-10_000, 10_000)
 }
 
 /// A vehicle mass (kg) outside this range is not believed (the FFB weight stays 1.0, the steering ratio

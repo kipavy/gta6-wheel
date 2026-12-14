@@ -11,6 +11,7 @@ use wheel_core::settings::{InputPath, Settings, Watcher};
 use wheel_core::shaping::{self, to_input};
 use wheel_core::shifter::Shifter;
 use wheel_core::types::{GearCommand, GearMode, PadOut, ShifterOut};
+use wheel_core::impact::Jolt;
 use wheel_core::{ffb, log};
 use windows_sys::Win32::Foundation::HWND;
 
@@ -32,6 +33,8 @@ const REFUSED_SHAKE: Duration = Duration::from_millis(150);
 const NEVER_OPENED: Duration = Duration::from_secs(3);
 /// The pad slot the fake wheel reads (and hides from the game while driving).
 const FAKE_SLOT: u32 = 0;
+/// A jolt seen later than this (ms) after the game crate found it is not played (it would come after the hit).
+const JOLT_FRESH_MS: u64 = 100;
 
 /// The game window, looked for at most once a second while missing.
 struct GameWindow {
@@ -302,6 +305,9 @@ pub fn run(dir: &Path) {
     let mut presented_since: Option<Instant> = None;
     let mut never_open_told = false;
     let mut sony_noted = false;
+    // Directional impacts: the last jolt's sequence number seen, and the jolt being played (since when).
+    let mut jolt_seq = 0u64;
+    let mut jolt: Option<(Jolt, Instant)> = None;
     let mut next_tick = Instant::now();
 
     loop {
@@ -582,8 +588,24 @@ pub fn run(dir: &Path) {
             note_sony_pad();
         }
 
+        // Directional impacts: the speed thread polls the matrix finely only while they can be felt (real wheel,
+        // force feedback on, driving); impacts = 0 leaves it exactly as before.
+        let impacts_on = !user.fake_wheel && s.ffb && s.impacts && in_car;
+        game::set_impacts(impacts_on, s.impact_threshold_g);
         if !user.fake_wheel {
             let now = Instant::now();
+            // A new jolt (each one once, only if fresh): played from when the game crate saw it.
+            if let Some((seq, j, age_ms)) = game::latest_jolt() {
+                if seq != jolt_seq {
+                    jolt_seq = seq;
+                    if impacts_on && age_ms <= JOLT_FRESH_MS {
+                        jolt = Some((j, now.checked_sub(Duration::from_millis(age_ms)).unwrap_or(now)));
+                    }
+                }
+            }
+            if !impacts_on {
+                jolt = None;
+            }
             // Driving with no gearbox state (electric car, gearbox not acquired yet): the spring and damper as at
             // a standstill, so the wheel is not dead.
             let mut car_ffb = if in_car { Some(car.unwrap_or_default()) } else { None };
@@ -599,6 +621,11 @@ pub fn run(dir: &Path) {
                 };
                 // Heavier wheel by vehicle mass (None: weight 1.0, as before).
                 c.mass_kg = mass;
+                // The jolt being played, while it lasts.
+                c.jolt = jolt.and_then(|(j, at)| {
+                    let elapsed = now.saturating_duration_since(at).as_millis() as u64;
+                    (elapsed < u64::from(j.ms)).then_some((j, elapsed))
+                });
             }
             // The title's rumble request: from the SDL pads (any of them, VODKA routes it to the last pad used) on
             // the SDL path, else from the XInput virtual pad.

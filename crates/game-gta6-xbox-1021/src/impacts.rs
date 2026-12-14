@@ -32,14 +32,38 @@ pub(crate) struct ImpactFeed {
 impl ImpactFeed {
     /// Everything forgotten but the log's pace (impacts off, not driving, paused).
     pub(crate) fn reset(&mut self) {
-        let _ = self;
+        let log = std::mem::take(&mut self.log);
+        *self = ImpactFeed { log, ..ImpactFeed::default() };
     }
 
     /// One poll at `now_ms`: the vehicle (0: none) and its matrix read. Returns a jolt when the detector confirms
     /// one.
     pub(crate) fn poll(&mut self, veh: u64, read: Stable, now_ms: u64, threshold_g: f32) -> Option<Jolt> {
-        let _ = (veh, read, now_ms, threshold_g);
-        None
+        if veh != self.veh || veh == 0 {
+            self.reset();
+            self.veh = veh;
+            if veh == 0 {
+                return None;
+            }
+        }
+        // The game kept writing the matrix: skip (the next frame's lateness then counts from the last good poll).
+        let Stable::Read(m) = read else { return None };
+        let err = self.last_poll.map_or(wheel_core::impact::MAX_ERR_MS, |t| now_ms.saturating_sub(t));
+        self.last_poll = Some(now_ms);
+        let Some(m) = m.filter(|m| m.plausible()) else {
+            self.det.reset();
+            self.last = None;
+            return None;
+        };
+        let [right, fwd, up, pos] = m.rows;
+        if let Some((p, t)) = self.last {
+            // No new frame; or the same place while moving: frozen (a hitch), never a stop.
+            if crate::player::same_place(&p, &pos) && (now_ms.saturating_sub(t) < STILL_MS || !self.det.stopped()) {
+                return None;
+            }
+        }
+        self.last = Some((pos, now_ms));
+        self.det.feed(Frame { t_ms: now_ms, err_ms: err, pos, right, fwd, up }, threshold_g)
     }
 }
 
@@ -53,21 +77,45 @@ pub(crate) struct JoltLog {
 impl JoltLog {
     /// The line for the jolt `j` at `now_ms` (threshold `threshold_g`), None while too soon after the last one.
     pub(crate) fn line(&mut self, j: &Jolt, now_ms: u64, threshold_g: f32) -> Option<String> {
-        let _ = (j, now_ms, threshold_g);
-        None
+        if self.last.is_some_and(|t| now_ms.saturating_sub(t) < LOG_MS) {
+            self.skipped = self.skipped.saturating_add(1);
+            return None;
+        }
+        self.last = Some(now_ms);
+        let what = if j.kerb {
+            "kerb, back-and-forth".to_owned()
+        } else if j.dir.abs() < wheel_core::ffb::THUD_DIR {
+            "front or rear hit, back-and-forth".to_owned()
+        } else {
+            format!("kick {} (dir {:+.2})", if j.dir > 0.0 { "right" } else { "left" }, j.dir)
+        };
+        let [lat, lon, vert] = j.g;
+        let mut line = format!(
+            "impact: {what} {:.2} for {} ms (lateral {lat:+.1} g, longitudinal {lon:+.1} g, vertical {vert:+.1} g; \
+             {:.1} g over the timing noise, threshold {threshold_g:.1} g)",
+            j.magnitude, j.ms, j.g_net
+        );
+        if self.skipped > 0 {
+            line.push_str(&format!(" ({} not logged since)", std::mem::take(&mut self.skipped)));
+        }
+        Some(line)
     }
 }
 
 /// A jolt in two words: direction and magnitude (f32 bits), length (ms) and the kerb flag.
 pub(crate) fn pack_jolt(j: &Jolt) -> (u64, u64) {
-    let _ = j;
-    (0, 0)
+    let a = (u64::from(j.dir.to_bits()) << 32) | u64::from(j.magnitude.to_bits());
+    let b = u64::from(j.ms) | (u64::from(j.kerb) << 32);
+    (a, b)
 }
 
 /// [`pack_jolt`] back; None if it does not hold a sane jolt.
 pub(crate) fn unpack_jolt(a: u64, b: u64) -> Option<Jolt> {
-    let _ = (a, b);
-    None
+    let dir = f32::from_bits((a >> 32) as u32);
+    let magnitude = f32::from_bits(a as u32);
+    let ms = b as u32;
+    let kerb = (b >> 32) & 1 == 1;
+    (ms > 0 && dir.is_finite() && magnitude.is_finite()).then_some(Jolt { dir, magnitude, ms, kerb, ..Jolt::default() })
 }
 
 /// Impacts on (set by the runtime each tick: `impacts = 1`, real wheel, force feedback on, driving) and the

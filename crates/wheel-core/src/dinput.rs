@@ -189,12 +189,12 @@ mod win {
     use windows::core::{Error, Interface, BOOL, GUID, HRESULT, PCWSTR};
     use windows::Win32::Devices::HumanInterfaceDevice::{
         DirectInput8Create, IDirectInput8W, IDirectInputDevice8W, IDirectInputEffect, DI8DEVCLASS_GAMECTRL,
-        DICONDITION, DIDATAFORMAT, DIDC_FORCEFEEDBACK, DIDEVCAPS, DIDEVICEINSTANCEW, DIDFT_ANYINSTANCE, DIDFT_AXIS,
+        DICONDITION, DICONSTANTFORCE, DIDATAFORMAT, DIDC_FORCEFEEDBACK, DIDEVCAPS, DIDEVICEINSTANCEW, DIDFT_ANYINSTANCE, DIDFT_AXIS,
         DIDFT_BUTTON, DIDFT_POV, DIDF_ABSAXIS, DIDOI_ASPECTPOSITION, DIEB_NOTRIGGER, DIEDFL_ATTACHEDONLY,
         DIEDFL_FORCEFEEDBACK, DIEFFECT, DIEFF_CARTESIAN, DIEFF_OBJECTOFFSETS, DIENUM_CONTINUE, DIEP_TYPESPECIFICPARAMS,
         DIERR_INPUTLOST, DIERR_NOTACQUIRED, DIERR_UNPLUGGED, DIJOYSTATE2, DIOBJECTDATAFORMAT, DIPERIODIC,
         DIPH_BYOFFSET, DIPH_DEVICE, DIPROPAUTOCENTER_OFF, DIPROPDWORD, DIPROPHEADER, DIPROPRANGE, DISCL_BACKGROUND,
-        DISCL_EXCLUSIVE, DISCL_FOREGROUND, DISCL_NONEXCLUSIVE, GUID_Damper, GUID_POV, GUID_RxAxis, GUID_RyAxis, GUID_RzAxis, GUID_Sine,
+        DISCL_EXCLUSIVE, DISCL_FOREGROUND, DISCL_NONEXCLUSIVE, GUID_ConstantForce, GUID_Damper, GUID_POV, GUID_RxAxis, GUID_RyAxis, GUID_RzAxis, GUID_Sine,
         GUID_Slider, GUID_Spring, GUID_XAxis, GUID_YAxis, GUID_ZAxis,
     };
     pub use windows::Win32::Foundation::HWND;
@@ -416,13 +416,43 @@ mod win {
         shake_sent: Paced<(u32, u32)>,
         /// The last sine period sent: kept while the magnitude is 0.
         shake_period: u32,
+        /// The constant force (impacts): created at zero the first time a jolt needs it (never with `impacts = 0`,
+        /// so the device sees exactly the phase-1 effects then), tried once per opened device; paced like the others.
+        constant: Option<IDirectInputEffect>,
+        constant_tried: bool,
+        constant_sent: Paced<i32>,
+        /// The steering axis the effects are on (an offset in our data format).
+        axis_ofs: u32,
         /// Time origin of the pacing.
         epoch: Instant,
     }
 
     impl Fx {
         fn all(&self) -> impl Iterator<Item = &IDirectInputEffect> {
-            self.spring.iter().chain(self.damper.iter()).chain(self.shake.iter())
+            self.spring.iter().chain(self.damper.iter()).chain(self.shake.iter()).chain(self.constant.iter())
+        }
+
+        /// The constant-force effect, created (at zero) and started the first time it is needed.
+        fn constant(&mut self, device: &IDirectInputDevice8W) -> Option<&IDirectInputEffect> {
+            if self.constant.is_none() && !self.constant_tried {
+                self.constant_tried = true;
+                let mut c = DICONSTANTFORCE { lMagnitude: 0 };
+                let size = size_of::<DICONSTANTFORCE>() as u32;
+                match create_effect(device, &GUID_ConstantForce, self.axis_ofs, (&mut c as *mut DICONSTANTFORCE).cast(), size) {
+                    Ok(e) => {
+                        // SAFETY: an effect of our device, which is acquired (only called from `apply`).
+                        let _ = unsafe { e.Start(1, 0) };
+                        self.constant_sent.reset();
+                        self.constant = Some(e);
+                        log::line(
+                            "ffb: constant force effect created (impacts): a hit on the car's left should kick the wheel \
+                             right; if it kicks toward the hit, set impact_strength negative",
+                        );
+                    }
+                    Err(e) => log::line(format!("ffb: constant force effect not created ({e}): no impact jolts")),
+                }
+            }
+            self.constant.as_ref()
         }
 
         fn start(&mut self) {
@@ -433,6 +463,7 @@ mod win {
             self.spring_sent.reset();
             self.damper_sent.reset();
             self.shake_sent.reset();
+            self.constant_sent.reset();
         }
 
         fn stop(&self) {
@@ -468,6 +499,10 @@ mod win {
             damper_sent: Paced::default(),
             shake_sent: Paced::default(),
             shake_period: DEFAULT_SHAKE_PERIOD_US,
+            constant: None,
+            constant_tried: false,
+            constant_sent: Paced::default(),
+            axis_ofs,
             epoch: Instant::now(),
         }
     }
@@ -917,6 +952,17 @@ mod win {
                 }
                 fx.shake_sent.record(shake, r.is_ok(), now);
                 errors.extend(r.err());
+            }
+            // The constant force (impacts): untouched (not even created) until a jolt asks for a force, then paced
+            // like the others (a jolt's start, flip and end are each at least 20 ms apart). A positive magnitude on
+            // the steering axis is taken to push the wheel toward the axis's higher values (right); a wheel that
+            // does the opposite is fixed with a negative impact_strength.
+            if (e.constant != 0 || fx.constant.is_some()) && fx.constant_sent.due(e.constant, now) {
+                if let Some(x) = fx.constant(&o.device) {
+                    let r = set_params(x, &mut DICONSTANTFORCE { lMagnitude: e.constant.clamp(-10_000, 10_000) });
+                    fx.constant_sent.record(e.constant, r.is_ok(), now);
+                    errors.extend(r.err());
+                }
             }
             if errors.iter().any(|x| is_lost(x.code())) {
                 // Reacquired (and every value resent) by the next poll.

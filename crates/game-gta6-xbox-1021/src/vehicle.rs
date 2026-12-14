@@ -134,13 +134,16 @@ pub(crate) struct MassTrack {
     handle: u32,
     /// A reading in the sanity range: kept for the vehicle's life.
     kg: Option<f32>,
+    /// The last in-range reading (f32 bits), kept once the next one is the same (a recycled physics instance can
+    /// hold another vehicle's mass for a poll).
+    pending: Option<u32>,
     told_miss: bool,
     told_range: bool,
 }
 
 impl MassTrack {
-    /// One poll: `veh`/`handle` the vehicle the wheel drives (0: none). Read until a reading in the sanity range is
-    /// kept (until then nothing is published: weight 1.0, `steer_ratio`). Returns the word to publish
+    /// One poll: `veh`/`handle` the vehicle the wheel drives (0: none). Read until two equal readings in a row in the
+    /// sanity range keep one (until then nothing is published: weight 1.0, `steer_ratio`). Returns the word to publish
     /// ([`pack_lock`]'s layout) and a line to log (once per vehicle each: a miss, an out-of-range reading).
     pub(crate) fn feed(&mut self, m: &Mem, veh: u64, handle: u32) -> (u64, Option<String>) {
         if (veh, handle) != (self.veh, self.handle) {
@@ -153,10 +156,14 @@ impl MassTrack {
         if self.kg.is_none() {
             match read_mass(m, veh) {
                 Ok(kg) if wheel_core::ffb::mass_in_range(kg) => {
-                    self.kg = Some(kg);
-                    line = Some(format!("vehicle mass: {kg:.0} kg for vehicle {veh:#x}"));
+                    // Kept after two equal readings in a row.
+                    if self.pending.replace(kg.to_bits()) == Some(kg.to_bits()) {
+                        self.kg = Some(kg);
+                        line = Some(format!("vehicle mass: {kg:.0} kg for vehicle {veh:#x}"));
+                    }
                 }
                 Ok(kg) => {
+                    self.pending = None;
                     if !std::mem::replace(&mut self.told_range, true) {
                         line = Some(format!(
                             "vehicle mass: reads {kg} for vehicle {veh:#x}, out of range ({}..{} kg); FFB weight 1.0 \
@@ -167,6 +174,7 @@ impl MassTrack {
                     }
                 }
                 Err(why) => {
+                    self.pending = None;
                     if !std::mem::replace(&mut self.told_miss, true) {
                         line = Some(format!(
                             "vehicle mass: not read for vehicle {veh:#x} ({why}); FFB weight 1.0 and steer_ratio apply \
