@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use game_gta6_xbox_1021 as game;
 use wheel_core::dinput::{Wheel, HWND as DiHwnd};
 use wheel_core::pedals::MatrixTrust;
-use wheel_core::settings::{Settings, Watcher};
+use wheel_core::settings::{InputPath, Settings, Watcher};
 use wheel_core::shaping::{self, to_input};
 use wheel_core::shifter::Shifter;
 use wheel_core::types::{GearCommand, GearMode, PadOut, ShifterOut};
@@ -17,8 +17,9 @@ use windows_sys::Win32::Foundation::HWND;
 use crate::autotest::{self, Pilot, Watch};
 use crate::drive::{self, PlayClock, SpeedSource, Throttled};
 use crate::fakewheel::{self, FakeWheel};
+use crate::sdl_hook::{Health, HealthNews};
 use crate::xinput_hook::{CallNews, CallWatch};
-use crate::{probe, window, xinput_hook};
+use crate::{probe, sdl_hook, window, xinput_hook};
 
 const TICK: Duration = Duration::from_millis(4);
 const HOOK_CHECK: Duration = Duration::from_secs(2);
@@ -107,31 +108,109 @@ fn log_speed_reduction(s: &Settings) {
     }
 }
 
-/// VODKA reads host pads through `SDL3.dll` when it loads (from the folder `LARP_SDL_PATH` names, else beside
-/// `vodka.exe`) and only falls back to XInput, the import we hook, when it does not. Unless `keep_sdl`, point
-/// `LARP_SDL_PATH` at an empty folder of ours so SDL3 fails to load and VODKA uses XInput.
-fn force_xinput(dir: &Path, keep_sdl: bool) {
+/// `input_path = xinput` (phase 1): VODKA reads host pads through `SDL3.dll` when it loads (from the folder
+/// `LARP_SDL_PATH` names, else beside `vodka.exe`) and only falls back to XInput when it does not. Point
+/// `LARP_SDL_PATH` at an empty folder of ours so SDL3 fails to load and VODKA uses XInput, the import we hook.
+fn force_xinput(dir: &Path) {
     let old = std::env::var_os("LARP_SDL_PATH").filter(|v| !v.is_empty());
-    if keep_sdl {
-        log::line(format!(
-            "input: keep_sdl = 1: VODKA keeps its SDL3 pads (LARP_SDL_PATH {}); the wheel's virtual pad and hidden slot do not reach the game",
-            old.as_ref().map_or("not set".to_owned(), |o| format!("= {}", o.to_string_lossy()))
-        ));
-        return;
-    }
     let folder = dir.join("gta6_wheel_nosdl");
     if let Err(e) = std::fs::create_dir_all(&folder) {
         // No folder, no SDL3.dll in it either: the override still works.
         log::line(format!("input: cannot create {} ({e})", folder.display()));
     }
     if let Some(old) = &old {
-        log::line(format!("input: LARP_SDL_PATH was {}, overridden (set keep_sdl = 1 to keep it)", old.to_string_lossy()));
+        log::line(format!("input: LARP_SDL_PATH was {}, overridden (input_path = xinput)", old.to_string_lossy()));
     }
     std::env::set_var("LARP_SDL_PATH", &folder);
     log::line(format!(
-        "input: VODKA pads forced onto XInput (LARP_SDL_PATH -> {}); DualShock/DualSense support is off while this mod runs",
+        "input: input_path = xinput: VODKA pads forced onto XInput (LARP_SDL_PATH -> {}). PlayStation pads still work \
+         in VODKA's default PlayStation mode (its own HID reader reads them, not SDL); lost while this mod runs: pads \
+         only SDL3 sees (Switch Pro, generic DirectInput pads) and the launcher's \"SDL\" PlayStation input",
         folder.display()
     ));
+}
+
+/// The input path chosen at start, said in the log with VODKA's PlayStation settings that matter to the wheel.
+fn log_input_path(user: &Settings) {
+    if user.keep_sdl {
+        log::line("input: keep_sdl is deprecated (keep_sdl = 1 is input_path = auto); use input_path");
+    }
+    match user.input_path {
+        InputPath::Auto => log::line(
+            "input: input_path = auto: VODKA keeps SDL3; the wheel is an SDL gamepad while you drive (real pads' left \
+             stick X and triggers muted then), the XInput hooks take over if VODKA uses XInput",
+        ),
+        InputPath::Sdl => log::line("input: input_path = sdl: the SDL3 wrapper only (no XInput hooks)"),
+        InputPath::Xinput => {}
+    }
+    let dualsense = std::env::var("LARP_DUALSENSE").ok();
+    if sdl_hook::dualsense_native(dualsense.as_deref()) {
+        log::line(
+            "input: WARNING: LARP_DUALSENSE=native (launcher: PlayStation input \"Native\"): while a DualSense / \
+             DualShock 4 is connected, VODKA drops every other pad, the wheel included. Set the launcher's PlayStation \
+             input to Auto to drive with the wheel",
+        );
+    }
+}
+
+/// Once, the first time the wheel drives: a PlayStation pad left to VODKA's own HID reader cannot be masked.
+fn note_sony_pad() {
+    let dualsense = std::env::var("LARP_DUALSENSE").ok();
+    let ds_sdl = std::env::var("LARP_DS_SDL").ok();
+    if sdl_hook::ps_pads_to_hid(dualsense.as_deref(), ds_sdl.as_deref()) && sdl_hook::sony_pad_connected() {
+        log::line(
+            "input: note: a PlayStation pad is connected; VODKA reads it with its own HID reader, which the mod cannot \
+             mask: its left stick and triggers still reach the game while you drive (they would fight the wheel), \
+             leave them alone",
+        );
+    }
+}
+
+/// The SDL wrapper's state, told when it says something new.
+fn log_health(news: HealthNews, path: InputPath) {
+    let loaded = if sdl_hook::sdl3_loaded() { "SDL3.dll loaded" } else { "SDL3.dll not loaded" };
+    match news {
+        HealthNews::Sdl(n) => {
+            let ev = sdl_hook::events();
+            let listed = if ev & sdl_hook::EV_NO_ALLOC != 0 {
+                " — the wheel cannot be listed (SDL_malloc missing or failed)"
+            } else if ev & sdl_hook::EV_COLLISION != 0 {
+                " — SDL uses our gamepad id itself: the wheel is not listed"
+            } else {
+                ""
+            };
+            log::line(format!(
+                "sdl: VODKA reads pads through our SDL3 wrapper ({n} SDL_GetGamepads calls so far); {}{listed}",
+                sdl_hook::bound_summary()
+            ));
+        }
+        HealthNews::XinputOnly => log::line(format!(
+            "sdl: nothing through the SDL3 wrapper after 10 s of VODKA polling XInput ({loaded}; {}): VODKA is on \
+             XInput, the XInput hooks carry the wheel",
+            sdl_hook::bound_summary()
+        )),
+        HealthNews::NoSdl => log::line(format!(
+            "sdl: input_path = {}: nothing through the SDL3 wrapper after 30 s ({loaded}; {}). If VODKA binds SDL3 \
+             another way now, set input_path = xinput",
+            if path == InputPath::Sdl { "sdl" } else { "auto" },
+            sdl_hook::bound_summary()
+        )),
+    }
+}
+
+/// The SDL wrapper's events worth one line each (runtime thread).
+fn log_sdl_events(ev: u32, told: &mut u32) {
+    let new = ev & !*told;
+    *told |= ev;
+    if new & sdl_hook::EV_OPENED != 0 {
+        log::line("sdl: VODKA opened the wheel's SDL gamepad (\"gta6_wheel virtual wheel\")");
+    }
+    if new & sdl_hook::EV_TABLE_FULL != 0 {
+        log::line("sdl: more real pads open than tracked: the extra ones' rumble and raw values are not kept");
+    }
+    if new & sdl_hook::EV_SONY_SDL != 0 {
+        log::line("sdl: a PlayStation pad is read through SDL3 (launcher PlayStation input \"SDL\"): masked like the others");
+    }
 }
 
 /// Runs forever. `dir` is the DLL's folder (ini and log live there).
@@ -139,8 +218,24 @@ pub fn run(dir: &Path) {
     log::init(&dir.join("gta6_wheel.log"));
     log::line(format!("gta6_wheel {} started from {}", env!("CARGO_PKG_VERSION"), dir.display()));
     let (mut watcher, mut user) = Watcher::new(dir.join("gta6_wheel.ini"));
-    // First, before VODKA starts its input hub (at the title's GameInputCreate, seconds later).
-    force_xinput(dir, user.keep_sdl);
+    // First, before VODKA starts its input hub (at the title's GameInputCreate, seconds later): it binds SDL3 then.
+    // Read at start only.
+    let path = user.input_path;
+    log_input_path(&user);
+    if path == InputPath::Xinput {
+        force_xinput(dir);
+    }
+    let sdl_on = path != InputPath::Xinput
+        && match sdl_hook::install() {
+            Ok(line) => {
+                log::line(line);
+                true
+            }
+            Err(e) => {
+                log::line(format!("sdl: not hooked: {e} (the wheel reaches the game only if VODKA uses XInput)"));
+                false
+            }
+        };
     if user.probe_env {
         let path = dir.join("gta6_wheel_probe.log");
         log::line(format!("probe_env = 1: environment probe logging to {}", path.display()));
@@ -156,13 +251,14 @@ pub fn run(dir: &Path) {
         log::line(format!("gearbox install thread not started: {e}"));
     }
     xinput_hook::reserve_slot(user.fake_wheel.then_some(FAKE_SLOT));
-    let hooked = match xinput_hook::install() {
-        Ok(()) => true,
-        Err(e) => {
-            log::line(format!("xinput not hooked: {e} (the wheel cannot reach the game as a pad)"));
-            false
-        }
-    };
+    let hooked = path != InputPath::Sdl
+        && match xinput_hook::install() {
+            Ok(()) => true,
+            Err(e) => {
+                log::line(format!("xinput not hooked: {e} (the wheel cannot reach the game as an XInput pad)"));
+                false
+            }
+        };
 
     log_mode(&user);
     log_autotest(&user);
@@ -195,6 +291,11 @@ pub fn run(dir: &Path) {
     let mut handbrake_held = false;
     // The vehicle's steering lock, told once per reading.
     let mut lock_news = drive::LockNews::default();
+    // The SDL wrapper: whether VODKA reads through it, its events told, the wheel presented, the Sony note.
+    let mut health = Health::default();
+    let mut sdl_told = 0u32;
+    let mut was_presented = false;
+    let mut sony_noted = false;
     let mut next_tick = Instant::now();
 
     loop {
@@ -266,8 +367,23 @@ pub fn run(dir: &Path) {
         }
         fake.set_in_car(in_car);
 
+        if sdl_on {
+            let xi = if hooked { xinput_hook::get_calls() } else { 0 };
+            if let Some(news) = health.update(sdl_hook::calls(), xi, Instant::now(), focused, hooked) {
+                log_health(news, path);
+            }
+            log_sdl_events(sdl_hook::events(), &mut sdl_told);
+        }
+        // VODKA reads pads through the SDL wrapper now (else through XInput, or not yet).
+        let sdl_live = sdl_on && health.live();
+
         let raw = if user.fake_wheel {
-            Some(fake.read(FAKE_SLOT, focused, user.fake_mode_key))
+            // On the SDL path the real pad is the first SDL pad (raw, before masking); else XInput slot 0.
+            let sdl_pad = if sdl_live { sdl_hook::real_pad() } else { None };
+            Some(match sdl_pad {
+                Some(p) => fake.read_pad(p, focused, user.fake_mode_key),
+                None => fake.read(FAKE_SLOT, focused, user.fake_mode_key),
+            })
         } else {
             wheel.poll(&user, hwnd.map(DiHwnd), focused)
         };
@@ -418,6 +534,27 @@ pub fn run(dir: &Path) {
             xinput_hook::hide_slot((user.fake_wheel && in_car).then_some(FAKE_SLOT));
             xinput_hook::set_virtual(Some(pad));
         }
+        if sdl_on {
+            // The SDL gamepad exists only while the wheel (or the fake wheel) drives a car; the real pads' LX and
+            // triggers (and LB, the fake wheel's clutch) are muted only then. Otherwise real pads are untouched.
+            let presented = in_car && user_input.is_some();
+            sdl_hook::set_virtual(presented.then_some(pad));
+            sdl_hook::set_mask(presented, presented && user.fake_wheel);
+            if presented != was_presented {
+                was_presented = presented;
+                if sdl_live {
+                    log::line(if presented {
+                        "sdl: wheel presented as an SDL gamepad; real pads' left stick X and triggers muted"
+                    } else {
+                        "sdl: wheel's SDL gamepad removed; real pads untouched"
+                    });
+                }
+            }
+        }
+        if in_car && user_input.is_some() && !sony_noted {
+            sony_noted = true;
+            note_sony_pad();
+        }
 
         if !user.fake_wheel {
             let now = Instant::now();
@@ -435,7 +572,10 @@ pub fn run(dir: &Path) {
                     _ => 0.0,
                 };
             }
-            let effects = ffb::compute(car_ffb.as_ref(), xinput_hook::take_rumble(), &s);
+            // The title's rumble request: from the SDL pads (any of them, VODKA routes it to the last pad used) on
+            // the SDL path, else from the XInput virtual pad.
+            let rumble = if sdl_live { sdl_hook::take_rumble() } else { xinput_hook::take_rumble() };
+            let effects = ffb::compute(car_ffb.as_ref(), rumble, &s);
             wheel.apply(&effects);
         }
 
@@ -446,9 +586,15 @@ pub fn run(dir: &Path) {
                 Some(CallNews::Started(n)) => {
                     log::line(format!("xinput: game polling through our hook ({n} calls in first 2 s after first call)"))
                 }
-                Some(CallNews::NoCalls) => log::line(
-                    "xinput: no calls through our hook after 30 s — VODKA is not using XInput (SDL3 still loaded?)",
-                ),
+                Some(CallNews::NoCalls) => {
+                    if sdl_on && sdl_hook::calls() > 0 {
+                        log::line("xinput: no calls through our hook after 30 s — expected, VODKA reads pads through SDL3")
+                    } else {
+                        log::line(
+                            "xinput: no calls through our hook after 30 s — VODKA is not using XInput (SDL3 still loaded?)",
+                        )
+                    }
+                }
                 None => {}
             }
         }

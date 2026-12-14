@@ -263,6 +263,15 @@ fn parse_key(v: &str) -> Result<u8, String> {
     Ok(vk)
 }
 
+fn parse_input_path(v: &str) -> Result<InputPath, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "auto" => Ok(InputPath::Auto),
+        "sdl" => Ok(InputPath::Sdl),
+        "xinput" => Ok(InputPath::Xinput),
+        _ => Err("expected auto, sdl or xinput".into()),
+    }
+}
+
 fn parse_shifter(v: &str) -> Result<[u8; 7], String> {
     let list = parse_u8_list(v)?;
     <[u8; 7]>::try_from(list).map_err(|_| "expected 7 comma-separated button numbers (R,1..6)".to_string())
@@ -302,7 +311,14 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
         "fake_mode_key" => s.fake_mode_key = parse_key(v)?,
-        "keep_sdl" => s.keep_sdl = parse_bool(v)?,
+        "input_path" => s.input_path = parse_input_path(v)?,
+        // Deprecated: 1 (do not force XInput) is input_path = auto; 0 (phase 1's default line) changes nothing.
+        "keep_sdl" => {
+            s.keep_sdl = parse_bool(v)?;
+            if s.keep_sdl {
+                s.input_path = InputPath::Auto;
+            }
+        }
         "autotest" => s.autotest = parse_bool(v)?,
         "autotest_key" => s.autotest_key = parse_key(v)?,
         "research" => s.research = parse_bool(v)?,

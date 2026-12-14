@@ -1,4 +1,3 @@
-#![allow(unreachable_code, unused_variables)] // RED stubs
 //! SDL3 gamepad wrappers on VODKA's own SDL binding (`input_path = auto | sdl`).
 //!
 //! VODKA 0.7.0 loads `SDL3.dll` itself and resolves each SDL function it uses by name with `GetProcAddress`, an
@@ -125,20 +124,17 @@ fn xi_bit(button: c_int) -> u16 {
 
 /// An XInput trigger (0..255) in SDL units (0..32767).
 pub(crate) fn trigger_to_sdl(v: u8) -> i16 {
-    return 0; // RED stub
     ((u32::from(v) * 32767 + 127) / 255) as i16
 }
 
 /// An SDL trigger (0..32767) as an XInput one (0..255).
 pub(crate) fn trigger_from_sdl(v: i16) -> u8 {
-    return 0; // RED stub
     let v = u32::try_from(v).unwrap_or(0);
     ((v * 255 + 16383) / 32767).min(255) as u8
 }
 
 /// Our pad's `SDL_GetGamepadAxis`: sticks as they are with Y down-positive (SDL's), triggers 0..32767.
 pub(crate) fn virtual_axis(st: &XInputState, axis: c_int) -> i16 {
-    return 0; // RED stub
     match axis {
         0 => st.lx,
         1 => st.ly.saturating_neg(),
@@ -152,14 +148,12 @@ pub(crate) fn virtual_axis(st: &XInputState, axis: c_int) -> i16 {
 
 /// Our pad's `SDL_GetGamepadButton`.
 pub(crate) fn virtual_button(buttons: u16, button: c_int) -> bool {
-    return false; // RED stub
     let bit = xi_bit(button);
     bit != 0 && buttons & bit != 0
 }
 
 /// A real pad's raw SDL values (bit n of `buttons`: SDL button n) as a pad in XInput units.
 pub(crate) fn pad_from_raw(buttons: u32, axes: [i16; 6]) -> PadOut {
-    return PadOut::default(); // RED stub
     let [lx, ly, rx, ry, lt, rt] = axes;
     let xi = SDL_TO_XI
         .iter()
@@ -186,34 +180,29 @@ fn masked_button(mask: u8, button: c_int) -> bool {
 
 /// VODKA's PlayStation test on a pad name (`sdl.rs` `is_playstation_name`), without allocating.
 pub(crate) fn is_playstation_name(name: &[u8]) -> bool {
-    return false; // RED stub
     let has = |word: &[u8]| name.windows(word.len()).any(|w| w.eq_ignore_ascii_case(word));
     [&b"dualsense"[..], &b"dualshock"[..], &b"playstation"[..], &b"ps5"[..], &b"ps4"[..], &b"sony"[..]].iter().any(|w| has(w))
 }
 
 /// Whether a module path names `SDL3.dll` (any case, any folder).
 pub(crate) fn is_sdl3_path(path: &[u16]) -> bool {
-    return false; // RED stub
     let name = path.rsplit(|&c| c == u16::from(b'\\') || c == u16::from(b'/')).next().unwrap_or(&[]);
     name.len() == 8 && name.iter().zip(b"sdl3.dll").all(|(&c, &b)| u8::try_from(c).is_ok_and(|c| c.to_ascii_lowercase() == b))
 }
 
 /// The index of a wrapped SDL function by its exact name.
 pub(crate) fn wrapped_index(name: &[u8]) -> Option<usize> {
-    return None; // RED stub
     WRAPPED.iter().position(|w| w.as_bytes() == name)
 }
 
 /// `LARP_DUALSENSE=native`: VODKA drops every host pad, ours included, while a PlayStation pad reports.
 pub(crate) fn dualsense_native(v: Option<&str>) -> bool {
-    return false; // RED stub
     v.is_some_and(|v| v.trim().eq_ignore_ascii_case("native"))
 }
 
 /// VODKA's `ps_pads_to_hid` (`sdl.rs`, `playstation.rs` `parse_dualsense_mode`): whether PlayStation pads are kept
 /// from SDL for its own HID reader, from `LARP_DUALSENSE` and `LARP_DS_SDL`.
 pub(crate) fn ps_pads_to_hid(dualsense: Option<&str>, ds_sdl: Option<&str>) -> bool {
-    return false; // RED stub
     let sdl_requested = ds_sdl.is_some_and(|v| v.trim() == "1");
     match dualsense.map(str::trim) {
         None => !sdl_requested,
@@ -404,7 +393,6 @@ impl Wrap {
     /// # Safety
     /// As SDL's: `count` null or writable.
     pub(crate) unsafe fn list(&self, count: *mut c_int) -> *mut u32 {
-        return core::ptr::null_mut(); // RED stub
         self.calls.fetch_add(1, Relaxed);
         let f = self.f(LIST);
         if f == 0 {
@@ -466,7 +454,6 @@ impl Wrap {
     /// # Safety
     /// As SDL's.
     pub(crate) unsafe fn open(&self, id: u32) -> *mut c_void {
-        return core::ptr::null_mut(); // RED stub
         if id == VIRTUAL_ID && self.events() & EV_COLLISION == 0 {
             if self.present() {
                 self.note(EV_OPENED);
@@ -491,7 +478,6 @@ impl Wrap {
     /// # Safety
     /// As SDL's: an open gamepad.
     pub(crate) unsafe fn close(&self, gp: *mut c_void) {
-        return (); // RED stub
         if gp == self.sentinel() {
             self.virtual_rumble.clear();
             return;
@@ -512,7 +498,6 @@ impl Wrap {
     /// # Safety
     /// As SDL's.
     pub(crate) unsafe fn connected(&self, gp: *mut c_void) -> bool {
-        return false; // RED stub
         if gp == self.sentinel() {
             return self.present();
         }
@@ -528,7 +513,6 @@ impl Wrap {
     /// # Safety
     /// As SDL's.
     pub(crate) unsafe fn name(&self, gp: *mut c_void) -> *const c_char {
-        return core::ptr::null(); // RED stub
         if gp == self.sentinel() {
             return VIRTUAL_NAME.as_ptr();
         }
@@ -550,7 +534,6 @@ impl Wrap {
     /// # Safety
     /// As SDL's.
     pub(crate) unsafe fn button(&self, gp: *mut c_void, button: c_int) -> bool {
-        return false; // RED stub
         if gp == self.sentinel() {
             return self.pad.load().is_some_and(|st| virtual_button(st.buttons, button));
         }
@@ -576,7 +559,6 @@ impl Wrap {
     /// # Safety
     /// As SDL's.
     pub(crate) unsafe fn axis(&self, gp: *mut c_void, axis: c_int) -> i16 {
-        return 0; // RED stub
         if gp == self.sentinel() {
             return self.pad.load().map_or(0, |st| virtual_axis(&st, axis));
         }
@@ -601,7 +583,6 @@ impl Wrap {
     /// # Safety
     /// As SDL's.
     pub(crate) unsafe fn rumble(&self, gp: *mut c_void, low: u16, high: u16, duration_ms: u32, now_ms: u64) -> bool {
-        return false; // RED stub
         if gp == self.sentinel() {
             self.virtual_rumble.set(low, high, duration_ms, now_ms);
             return true;
@@ -618,7 +599,6 @@ impl Wrap {
 
     /// The strongest rumble still running on any pad (low, high).
     pub(crate) fn take_rumble(&self, now_ms: u64) -> (u16, u16) {
-        return (0, 0); // RED stub
         self.pads
             .iter()
             .filter(|e| e.handle.load(Relaxed) != 0)
@@ -628,7 +608,6 @@ impl Wrap {
 
     /// The first real pad VODKA has open, raw (before masking), in XInput units.
     pub(crate) fn real_pad(&self) -> Option<PadOut> {
-        return None; // RED stub
         self.pads.iter().find(|e| e.handle.load(Relaxed) != 0).map(Entry::pad)
     }
 }
@@ -1032,7 +1011,6 @@ const NO_SDL_AFTER: Duration = Duration::from_secs(30);
 impl Health {
     /// One check: `sdl` / `xi` the call counters, `focused` the game window, `xinput_hooked` the XInput hooks on.
     pub(crate) fn update(&mut self, sdl: u64, xi: u64, now: Instant, focused: bool, xinput_hooked: bool) -> Option<HealthNews> {
-        return None; // RED stub
         let dt = self.last.map_or(Duration::ZERO, |l| now.saturating_duration_since(l));
         self.last = Some(now);
         if sdl != self.sdl_last {

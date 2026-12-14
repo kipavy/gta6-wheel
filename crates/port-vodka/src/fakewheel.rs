@@ -1,7 +1,8 @@
 //! Pad + keyboard as a wheel, for testing without a wheel (`fake_wheel = 1`).
 //!
 //! The pad in slot 0 (read through the original `XInputGetState`, so hiding the slot from the game does not
-//! hide it from us) and the keyboard become a [`RawWheel`]; [`settings`] lays a synthetic mapping over the
+//! hide it from us; on VODKA's SDL path, the first real SDL pad's raw values from the SDL wrapper, before masking)
+//! and the keyboard become a [`RawWheel`]; [`settings`] lays a synthetic mapping over the
 //! user's settings so the same shaping and shifter code runs as for a real wheel.
 //!
 //! Axes: X = steering from the pad's LX (full deflection = full physical range, i.e. +-`wheel_range_deg`/2,
@@ -208,6 +209,12 @@ impl FakeWheel {
         let pad = xinput_hook::real_state(slot)
             .map(|st| PadOut { buttons: st.buttons, lt: st.lt, rt: st.rt, lx: st.lx, ly: st.ly, rx: st.rx, ry: st.ry })
             .unwrap_or_default();
+        self.read_pad(pad, focused, mode_key)
+    }
+
+    /// As [`read`](Self::read) with the pad already read (on VODKA's SDL path: the first real SDL pad's raw values,
+    /// before masking).
+    pub fn read_pad(&mut self, pad: PadOut, focused: bool, mode_key: u8) -> RawWheel {
         let key_down = |vk: i32| {
             // SAFETY: plain key-state query, no pointers.
             focused && unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0
