@@ -88,6 +88,10 @@ pub struct Settings {
     pub impact_threshold_long_g: f32,
     /// The jolts are also felt as a passenger of a car (the wheel does not follow the road); 0 = driver only.
     pub passenger_impacts: bool,
+    /// During the game's auto-drive the wheel turns by itself to follow the car (real wheel; fake wheel: logged).
+    pub autodrive_follow: bool,
+    /// The follow's largest force (0..1 of the wheel's full force).
+    pub autodrive_follow_strength: f32,
     pub probe: bool,
     pub probe_env: bool,
     pub fake_wheel: bool,
@@ -150,6 +154,8 @@ fn builtin() -> Settings {
         impact_threshold_g: 2.5,
         impact_threshold_long_g: 4.0,
         passenger_impacts: true,
+        autodrive_follow: true,
+        autodrive_follow_strength: 0.5,
         probe: false,
         probe_env: false,
         fake_wheel: false,
@@ -340,6 +346,8 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "impact_threshold_g" => s.impact_threshold_g = parse_f32(v, 1.0, 20.0)?,
         "impact_threshold_long_g" => s.impact_threshold_long_g = parse_f32(v, 1.0, 30.0)?,
         "passenger_impacts" => s.passenger_impacts = parse_bool(v)?,
+        "autodrive_follow" => s.autodrive_follow = parse_bool(v)?,
+        "autodrive_follow_strength" => s.autodrive_follow_strength = parse_f32(v, 0.0, 1.0)?,
         "probe" => s.probe = parse_bool(v)?,
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
@@ -474,6 +482,11 @@ impact_threshold_long_g = 4
 # The jolts are also felt as a passenger of a car (the wheel does not follow the road: no spring, no steering, the
 # pedals and pads stock). 0 = driver only.
 passenger_impacts = 1
+# During the game's auto-drive (cinematic camera, then hold Square/X) the wheel turns by itself to follow the car;
+# taking back control hands it back to you (real wheel). autodrive_follow_strength 0..1: its largest force (share of
+# the wheel's full force). 0 = the wheel is left alone.
+autodrive_follow = 1
+autodrive_follow_strength = 0.5
 
 [debug]
 probe = 0
@@ -820,6 +833,25 @@ mod tests {
         assert!(at("\npassenger_impacts = 1\n") != usize::MAX, "documented in the default ini");
         assert!(at("\nimpact_threshold_long_g = 4\n") < at("\npassenger_impacts = 1\n"));
         assert!(at("\npassenger_impacts = 1\n") < at("[debug]"));
+    }
+
+    #[test]
+    fn autodrive_follow_is_on_by_default_and_parses_with_its_range() {
+        let d = Settings::default();
+        assert!(d.autodrive_follow);
+        assert_eq!(d.autodrive_follow_strength, 0.5);
+        let (s, w) = Settings::parse("autodrive_follow = 0\nautodrive_follow_strength = 0.8");
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!s.autodrive_follow);
+        assert_eq!(s.autodrive_follow_strength, 0.8);
+        let (s, w) =
+            Settings::parse("autodrive_follow = maybe\nautodrive_follow_strength = 1.5\nautodrive_follow_strength = -0.1");
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(s.autodrive_follow);
+        assert_eq!(s.autodrive_follow_strength, 0.5);
+        for key in ["\nautodrive_follow = 1\n", "\nautodrive_follow_strength = 0.5\n"] {
+            assert!(Settings::DEFAULT_INI.contains(key), "documented in the default ini: {key:?}");
+        }
     }
 
     #[test]

@@ -1,0 +1,297 @@
+//! The game's auto-drive, detected for the vehicle the wheel drives. Run 15 (`research = 1`, the auto-drive scan):
+//! the u32 at C0C+0x9c, and the same at C0C+0xa8 (C0C: the vehicle's component 0x0c, the controls store), reads 1
+//! while the player drives and 0 while the game's auto-drive drives; exactly 4 changes in the session, at the start
+//! and end of both auto-drive spells (the player starts it from the cinematic camera by holding Square/X, and leaves
+//! it by holding it again).
+//!
+//! The seat poller reads both words every poll (50 ms) while the wheel drives a car: auto-drive is on once both read
+//! 0 three reads in a row, off again once they do not two reads in a row. A failed read keeps the state; leaving the
+//! vehicle, a seat change or another vehicle turns it off at once. The state goes to [`crate::steering::set_autodrive`]
+//! (direct steering stands aside) and, while it is on, the game's steering Y+0x1b8 is published for the wheel's
+//! follow. Reads only: nothing is written to the game.
+
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+use crate::player::{ptr_ok, veh_comp, Mem};
+use crate::research::{SIM_STEER, VEH_COMP_CONTROLS};
+
+/// In C0C: the two words that read 1 while the player drives, 0 while the game's auto-drive drives.
+pub(crate) const C0C_DRIVER: u64 = 0x9c;
+pub(crate) const C0C_DRIVER2: u64 = 0xa8;
+/// Reads in a row to turn auto-drive on, and off.
+pub(crate) const ENTER_READS: u32 = 3;
+pub(crate) const EXIT_READS: u32 = 2;
+
+/// Both words of the vehicle of ECS `handle`, or None when a read fails.
+pub(crate) fn read_flags(m: &Mem, base: u64, handle: u32) -> Option<(u32, u32)> {
+    let (c0c, _) = veh_comp(m, base, handle, VEH_COMP_CONTROLS)?;
+    if !ptr_ok(c0c) {
+        return None;
+    }
+    Some((m.u32(c0c + C0C_DRIVER)?, m.u32(c0c + C0C_DRIVER2)?))
+}
+
+/// The detection for the vehicle the wheel drives.
+#[derive(Debug, Default)]
+pub(crate) struct Detect {
+    veh: u64,
+    handle: u32,
+    on: bool,
+    /// Reads in a row that disagree with `on`.
+    streak: u32,
+}
+
+impl Detect {
+    /// Whether auto-drive is on.
+    pub(crate) fn on(&self) -> bool {
+        self.on
+    }
+
+    /// One poll: `veh`/`handle` the vehicle the wheel drives (0: none) and its two words (None: a read failed).
+    /// Returns the new state when it changes.
+    pub(crate) fn feed(&mut self, veh: u64, handle: u32, flags: Option<(u32, u32)>) -> Option<bool> {
+        let mut changed = None;
+        if (veh, handle) != (self.veh, self.handle) {
+            if self.on {
+                changed = Some(false);
+            }
+            *self = Detect { veh, handle, ..Detect::default() };
+        }
+        if veh == 0 {
+            return changed;
+        }
+        // A failed read keeps the state (and the count so far).
+        let Some((a, b)) = flags else { return changed };
+        let auto = a == 0 && b == 0;
+        if auto == self.on {
+            self.streak = 0;
+            return changed;
+        }
+        self.streak += 1;
+        if self.streak >= if auto { ENTER_READS } else { EXIT_READS } {
+            self.on = auto;
+            self.streak = 0;
+            return Some(auto);
+        }
+        changed
+    }
+
+    /// A seat change (published by the poller): off at once. Returns true if it was on.
+    pub(crate) fn seat_changed(&mut self) -> bool {
+        let was = self.on;
+        *self = Detect::default();
+        was
+    }
+}
+
+/// The line for a change of state.
+pub(crate) fn line(on: bool, veh: u64) -> String {
+    if on {
+        format!("autodrive: on (vehicle {veh:#x})")
+    } else {
+        "autodrive: off".to_owned()
+    }
+}
+
+/// The last two words read, for the research line: the word in the low 32 bits, bit 32 set when it was read.
+static FLAG_9C: AtomicU64 = AtomicU64::new(0);
+static FLAG_A8: AtomicU64 = AtomicU64::new(0);
+const READ: u64 = 1 << 32;
+/// The game's steering Y+0x1b8 in the wheel's sign, as [`crate::vehicle::pack_lock`] packs it with the handle; 0
+/// while auto-drive is off or unread.
+static STEER: AtomicU64 = AtomicU64::new(0);
+
+/// The poller: the words as read this poll (None: unread, or no vehicle).
+pub(crate) fn publish_flags(flags: Option<(u32, u32)>) {
+    let (a, b) = flags.map_or((0, 0), |(a, b)| (READ | u64::from(a), READ | u64::from(b)));
+    FLAG_9C.store(a, SeqCst);
+    FLAG_A8.store(b, SeqCst);
+}
+
+/// The poller: the game's steering (its own sign, left positive) of the vehicle of `handle` while auto-drive is on,
+/// else None.
+pub(crate) fn publish_steer(handle: u32, game: Option<f32>) {
+    let wheel = game.filter(|g| g.is_finite()).map(crate::steering::wheel_steer);
+    STEER.store(crate::vehicle::pack_lock(handle, wheel), SeqCst);
+}
+
+/// The poller, while auto-drive is on: the game's steering Y+0x1b8 of the drivetrain sim `sim` (0: none).
+pub(crate) fn read_steer(m: &Mem, sim: u64) -> Option<f32> {
+    if !ptr_ok(sim) {
+        return None;
+    }
+    m.f32(sim + SIM_STEER)
+}
+
+/// Whether the game's auto-drive drives the vehicle the wheel drives. Cheap: callable from any thread.
+pub fn autodrive_on() -> bool {
+    crate::steering::autodrive()
+}
+
+/// The game's steering while its auto-drive drives (-1..1 of the full lock, in the wheel's sign: positive = right),
+/// None otherwise or while unread. Cheap: callable from any thread.
+pub fn autodrive_steer() -> Option<f32> {
+    let (veh, handle) = crate::player::wheel_vehicle_and_handle();
+    if veh == 0 || !autodrive_on() {
+        return None;
+    }
+    crate::vehicle::unpack_lock(STEER.load(SeqCst), handle)
+}
+
+/// For the research line: `ad=0 ad9c=1 ada8=1` (`?` for a word not read).
+pub(crate) fn research_text() -> String {
+    let w = |v: u64| if v & READ != 0 { (v as u32).to_string() } else { "?".to_owned() };
+    format!(
+        "ad={} ad9c={} ada8={}",
+        u8::from(autodrive_on()),
+        w(FLAG_9C.load(SeqCst)),
+        w(FLAG_A8.load(SeqCst))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VEH: u64 = 0x1_0000_0040;
+    const H: u32 = 0x0004_0007;
+    const DRIVE: Option<(u32, u32)> = Some((1, 1));
+    const AUTO: Option<(u32, u32)> = Some((0, 0));
+
+    /// Feeds `reads` and returns the changes.
+    fn run(d: &mut Detect, reads: &[Option<(u32, u32)>]) -> Vec<Option<bool>> {
+        reads.iter().map(|&r| d.feed(VEH, H, r)).collect()
+    }
+
+    #[test]
+    fn three_auto_reads_in_a_row_turn_it_on_and_two_driver_reads_turn_it_off() {
+        let mut d = Detect::default();
+        assert_eq!(run(&mut d, &[DRIVE, DRIVE, AUTO, AUTO]), vec![None, None, None, None]);
+        assert!(!d.on(), "two reads are not enough");
+        assert_eq!(d.feed(VEH, H, AUTO), Some(true), "the third");
+        assert!(d.on());
+        assert_eq!(run(&mut d, &[AUTO, AUTO, DRIVE]), vec![None, None, None]);
+        assert!(d.on(), "one driver read is not enough");
+        assert_eq!(d.feed(VEH, H, DRIVE), Some(false), "the second");
+        assert!(!d.on());
+    }
+
+    #[test]
+    fn an_interrupted_streak_starts_over() {
+        let mut d = Detect::default();
+        assert_eq!(run(&mut d, &[AUTO, AUTO, DRIVE, AUTO, AUTO]), vec![None; 5]);
+        assert!(!d.on());
+        assert_eq!(d.feed(VEH, H, AUTO), Some(true));
+        assert_eq!(run(&mut d, &[DRIVE, AUTO, DRIVE]), vec![None; 3]);
+        assert!(d.on());
+    }
+
+    #[test]
+    fn both_words_must_read_zero() {
+        let mut d = Detect::default();
+        for flags in [Some((0, 1)), Some((1, 0)), Some((0, 2)), Some((5, 5))] {
+            assert_eq!(run(&mut d, &[flags; 5]), vec![None; 5], "{flags:?}");
+            assert!(!d.on());
+        }
+        // On: one word back to non-zero counts as the player's.
+        assert_eq!(run(&mut d, &[AUTO; 3]), vec![None, None, Some(true)]);
+        assert_eq!(run(&mut d, &[Some((0, 1)), Some((1, 0))]), vec![None, Some(false)]);
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_state() {
+        let mut d = Detect::default();
+        assert_eq!(run(&mut d, &[AUTO, None, AUTO, None, None]), vec![None; 5]);
+        assert_eq!(d.feed(VEH, H, AUTO), Some(true), "failed reads are not counted, nor do they break the streak");
+        assert_eq!(run(&mut d, &[None; 10]), vec![None; 10]);
+        assert!(d.on(), "unreadable: still on");
+        assert_eq!(run(&mut d, &[DRIVE, None, DRIVE]), vec![None, None, Some(false)]);
+    }
+
+    #[test]
+    fn leaving_the_vehicle_a_seat_change_or_another_vehicle_turns_it_off() {
+        let mut d = Detect::default();
+        run(&mut d, &[AUTO; 3]);
+        assert!(d.on());
+        assert_eq!(d.feed(0, 0, None), Some(false), "on foot (or a passenger)");
+        assert_eq!(d.feed(0, 0, None), None);
+        assert_eq!(run(&mut d, &[AUTO; 3]), vec![None, None, Some(true)], "back in: counted from the start");
+        assert_eq!(d.feed(VEH + 0x100, H, AUTO), Some(false), "another vehicle: off, its count starts over");
+        assert!(!d.on());
+        assert_eq!(d.feed(VEH + 0x100, H, AUTO), None);
+        assert_eq!(d.feed(VEH + 0x100, H, AUTO), Some(true));
+        assert_eq!(d.feed(VEH + 0x100, H + 1, AUTO), Some(false), "the same address, another vehicle (handle)");
+        run(&mut d, &[AUTO; 3]);
+        assert!(d.on());
+        assert!(d.seat_changed(), "a seat change: was on");
+        assert!(!d.on());
+        assert!(!d.seat_changed());
+    }
+
+    #[test]
+    fn the_lines_say_on_with_the_vehicle_and_off() {
+        assert_eq!(line(true, 0x1234_5670), "autodrive: on (vehicle 0x12345670)");
+        assert_eq!(line(false, 0x1234_5670), "autodrive: off");
+    }
+
+    /// The statics as the poller and the runtime use them (tests run on one thread in this crate).
+    #[test]
+    fn the_steering_is_published_in_the_wheels_sign_only_while_auto_drive_is_on() {
+        crate::player::test_publish(Some(crate::player::PlayerVehicle {
+            ptr: VEH as usize,
+            handle: H,
+            driver: true,
+            kind: crate::player::VehicleKind::Car,
+        }));
+        crate::steering::set_autodrive(false);
+        publish_steer(H, Some(0.25));
+        assert_eq!(autodrive_steer(), None, "off: nothing");
+        crate::steering::set_autodrive(true);
+        assert!(autodrive_on());
+        // The game's +0.25 is to the left: the wheel's -0.25.
+        assert_eq!(autodrive_steer(), Some(-0.25));
+        publish_steer(H + 1, Some(0.25));
+        assert_eq!(autodrive_steer(), None, "another vehicle's");
+        publish_steer(H, None);
+        assert_eq!(autodrive_steer(), None, "unread");
+        publish_steer(H, Some(f32::NAN));
+        assert_eq!(autodrive_steer(), None, "not a number");
+        publish_flags(AUTO);
+        assert_eq!(research_text(), "ad=1 ad9c=0 ada8=0");
+        crate::steering::set_autodrive(false);
+        publish_flags(Some((1, 1)));
+        assert_eq!(research_text(), "ad=0 ad9c=1 ada8=1");
+        publish_flags(None);
+        assert_eq!(research_text(), "ad=0 ad9c=? ada8=?");
+        crate::player::test_publish(None);
+    }
+
+    /// Sparse fake memory: any byte not written is unreadable.
+    #[derive(Default)]
+    struct World(std::collections::BTreeMap<u64, u8>);
+
+    impl World {
+        fn put(&mut self, at: u64, bytes: &[u8]) {
+            for (i, b) in bytes.iter().enumerate() {
+                self.0.insert(at + i as u64, *b);
+            }
+        }
+        fn read(&self, at: u64, len: usize) -> Option<Vec<u8>> {
+            (0..len as u64).map(|i| self.0.get(&(at + i)).copied()).collect()
+        }
+    }
+
+    #[test]
+    fn the_steering_is_read_at_y_0x1b8_of_the_sim() {
+        let mut w = World::default();
+        let sim = 0x2_0000_0000u64;
+        w.put(sim + 0x2e30 + 0x1b8, &0.5f32.to_le_bytes());
+        let read = |at: u64, len: usize| w.read(at, len);
+        let m = Mem(&read);
+        assert_eq!(read_steer(&m, sim), Some(0.5));
+        assert_eq!(read_steer(&m, sim + 0x1000), None, "unreadable");
+        assert_eq!(read_steer(&m, 0), None, "no sim");
+    }
+}

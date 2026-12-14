@@ -74,7 +74,7 @@ pub(crate) fn cmd_row(t_ms: u64, word: u64, desired: Option<f32>, steer: Option<
 pub(crate) const SIM_D: u64 = 0x48;
 const SIM_WHEEL_COUNT: u64 = 0x74;
 const SIM_WHEELS: u64 = 0x2f8;
-const SIM_STEER: u64 = 0x2e30 + 0x1b8;
+pub(crate) const SIM_STEER: u64 = 0x2e30 + 0x1b8;
 const SIM_DESIRED: u64 = 0x2e30 + 0x1bc;
 /// In D: the steering lock (f32, radians expected), smoothing rates and a per-wheel steer parameter, flags (u32).
 pub(crate) const D_LOCK: u64 = 0x08;
@@ -497,12 +497,13 @@ impl Research {
         let row = cmd_row(wheel_core::log::ms(), CMD.load(Relaxed), desired, steer);
         crate::autodrive_scan::csv_rows(std::slice::from_ref(&row));
         out.push(format!(
-            "research: steer={} desired={} {} lock*steer={} deg {} wheels(deg)=[{}] P+0xe4={} {vel} matrix={} km/h",
+            "research: steer={} desired={} {} lock*steer={} deg {} {} wheels(deg)=[{}] P+0xe4={} {vel} matrix={} km/h",
             opt(steer, 3),
             opt(desired, 3),
             cmd_text(CMD.load(Relaxed)),
             opt(expected, 1),
             crate::steering::research_text(lock),
+            crate::autodrive::research_text(),
             if wheels.is_empty() { "none steered".to_owned() } else { wheels.join(" ") },
             factor.map_or("?".to_owned(), |f| format!("{f:.3}")),
             opt(matrix_kmh, 1)

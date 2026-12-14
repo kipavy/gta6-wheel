@@ -339,6 +339,10 @@ pub fn run(dir: &Path) {
     let mut jolt: Option<(Jolt, Instant, u64)> = None;
     // When a wheel was last read (the real-wheel impact poll holds 2 s across a failed read).
     let mut wheel_read_at: Option<Instant> = None;
+    // The game's auto-drive as last seen, the wheel's follow, and when the fake wheel's follow target was last logged.
+    let mut was_autodrive = false;
+    let mut follow = ffb::Follow::default();
+    let mut follow_logged: Option<Instant> = None;
     let mut next_tick = Instant::now();
 
     loop {
@@ -447,6 +451,34 @@ pub fn run(dir: &Path) {
             had_input = raw.is_some();
             log::line(if had_input { "wheel input: on" } else { "wheel input: off (no wheel or not focused)" });
         }
+        // The input source actually read this tick (the real wheel; in fake-wheel mode the pad on the slot in use).
+        let source_read = drive::source_read(user.fake_wheel, raw.is_some(), fake.pad_read());
+
+        // The game's auto-drive (detected by the game crate while the wheel drives a car): the input sent is neutral
+        // (buttons kept) and the wheel follows the car; leaving it hands control back at once.
+        let autodrive = in_car && game::autodrive_on();
+        if autodrive != was_autodrive {
+            was_autodrive = autodrive;
+            follow.reset();
+            follow_logged = None;
+            log::line(match (autodrive, user.autodrive_follow, user.fake_wheel) {
+                (false, _, _) => "autodrive: control handed back to the wheel".to_owned(),
+                (true, false, _) => {
+                    "autodrive: no steering or pedals sent while it drives; the wheel is left alone \
+                     (autodrive_follow = 0)"
+                        .to_owned()
+                }
+                (true, true, true) => {
+                    "autodrive: no steering or pedals sent while it drives; fake wheel: the follow target is only \
+                     logged"
+                        .to_owned()
+                }
+                (true, true, false) => format!(
+                    "autodrive: no steering or pedals sent while it drives; the wheel follows the car (strength {})",
+                    s.autodrive_follow_strength
+                ),
+            });
+        }
 
         // The acquired gearbox's state (only while driving that car).
         let car = game::player_car();
@@ -527,7 +559,8 @@ pub fn run(dir: &Path) {
             steer_direct: user.steer_direct && game::direct_installed(),
             in_car,
             pilot: pilot_controls.is_some() || pilot.active(),
-            input: user_input.as_ref(),
+            // Only an input read this tick: otherwise no target, and the hook's freshness falls back to the stock path.
+            input: user_input.as_ref().filter(|_| source_read),
             raw_lock: if in_car { game::player_steer_lock() } else { None },
             mass_kg: if in_car { game::player_mass() } else { None },
             s: &s,
@@ -560,6 +593,14 @@ pub fn run(dir: &Path) {
                         }
                         (user_in, command)
                     }
+                };
+                // The game's auto-drive drives: no steering, no pedals, the game's own gear choice (a held H-pattern
+                // gear or neutral would fight the AI); the buttons pass, to take back control.
+                let ad_neutral = autodrive && pilot_controls.is_none();
+                let (input, command) = if ad_neutral {
+                    (drive::autodrive_input(&input), GearCommand::Automatic)
+                } else {
+                    (input, command)
                 };
                 // The vehicle's own speed, unless the gearbox clearly disagrees (then the gearbox estimate).
                 if let Some(c) = car {
@@ -621,7 +662,7 @@ pub fn run(dir: &Path) {
                     log::line(l);
                 }
                 // R13 in a forward gear or neutral cuts the drive as the clutch does (the engaged gear kept).
-                let clutch = out.clutch_disengaged || d.cut;
+                let clutch = (out.clutch_disengaged || d.cut) && !ad_neutral;
                 game::set_driver(d.game_lt, d.finder_rt, command, clutch, matrix.map(|m| m.0));
                 d.pad
             }
@@ -688,6 +729,21 @@ pub fn run(dir: &Path) {
         let (impacts_on, impacts_detect) = drive::impacts_wanted(state, user.fake_wheel, wheel_read, &s);
         game::set_impacts_riding(riding);
         game::set_impacts(impacts_detect, s.impact_threshold_g, s.impact_threshold_long_g);
+        // Auto-drive follow (`autodrive_follow = 1`): the wheel angle for the game's steering (the vehicle's mapping
+        // run backwards). The fake wheel only logs it, once a second.
+        let follow_deg = if autodrive && user.autodrive_follow {
+            game::autodrive_steer().map(|w| drive::follow_target_deg(w, steer, &s))
+        } else {
+            None
+        };
+        if user.fake_wheel {
+            if let Some(t) = follow_deg {
+                if follow_logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                    follow_logged = Some(Instant::now());
+                    log::line(format!("autodrive: follow target {t:+.1} wheel deg (fake wheel: no force)"));
+                }
+            }
+        }
         if !user.fake_wheel {
             let now = Instant::now();
             // A new jolt (each one once, only if fresh): played from when the game crate saw it.
@@ -730,8 +786,23 @@ pub fn run(dir: &Path) {
             // the SDL path, else from the XInput virtual pad.
             let rumble = if sdl_live { sdl_hook::take_rumble() } else { xinput_hook::take_rumble() };
             // Riding as a passenger: the forces on foot (none) and the jolt alone; the wheel does not follow the road.
-            let effects =
-                if riding { ffb::compute_riding(jolt_now, &s) } else { ffb::compute(car_ffb.as_ref(), rumble, &s) };
+            // Auto-drive with the follow on and the wheel read: a position servo in place of the centring spring.
+            let effects = match (riding, follow_deg, user_input) {
+                (true, _, _) => ffb::compute_riding(jolt_now, &s),
+                (false, Some(t), Some(i)) => {
+                    let out = follow.tick(t, shaping::wheel_deg(&i, &s), started.elapsed().as_millis() as u64, &s);
+                    if out.stalled_now {
+                        log::line(format!(
+                            "autodrive: the wheel stays over {:.0} deg from the car's steering for {} ms (held, or \
+                             the force turns it the wrong way): the follow stops until the next auto-drive",
+                            ffb::FOLLOW_STALL_DEG,
+                            ffb::FOLLOW_STALL_MS
+                        ));
+                    }
+                    ffb::compute_follow(car_ffb.as_ref(), rumble, out.force, &s)
+                }
+                _ => ffb::compute(car_ffb.as_ref(), rumble, &s),
+            };
             wheel.apply(&effects);
         }
 

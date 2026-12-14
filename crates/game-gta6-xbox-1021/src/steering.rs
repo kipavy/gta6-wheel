@@ -79,12 +79,24 @@ pub(crate) fn game_steer(s: f32) -> f32 {
     -s
 }
 
-/// The game's auto-drive is on (to be wired when it is detected): direct steering stands aside while it is.
+/// The game's steering `g` (left positive) in the wheel's convention (right positive): the same negation as
+/// [`game_steer`], the other way.
+pub(crate) fn wheel_steer(g: f32) -> f32 {
+    -g
+}
+
+/// The game's auto-drive is on (detected by [`crate::autodrive`] on the seat poller): direct steering stands aside
+/// while it is.
 pub fn set_autodrive(on: bool) {
     AUTODRIVE.store(on, SeqCst);
     if on {
         PLAYER_O.store(0, SeqCst);
     }
+}
+
+/// Whether the game's auto-drive is on (as last set by [`set_autodrive`]).
+pub(crate) fn autodrive() -> bool {
+    AUTODRIVE.load(SeqCst)
 }
 
 /// Whether the hook is installed (`steer_direct = 1` at start, the prologue as expected).
@@ -355,6 +367,16 @@ mod tests {
         set_steer_direct(Some((0.4, 38.4)));
         assert_eq!(f32::from_bits(TARGET.load(SeqCst)), -0.4, "stored in the game's sign");
         set_steer_direct(None);
+    }
+
+    #[test]
+    fn the_games_left_positive_steering_is_the_wheels_negative() {
+        // The auto-drive's steering, desired +1 (full left in run 15): the wheel's full left, -1.
+        assert_eq!(wheel_steer(1.0), -1.0);
+        assert_eq!(wheel_steer(-0.3), 0.3, "the game's right");
+        for s in [-1.0f32, -0.4, 0.0, 0.7] {
+            assert_eq!(wheel_steer(game_steer(s)), s, "round trip");
+        }
     }
 
     #[test]

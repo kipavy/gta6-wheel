@@ -653,6 +653,7 @@ pub(crate) fn start(base: usize) {
         let mut mass = crate::vehicle::MassTrack::default();
         let mut research = crate::research::Research::default();
         let mut direct = crate::steering::News::default();
+        let mut autodrive = crate::autodrive::Detect::default();
         let mut next = Instant::now();
         loop {
             let started = Instant::now();
@@ -665,6 +666,11 @@ pub(crate) fn start(base: usize) {
                         PLAYER_GEARBOX.store(0, SeqCst);
                         // Direct steering stops at once on any seat change (republished below for a new O).
                         crate::steering::seat_changed();
+                        // The game's auto-drive too: off at once.
+                        if autodrive.seat_changed() {
+                            crate::steering::set_autodrive(false);
+                            wheel_core::log::line(crate::autodrive::line(false, 0));
+                        }
                         publish(v);
                     }
                 }
@@ -701,6 +707,16 @@ pub(crate) fn start(base: usize) {
                 wheel_core::log::line(line);
             }
             crate::gearbox::link_tick(gearbox, IN_PLAY.load(Acquire));
+            // The game's auto-drive (C0C+0x9c and +0xa8, reads only), before direct steering is published (it stands
+            // aside while auto-drive is on); while on, the game's steering for the wheel's follow.
+            let flags = if veh != 0 { crate::autodrive::read_flags(&mem, base as u64, handle) } else { None };
+            crate::autodrive::publish_flags(flags);
+            if let Some(on) = autodrive.feed(veh, handle, flags) {
+                crate::steering::set_autodrive(on);
+                wheel_core::log::line(crate::autodrive::line(on, veh));
+            }
+            let game_steer = if autodrive.on() { crate::autodrive::read_steer(&mem, link.sim) } else { None };
+            crate::autodrive::publish_steer(handle, game_steer);
             // Direct steering (`steer_direct`): the O of the vehicle the wheel drives while the runtime wants it.
             for line in crate::steering::poll(&mut direct, veh, link.comp, ms()) {
                 wheel_core::log::line(line);

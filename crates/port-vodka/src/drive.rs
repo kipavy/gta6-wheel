@@ -240,6 +240,40 @@ pub(crate) fn direct_target(a: &DirectAsk) -> Option<(f32, f32)> {
     Some((s, v.lock_deg))
 }
 
+/// Whether the input source was actually read this tick: a real wheel read OK (`wheel_read`), or in fake-wheel mode
+/// the pad read OK on the slot in use (`pad_read`: XInput state, or the SDL path's real pad). Direct steering
+/// publishes its target only then (run 15: a DualSense, not seen through XInput, gave a centred stick and the target
+/// 0 locked the road wheels straight); otherwise the hook's freshness lets the stock path steer.
+pub(crate) fn source_read(fake_wheel: bool, wheel_read: bool, pad_read: bool) -> bool {
+    if fake_wheel {
+        pad_read
+    } else {
+        wheel_read
+    }
+}
+
+/// The input sent to the game while its auto-drive drives: no steering, no throttle, no brake (the wheel turned by
+/// the follow, or a pedal, must not fight the AI); the buttons (and the clutch, for the shifter) as they are, so the
+/// player can hold Square/X to take back control.
+pub(crate) fn autodrive_input(i: &WheelInput) -> WheelInput {
+    WheelInput { steer: 0.0, gas: 0.0, brake: 0.0, ..*i }
+}
+
+/// The follow's target (wheel degrees from the centre, right positive) for the game's steering `wheel_steer` (-1..1 of
+/// the full lock, already in the wheel's sign): through the per-vehicle mapping (`steer`, the inverse of
+/// [`shaping::steer_from_wheel`]), else the phase-1 one (`steer_lock_deg` for the full stick); within the wheel's
+/// range either way.
+pub(crate) fn follow_target_deg(wheel_steer: f32, steer: Option<VehicleSteer>, s: &Settings) -> f32 {
+    match steer {
+        Some(v) => shaping::wheel_from_steer(wheel_steer, v.lock_deg, v.ratio, s.wheel_range_deg),
+        None => {
+            let half = (s.wheel_range_deg / 2.0).max(0.0);
+            let deg = if wheel_steer.is_finite() { wheel_steer.clamp(-1.0, 1.0) * s.steer_lock_deg } else { 0.0 };
+            deg.clamp(-half, half)
+        }
+    }
+}
+
 /// The FFB mass weight as the log tells it: once per vehicle mass (and setting).
 #[derive(Debug, Default)]
 pub(crate) struct WeightNews {
@@ -867,6 +901,100 @@ mod tests {
         };
         let t = direct_target(&a).map(|x| x.0);
         assert!(t.is_some_and(|t| (t - 0.5).abs() < 1e-4), "{t:?}");
+    }
+
+    /// Run 15: fake-wheel mode with a DualSense (not seen through XInput) published a centred target and locked the
+    /// road wheels straight. The target is published only when the source was read this tick.
+    #[test]
+    fn direct_steering_publishes_only_when_the_input_source_was_read() {
+        let mut user = Settings::default();
+        user.steer_direct = true;
+        user.fake_wheel = true;
+        let fake = fakewheel::settings(&user);
+        // The fake wheel's input with the slot unread: a centred stick (what read() gives with no pad).
+        let i = input(0.0, 0.0);
+        let ask = |read: bool| {
+            let a = DirectAsk {
+                steer_direct: true,
+                in_car: true,
+                pilot: false,
+                input: Some(&i).filter(|_| read),
+                raw_lock: Some(40f32.to_radians()),
+                mass_kg: None,
+                s: &fake,
+            };
+            direct_target(&a)
+        };
+        assert_eq!(ask(source_read(true, false, false)), None, "fake wheel, pad not read: nothing published");
+        assert_eq!(ask(source_read(true, true, false)), None, "fake wheel: the wheel's read does not count");
+        assert_eq!(ask(source_read(true, false, true)).map(|x| x.0), Some(0.0), "fake wheel, pad read: centred");
+        // Real wheel: its own read.
+        assert!(source_read(false, true, false));
+        assert!(!source_read(false, false, true));
+    }
+
+    #[test]
+    fn auto_drive_sends_no_steering_no_pedals_and_keeps_the_buttons() {
+        let s = Settings { buttons: vec![(3, 0x4000)], ..Settings::default() };
+        let mut i = input(0.8, 0.6);
+        i.steer = 0.4;
+        i.clutch = 0.9;
+        i.buttons = 1 << 2;
+        let a = autodrive_input(&i);
+        assert_eq!((a.steer, a.gas, a.brake), (0.0, 0.0, 0.0));
+        assert_eq!((a.clutch, a.buttons, a.pov), (0.9, i.buttons, i.pov));
+        // Through the tick: LX 0, triggers 0, no handbrake hold; the button (X) passes.
+        let out = shifter(GearMode::HPattern, GearCommand::Automatic);
+        let d = drive_pad(&Driving {
+            input: &a,
+            s: &s,
+            out: &out,
+            command: GearCommand::Automatic,
+            in_car: true,
+            car: car(2),
+            matrix: Some((0.0, 0.0)),
+            handbrake_held: pedals::HoldState::default(),
+            steer: Some(VehicleSteer { lock_deg: 40.0, ratio: 15.0 }),
+            fake_real: None,
+        });
+        assert_eq!((d.pad.lx, d.pad.lt, d.pad.rt, d.handbrake), (0, 0, 0, false));
+        assert_eq!(d.pad.buttons, 0x4000);
+        // Fake wheel: the real pad's other sticks and buttons pass, LX and the triggers stay neutral.
+        let real = PadOut { buttons: XI_A, lt: 200, rt: 200, lx: 30000, ly: -500, rx: 7, ry: 9 };
+        let d = drive_pad(&Driving {
+            input: &a,
+            s: &s,
+            out: &out,
+            command: GearCommand::Automatic,
+            in_car: true,
+            car: car(2),
+            matrix: Some((0.0, 0.0)),
+            handbrake_held: pedals::HoldState::default(),
+            steer: None,
+            fake_real: Some(real),
+        });
+        assert_eq!((d.pad.lx, d.pad.lt, d.pad.rt), (0, 0, 0));
+        assert_eq!((d.pad.buttons & XI_A, d.pad.ly, d.pad.rx, d.pad.ry), (XI_A, -500, 7, 9));
+    }
+
+    #[test]
+    fn the_follow_target_maps_the_games_steering_back_to_the_wheel() {
+        let s = Settings::default();
+        // 25 deg x 15: 375 wheel deg each side; half right is 187.5 deg.
+        let v = Some(VehicleSteer { lock_deg: 25.0, ratio: 15.0 });
+        assert!((follow_target_deg(0.5, v, &s) - 187.5).abs() < 1e-3);
+        assert!((follow_target_deg(-1.0, v, &s) + 375.0).abs() < 1e-3, "left: negative");
+        assert!((follow_target_deg(2.0, v, &s) - 375.0).abs() < 1e-3, "clamped to the lock");
+        // The inverse of the stick's per-vehicle mapping.
+        let t = follow_target_deg(0.3, v, &s);
+        assert!((shaping::steer_from_wheel(t, 25.0, 15.0, s.wheel_range_deg) - 0.3).abs() < 1e-4);
+        // No per-vehicle mapping: the phase-1 one (225 deg for the full stick), within the wheel's range.
+        assert!((follow_target_deg(0.5, None, &s) - 112.5).abs() < 1e-3);
+        let mut narrow = s.clone();
+        narrow.wheel_range_deg = 270.0;
+        assert!((follow_target_deg(-1.0, None, &narrow) + 135.0).abs() < 1e-3);
+        assert_eq!(follow_target_deg(f32::NAN, None, &s), 0.0);
+        assert_eq!(follow_target_deg(f32::NAN, v, &s), 0.0);
     }
 
     #[test]
