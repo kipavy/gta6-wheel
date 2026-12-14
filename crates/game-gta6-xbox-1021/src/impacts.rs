@@ -595,7 +595,8 @@ mod tests {
         assert_eq!(passed.len(), 1, "{what}: the crash, once: {passed:?}");
         let (at, j) = passed[0];
         assert!(at >= 1000 && j.dir.abs() < 0.3 && j.magnitude > 0.9, "{what}: {passed:?}");
-        assert!((120..=200).contains(&j.ms), "{what}: unstretched or slightly: {j:?}");
+        let base = wheel_core::impact::JOLT_MS + (wheel_core::impact::JOLT_MS_SPAN as f32 * j.magnitude).round() as u32;
+        assert!((base..=base * 5 / 3).contains(&j.ms), "{what}: unstretched or slightly: {j:?}");
     }
 
     fn eased(t: u64) -> f32 {
