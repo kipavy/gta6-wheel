@@ -408,6 +408,7 @@ mod win {
     static CONSTANT_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// The force-feedback effects (each one optional: a device may refuse one).
+    struct Fx {
         spring: Option<IDirectInputEffect>,
         damper: Option<IDirectInputEffect>,
         shake: Option<IDirectInputEffect>,
