@@ -274,6 +274,88 @@ pub(crate) fn follow_target_deg(wheel_steer: f32, steer: Option<VehicleSteer>, s
     }
 }
 
+/// A gap (ms) the follow holds through: the last target (the game's steering unread) or the last wheel read (a
+/// failed DirectInput read) is kept this long before the normal effects come back.
+pub(crate) const FOLLOW_GAP_MS: u64 = 200;
+
+/// What the force feedback does this tick while the wheel follows the auto-drive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FollowMode {
+    /// The servo toward `target` from the wheel at `pos` (wheel degrees).
+    Servo { target: f32, pos: f32 },
+    /// A short gap in the wheel's reads: no spring and no servo force (the follow's effects with force 0).
+    Hold,
+    /// The normal effects (no target yet, or a gap longer than [`FOLLOW_GAP_MS`]).
+    Normal,
+}
+
+/// The follow's short gaps: the last target and the last wheel read, and when.
+#[derive(Debug, Default)]
+pub(crate) struct FollowGap {
+    target: Option<(f32, u64)>,
+    pos_at: Option<u64>,
+}
+
+impl FollowGap {
+    pub(crate) fn reset(&mut self) {
+        *self = FollowGap::default();
+    }
+
+    /// This tick at `now_ms`: the follow's target (None: the game's steering unread) and the wheel's angle (None:
+    /// not read).
+    pub(crate) fn mode(&mut self, target: Option<f32>, pos: Option<f32>, now_ms: u64) -> FollowMode {
+        let fresh = |at: u64| now_ms.saturating_sub(at) <= FOLLOW_GAP_MS;
+        if let Some(t) = target {
+            self.target = Some((t, now_ms));
+        }
+        if pos.is_some() {
+            self.pos_at = Some(now_ms);
+        }
+        let Some((target, _)) = self.target.filter(|&(_, at)| fresh(at)) else { return FollowMode::Normal };
+        match pos {
+            Some(pos) => FollowMode::Servo { target, pos },
+            None if self.pos_at.is_some_and(fresh) => FollowMode::Hold,
+            None => FollowMode::Normal,
+        }
+    }
+}
+
+/// How long (ms) after auto-drive hands control back a refused held gear is told.
+pub(crate) const HANDBACK_MS: u64 = 2000;
+
+/// The hand-back after auto-drive: the gearbox's over-rev guard refusing the held H-pattern gear (the lever left in a
+/// gear too low for the speed the AI reached) is told once, until the lever moves or [`HANDBACK_MS`] pass.
+#[derive(Debug, Default)]
+pub(crate) struct HandBack {
+    since: Option<u64>,
+    command: Option<GearCommand>,
+}
+
+impl HandBack {
+    /// Auto-drive just ended at `now_ms`.
+    pub(crate) fn start(&mut self, now_ms: u64) {
+        *self = HandBack { since: Some(now_ms), command: None };
+    }
+
+    /// A tick after the hand-back: the gear command sent and whether the gearbox refused it. Returns the line to log.
+    pub(crate) fn check(&mut self, now_ms: u64, command: GearCommand, refused: bool) -> Option<String> {
+        let since = self.since?;
+        let first = *self.command.get_or_insert(command);
+        if now_ms.saturating_sub(since) > HANDBACK_MS || command != first {
+            self.since = None;
+            return None;
+        }
+        match command {
+            GearCommand::Hold(n) if refused => {
+                self.since = None;
+                let gear = if n < 0 { "R".to_owned() } else { n.to_string() };
+                Some(format!("autodrive: held gear {gear} refused on hand-back (over-rev); neutral until the lever moves"))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The FFB mass weight as the log tells it: once per vehicle mass (and setting).
 #[derive(Debug, Default)]
 pub(crate) struct WeightNews {
@@ -995,6 +1077,51 @@ mod tests {
         assert!((follow_target_deg(-1.0, None, &narrow) + 135.0).abs() < 1e-3);
         assert_eq!(follow_target_deg(f32::NAN, None, &s), 0.0);
         assert_eq!(follow_target_deg(f32::NAN, v, &s), 0.0);
+    }
+
+    #[test]
+    fn the_follow_holds_through_a_gap_of_up_to_200_ms() {
+        let mut g = FollowGap::default();
+        assert_eq!(g.mode(None, Some(5.0), 0), FollowMode::Normal, "no target yet");
+        assert_eq!(g.mode(Some(30.0), Some(5.0), 10), FollowMode::Servo { target: 30.0, pos: 5.0 });
+        // The game's steering unread: the last target kept for 200 ms.
+        assert_eq!(g.mode(None, Some(6.0), 100), FollowMode::Servo { target: 30.0, pos: 6.0 });
+        assert_eq!(g.mode(None, Some(6.0), 210), FollowMode::Servo { target: 30.0, pos: 6.0 });
+        assert_eq!(g.mode(None, Some(6.0), 211), FollowMode::Normal, "over 200 ms: the normal effects");
+        assert_eq!(g.mode(Some(-10.0), Some(6.0), 300), FollowMode::Servo { target: -10.0, pos: 6.0 });
+        // The wheel unread: held (no spring, no servo force) for 200 ms.
+        assert_eq!(g.mode(Some(-10.0), None, 304), FollowMode::Hold);
+        assert_eq!(g.mode(Some(-10.0), None, 500), FollowMode::Hold);
+        assert_eq!(g.mode(Some(-10.0), None, 501), FollowMode::Normal);
+        assert_eq!(g.mode(Some(-10.0), Some(1.0), 504), FollowMode::Servo { target: -10.0, pos: 1.0 });
+        // Both unread: held while both are within the gap.
+        assert_eq!(g.mode(None, None, 600), FollowMode::Hold);
+        assert_eq!(g.mode(None, None, 705), FollowMode::Normal);
+        g.reset();
+        assert_eq!(g.mode(None, Some(0.0), 706), FollowMode::Normal, "reset: no target");
+    }
+
+    #[test]
+    fn a_held_gear_refused_on_hand_back_is_told_once() {
+        let line = "autodrive: held gear 2 refused on hand-back (over-rev); neutral until the lever moves";
+        let mut h = HandBack::default();
+        assert_eq!(h.check(0, GearCommand::Hold(2), true), None, "no hand-back yet");
+        h.start(1000);
+        assert_eq!(h.check(1004, GearCommand::Hold(2), false), None);
+        assert_eq!(h.check(1008, GearCommand::Hold(2), true), Some(line.to_owned()));
+        assert_eq!(h.check(1012, GearCommand::Hold(2), true), None, "once");
+        // Reverse is told as R.
+        h.start(2000);
+        assert!(h.check(2004, GearCommand::Hold(-1), true).is_some_and(|l| l.contains("held gear R refused")));
+        // The lever moved first, or more than 2 s after: not told.
+        h.start(3000);
+        assert_eq!(h.check(3004, GearCommand::Hold(3), false), None);
+        assert_eq!(h.check(3008, GearCommand::Hold(2), true), None, "the lever moved");
+        h.start(4000);
+        assert_eq!(h.check(6001, GearCommand::Hold(2), true), None, "too late");
+        // Not a held gear: nothing.
+        h.start(7000);
+        assert_eq!(h.check(7004, GearCommand::Automatic, true), None);
     }
 
     #[test]

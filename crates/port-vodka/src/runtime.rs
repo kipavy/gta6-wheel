@@ -343,6 +343,9 @@ pub fn run(dir: &Path) {
     let mut was_autodrive = false;
     let mut follow = ffb::Follow::default();
     let mut follow_logged: Option<Instant> = None;
+    // The follow's short gaps, and the hand-back's refused-gear line.
+    let mut follow_gap = drive::FollowGap::default();
+    let mut hand_back = drive::HandBack::default();
     let mut next_tick = Instant::now();
 
     loop {
@@ -460,7 +463,13 @@ pub fn run(dir: &Path) {
         if autodrive != was_autodrive {
             was_autodrive = autodrive;
             follow.reset();
+            follow_gap.reset();
             follow_logged = None;
+            if autodrive {
+                hand_back = drive::HandBack::default();
+            } else {
+                hand_back.start(started.elapsed().as_millis() as u64);
+            }
             log::line(match (autodrive, user.autodrive_follow, user.fake_wheel) {
                 (false, _, _) => "autodrive: control handed back to the wheel".to_owned(),
                 (true, false, _) => {
@@ -663,6 +672,13 @@ pub fn run(dir: &Path) {
                 }
                 // R13 in a forward gear or neutral cuts the drive as the clutch does (the engaged gear kept).
                 let clutch = (out.clutch_disengaged || d.cut) && !ad_neutral;
+                // After auto-drive: the held gear refused by the over-rev guard (the lever left too low), told once.
+                if !ad_neutral {
+                    let refused = car.is_some_and(|c| c.refused);
+                    if let Some(l) = hand_back.check(started.elapsed().as_millis() as u64, command, refused) {
+                        log::line(l);
+                    }
+                }
                 game::set_driver(d.game_lt, d.finder_rt, command, clutch, matrix.map(|m| m.0));
                 d.pad
             }
@@ -786,11 +802,19 @@ pub fn run(dir: &Path) {
             // the SDL path, else from the XInput virtual pad.
             let rumble = if sdl_live { sdl_hook::take_rumble() } else { xinput_hook::take_rumble() };
             // Riding as a passenger: the forces on foot (none) and the jolt alone; the wheel does not follow the road.
-            // Auto-drive with the follow on and the wheel read: a position servo in place of the centring spring.
-            let effects = match (riding, follow_deg, user_input) {
-                (true, _, _) => ffb::compute_riding(jolt_now, &s),
-                (false, Some(t), Some(i)) => {
-                    let out = follow.tick(t, shaping::wheel_deg(&i, &s), started.elapsed().as_millis() as u64, &s);
+            // Auto-drive with the follow on: a position servo in place of the centring spring, held through a gap of
+            // up to 200 ms (the game's steering or the wheel unread); after a stall or a runaway, the normal effects
+            // for the rest of the spell.
+            let now_ms = started.elapsed().as_millis() as u64;
+            let mode = if autodrive && user.autodrive_follow && !follow.stopped() {
+                follow_gap.mode(follow_deg, user_input.map(|i| shaping::wheel_deg(&i, &s)), now_ms)
+            } else {
+                drive::FollowMode::Normal
+            };
+            let effects = match (riding, mode) {
+                (true, _) => ffb::compute_riding(jolt_now, &s),
+                (false, drive::FollowMode::Servo { target, pos }) => {
+                    let out = follow.tick(target, pos, now_ms, &s);
                     if out.stalled_now {
                         log::line(format!(
                             "autodrive: the wheel stays over {:.0} deg from the car's steering for {} ms (held, or \
@@ -799,9 +823,23 @@ pub fn run(dir: &Path) {
                             ffb::FOLLOW_STALL_MS
                         ));
                     }
-                    ffb::compute_follow(car_ffb.as_ref(), rumble, out.force, &s)
+                    if out.runaway_now {
+                        log::line(format!(
+                            "autodrive: the wheel runs away from the car's steering (over {:.0} deg and moving away for \
+                             {} ms: the force turns it the wrong way; impact_strength's sign sets the direction): the \
+                             follow stops until the next auto-drive",
+                            ffb::FOLLOW_RUNAWAY_DEG,
+                            ffb::FOLLOW_RUNAWAY_MS
+                        ));
+                    }
+                    if follow.stopped() {
+                        ffb::compute(car_ffb.as_ref(), rumble, &s)
+                    } else {
+                        ffb::compute_follow(car_ffb.as_ref(), rumble, out.force, &s)
+                    }
                 }
-                _ => ffb::compute(car_ffb.as_ref(), rumble, &s),
+                (false, drive::FollowMode::Hold) => ffb::compute_follow(car_ffb.as_ref(), rumble, 0, &s),
+                (false, drive::FollowMode::Normal) => ffb::compute(car_ffb.as_ref(), rumble, &s),
             };
             wheel.apply(&effects);
         }
