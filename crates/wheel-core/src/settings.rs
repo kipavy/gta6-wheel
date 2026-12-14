@@ -194,7 +194,7 @@ fn builtin() -> Settings {
         autotest: false,
         autotest_key: VK_DELETE,
         research: false,
-        mark_key: VK_F9,
+        mark_key: VK_END,
         menu_key: VK_HOME,
         menu_combo: Vec::new(),
         language: Language::Auto,
@@ -311,8 +311,9 @@ pub const VK_INSERT: u8 = 0x2D;
 pub const VK_DELETE: u8 = 0x2E;
 /// Windows virtual-key code of Home, the menu's default key (not F7: VODKA's first-person view).
 pub const VK_HOME: u8 = 0x24;
-/// Windows virtual-key code of F9, the research build's default step-marker key (`mark_key`).
-pub const VK_F9: u8 = 0x78;
+/// Windows virtual-key code of End, the research build's default step-marker key (`mark_key`): Insert, Delete and Home
+/// are taken (fake wheel, test pilot, menu) and VODKA binds F5-F10.
+pub const VK_END: u8 = 0x23;
 
 /// A key name for `fake_mode_key`, `autotest_key`, `menu_key` and `mark_key`: its Windows virtual-key code.
 pub fn parse_key(v: &str) -> Result<u8, String> {
@@ -567,7 +568,7 @@ autotest_key = Delete
 # Discovery build (development): with research = 1, logs per-vehicle game data while driving a car whose gearbox
 # is linked (steering lock, steering and wheel angles every 250 ms, velocity, a mass scan at each entry) in
 # gta6_wheel.log. Reads only; nothing is written to the game. Per-wheel tyre data goes to gta6_wheel-tyres.log;
-# mark_key (F9 by default, same key names) or View + D-pad Up held 0.5 s writes a step marker to both logs.
+# mark_key (End by default, same key names) or View + D-pad Up held 0.5 s writes a step marker to both logs.
 research = 0
 
 [menu]
@@ -1076,16 +1077,20 @@ mod tests {
     }
 
     #[test]
-    fn mark_key_is_f9_by_default_parses_like_menu_key_and_stays_out_of_the_default_ini() {
+    fn mark_key_is_end_by_default_parses_like_menu_key_and_stays_out_of_the_default_ini() {
         let d = Settings::default();
-        assert_eq!(d.mark_key, VK_F9);
-        assert_eq!(VK_F9, 0x78);
+        assert_eq!(d.mark_key, VK_END);
+        assert_eq!(VK_END, 0x23);
+        for taken in [d.fake_mode_key, d.autotest_key, d.menu_key] {
+            assert_ne!(d.mark_key, taken, "not a key the mod already uses");
+        }
+        assert!(!(0x74..=0x79).contains(&d.mark_key), "not F5-F10 (VODKA's keys)");
         let (s, w) = Settings::parse("mark_key = F10");
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(s.mark_key, 0x79);
-        assert_eq!(Settings::parse("mark_key = End").0.mark_key, 0x23);
+        assert_eq!(Settings::parse("mark_key = Pause").0.mark_key, 0x13);
         let (s, w) = Settings::parse("mark_key = Space");
-        assert_eq!((s.mark_key, w.len()), (VK_F9, 1), "a bad name keeps F9 with a warning");
+        assert_eq!((s.mark_key, w.len()), (VK_END, 1), "a bad name keeps End with a warning");
         assert!(!Settings::DEFAULT_INI.contains("\nmark_key"), "development only: not a default ini line");
         assert!(Settings::DEFAULT_INI.contains("mark_key"), "named in the research comment");
     }
