@@ -715,16 +715,14 @@ pub(crate) fn start(base: usize) {
                 wheel_core::log::line(line);
             }
             if let Some(edge) = gate.update(scale, slots.request_low(), now_ms) {
-                use crate::slowmo::Edge;
-                // Both edges (not a late cancel): the impact and speed histories start over (no window across two
-                // clocks).
-                if !matches!(edge, Edge::Cancel) {
+                // A step edge (weapon wheel, aim): the impact and speed histories start over (the scale is read a
+                // little after the matrix changed). A ramp edge (crash camera): both go on in game time.
+                if edge.step() {
                     feed.reset();
                     track.edge_reset();
                 }
-                // Only a weapon wheel or aim slow motion retracts the jolt just before it (a crash camera follows a
-                // real crash).
-                if matches!(edge, Edge::Entered { cancel: true, .. } | Edge::Cancel) {
+                // Only a step slow motion retracts the jolt just before it (a crash camera follows a real crash).
+                if edge.cancel() {
                     crate::impacts::retract();
                 }
                 if let Some(line) = gate.line(&edge, now_ms) {

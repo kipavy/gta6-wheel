@@ -33,14 +33,17 @@ pub(crate) const SCALE_MIN: f32 = 0.01;
 pub(crate) const SCALE_MAX: f32 = 1.0;
 /// Below this the game is in slow motion.
 pub(crate) const SLOW_BELOW: f32 = 0.98;
-/// Impacts stay muted this long (ms) after the scale is back.
+/// After a step edge (weapon wheel, aim) the jolts stay muted this long (ms): after its exit, and after its entry.
 pub(crate) const HOLD_MS: u64 = 400;
-/// A jolt this recent (ms) when the scale drops was the slowdown itself: cancelled (run 12: the dip is seen 2-40
-/// ms after the matrix slowed).
+pub(crate) const STEP_MUTE_MS: u64 = 250;
+/// A jolt detected in slow motion is stretched by 1 / scale, at most this much (120 ms becomes 300 ms).
+pub(crate) const MAX_STRETCH: f32 = 2.5;
+/// A jolt this recent (ms) when a weapon wheel or aim drops the scale was the slowdown itself: cancelled (run 12:
+/// the dip is seen 2-40 ms after the matrix slowed).
 pub(crate) const CANCEL_MS: u64 = 150;
 /// In slow motion, a speed reading past this (km/h, either way) is an outlier.
 pub(crate) const MAX_KMH: f32 = 400.0;
-/// A slow motion this long (ms) is told once (a slot stuck low would keep the impacts muted).
+/// A slow motion this long (ms) is told once (a slot stuck low would keep the jolts slowed).
 pub(crate) const LONG_MS: u64 = 20_000;
 
 fn in_range(v: f32) -> bool {
@@ -142,20 +145,47 @@ pub(crate) fn past_clamp(raw: &[f32; 3], factor: f32) -> bool {
     speed_factor(Some(factor)) < 1.0 && raw.iter().any(|v| !(v.abs() <= MAX_KMH))
 }
 
-/// A slow-motion edge.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Edge {
-    /// The scale dropped below [`SLOW_BELOW`]; `cancel`: a request slot is low and the last jolt was at most
-    /// [`CANCEL_MS`] before: retract it.
-    Entered { scale: f32, cancel: bool },
-    /// A request slot went low within [`REQUEST_LATE_MS`] of the drop: retract the jolt just before it (no reset,
-    /// the slow motion goes on).
-    Cancel,
-    /// The scale is back (or no longer readable) after `after_ms` of slow motion, having gone down to `min`.
-    Exited { scale: f32, after_ms: u64, min: f32 },
+/// A jolt detected at the speed factor `factor` (from [`speed_factor`]): in slow motion its length is multiplied by
+/// min(1 / factor, [`MAX_STRETCH`]) (the same strength and envelope, played slowed); unchanged otherwise.
+pub(crate) fn stretch(mut j: wheel_core::impact::Jolt, factor: f32) -> wheel_core::impact::Jolt {
+    let f = speed_factor(Some(factor));
+    if f < 1.0 {
+        let k = (1.0 / f).min(MAX_STRETCH);
+        j.ms = (j.ms as f32 * k).round().min(u32::MAX as f32) as u32;
+    }
+    j
 }
 
-/// A request slot seen low this long (ms) after the drop still makes it a request slow motion (for the cancel).
+/// A slow-motion edge. A step slow motion (the weapon wheel's or the aim's slot low at the drop or within
+/// [`REQUEST_LATE_MS`]) steps the scale at once, and the scale is read 2-40 ms after the matrix changed: its edges
+/// make false jolts, so they are muted and the impact history restarts there. A ramp slow motion (the crash camera:
+/// only its slot and the main scale low) changes the scale gradually after a real crash: nothing is muted, reset or
+/// retracted, the detection goes on in game time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Edge {
+    /// The scale dropped below [`SLOW_BELOW`]; `step` as above; `cancel` (a step only): the last jolt was at most
+    /// [`CANCEL_MS`] before, retract it.
+    Entered { scale: f32, step: bool, cancel: bool },
+    /// A request slot went low within [`REQUEST_LATE_MS`] of the drop: a step slow motion after all (mute, restart,
+    /// and retract the jolt just before the drop if `cancel`).
+    BecameStep { cancel: bool },
+    /// The scale is back (or no longer readable) after `after_ms` of slow motion, having gone down to `min`.
+    Exited { scale: f32, after_ms: u64, min: f32, step: bool },
+}
+
+impl Edge {
+    /// A step edge: the impact feed and the speed track restart.
+    pub(crate) fn step(&self) -> bool {
+        matches!(self, Edge::Entered { step: true, .. } | Edge::BecameStep { .. } | Edge::Exited { step: true, .. })
+    }
+
+    /// The jolt just before is retracted.
+    pub(crate) fn cancel(&self) -> bool {
+        matches!(self, Edge::Entered { cancel: true, .. } | Edge::BecameStep { cancel: true })
+    }
+}
+
+/// A request slot seen low this long (ms) after the drop still makes it a step slow motion.
 pub(crate) const REQUEST_LATE_MS: u64 = 100;
 /// Entry lines logged at most this many per second (a flicker); the others are counted on the next line. Exits
 /// are always logged.
@@ -170,10 +200,10 @@ pub(crate) struct SlowGate {
     /// The scale while slow, and the lowest in this slow motion.
     scale: Option<f32>,
     min: f32,
-    /// A request slot (weapon wheel, aim) was low in this slow motion.
-    request: bool,
-    /// Muted until then after the slow motion; when it last ended.
-    hold_until: Option<u64>,
+    /// This slow motion is a step one (weapon wheel, aim).
+    step: bool,
+    /// Jolts muted until then (after a step edge); when the last slow motion ended.
+    mute_until: Option<u64>,
     back_at: Option<u64>,
     /// The last jolt let through.
     last_jolt: Option<u64>,
@@ -200,29 +230,37 @@ impl SlowGate {
                 self.slow = true;
                 self.since = now_ms;
                 self.min = s;
-                self.request = request_low;
+                self.step = request_low;
                 self.long_told = false;
-                self.hold_until = None;
                 let cancel = request_low && recent(self);
+                if request_low {
+                    self.mute_for(now_ms.saturating_add(STEP_MUTE_MS));
+                }
                 if cancel {
                     self.last_jolt = None;
                 }
-                Some(Edge::Entered { scale: s, cancel })
+                Some(Edge::Entered { scale: s, step: request_low, cancel })
             }
             (true, false) => {
                 self.slow = false;
                 self.scale = None;
-                self.hold_until = Some(now_ms.saturating_add(HOLD_MS));
                 self.back_at = Some(now_ms);
-                Some(Edge::Exited { scale: s, after_ms: now_ms.saturating_sub(self.since), min: self.min })
+                if self.step {
+                    self.mute_for(now_ms.saturating_add(HOLD_MS));
+                }
+                let after_ms = now_ms.saturating_sub(self.since);
+                Some(Edge::Exited { scale: s, after_ms, min: self.min, step: self.step })
             }
             (true, true) => {
                 self.min = self.min.min(s);
-                let late = request_low && !self.request && now_ms.saturating_sub(self.since) <= REQUEST_LATE_MS;
-                self.request |= request_low;
-                if late && recent(self) {
-                    self.last_jolt = None;
-                    return Some(Edge::Cancel);
+                if request_low && !self.step && now_ms.saturating_sub(self.since) <= REQUEST_LATE_MS {
+                    self.step = true;
+                    self.mute_for(self.since.saturating_add(STEP_MUTE_MS));
+                    let cancel = recent(self);
+                    if cancel {
+                        self.last_jolt = None;
+                    }
+                    return Some(Edge::BecameStep { cancel });
                 }
                 None
             }
@@ -230,14 +268,20 @@ impl SlowGate {
         }
     }
 
+    /// Jolts muted until at least `until`.
+    fn mute_for(&mut self, until: u64) {
+        self.mute_until = Some(self.mute_until.map_or(until, |t| t.max(until)));
+    }
+
     /// In slow motion now, or since when it last ended (for the matrix trust pause).
     pub(crate) fn state(&self) -> (bool, Option<u64>) {
         (self.slow, self.back_at)
     }
 
-    /// Whether a jolt seen at `now_ms` is dropped: in slow motion or within [`HOLD_MS`] after it.
+    /// Whether a jolt seen at `now_ms` is dropped: within [`STEP_MUTE_MS`] of a step slow motion's entry or
+    /// [`HOLD_MS`] of its exit. A ramp slow motion (crash camera) mutes nothing.
     pub(crate) fn muted(&self, now_ms: u64) -> bool {
-        self.slow || self.hold_until.is_some_and(|t| now_ms < t)
+        self.mute_until.is_some_and(|t| now_ms < t)
     }
 
     /// A jolt was let through at `now_ms` (for the retroactive cancel).
@@ -259,12 +303,13 @@ impl SlowGate {
         self.slow
     }
 
-    /// The log line for `edge` at `now_ms`. Every exit and every cancel is told; an entry too, unless
+    /// The log line for `edge` at `now_ms`. Every exit and every step change is told; an entry too, unless
     /// [`ENTRIES_PER_S`] entries were already told in the last second (a flicker): then it is counted on the next
     /// line.
     pub(crate) fn line(&mut self, edge: &Edge, now_ms: u64) -> Option<String> {
+        const CANCELLED: &str = " (the jolt just before it cancelled)";
         let mut line = match *edge {
-            Edge::Entered { scale, cancel } => {
+            Edge::Entered { scale, step, cancel } => {
                 let busy = self.entry_lines.iter().all(|t| t.is_some_and(|t| now_ms.saturating_sub(t) < 1000));
                 if busy {
                     self.not_told = self.not_told.saturating_add(1);
@@ -273,14 +318,21 @@ impl SlowGate {
                 if let Some(oldest) = self.entry_lines.iter_mut().min_by_key(|t| t.unwrap_or(0)) {
                     *oldest = Some(now_ms);
                 }
-                let mut line = format!("time scale: {scale:.2} (slow motion): impacts muted, speeds scaled");
+                let kind = if step { ", weapon wheel or aim: its edges muted" } else { "" };
+                let mut line = format!("time scale: {scale:.2} (slow motion{kind}): jolts slowed, speeds scaled");
                 if cancel {
-                    line.push_str(" (the jolt just before it cancelled: weapon wheel or aim)");
+                    line.push_str(CANCELLED);
                 }
                 line
             }
-            Edge::Cancel => "time scale: the jolt just before the slow motion cancelled (weapon wheel or aim)".to_owned(),
-            Edge::Exited { scale, after_ms, min } => {
+            Edge::BecameStep { cancel } => {
+                let mut line = "time scale: weapon wheel or aim slow motion: its edges muted".to_owned();
+                if cancel {
+                    line.push_str(CANCELLED);
+                }
+                line
+            }
+            Edge::Exited { scale, after_ms, min, .. } => {
                 // Back means at or above 0.98: told as 1.00.
                 let back = if scale >= SLOW_BELOW { 1.0 } else { scale };
                 format!("time scale: back to {back:.2} after {after_ms} ms (min {min:.2})")
@@ -301,7 +353,7 @@ impl SlowGate {
         }
         self.long_told = true;
         let slot = lowest.map_or_else(|| "unknown slot".to_owned(), |(rva, v)| format!("slot base+{rva:#x}={v:.2}"));
-        Some(format!("time scale: slow motion for {} s ({slot}): impacts stay muted", LONG_MS / 1000))
+        Some(format!("time scale: slow motion for {} s ({slot}): jolts stay slowed", LONG_MS / 1000))
     }
 }
 
@@ -468,99 +520,119 @@ mod tests {
     }
 
     #[test]
-    fn jolts_are_muted_in_slow_motion_and_400_ms_after() {
+    fn a_step_mutes_250_ms_after_entry_and_400_after_exit_a_ramp_mutes_nothing() {
         let mut g = SlowGate::default();
         assert_eq!(g.update(Some(1.0), false, 0), None);
         assert!(!g.muted(0));
         assert_eq!(g.factor(), 1.0);
-        assert_eq!(g.update(Some(0.5), false, 1000), Some(Edge::Entered { scale: 0.5, cancel: false }));
-        assert!(g.muted(1000) && g.slow());
+        // A step (weapon wheel).
+        assert_eq!(g.update(Some(0.5), true, 1000), Some(Edge::Entered { scale: 0.5, step: true, cancel: false }));
+        assert!(g.slow() && g.muted(1000) && g.muted(1249));
+        assert!(!g.muted(1250), "past 250 ms: detection in game time");
         assert_eq!(g.factor(), 0.5);
-        // A ramp inside the slow motion: no edge, the factor follows.
-        assert_eq!(g.update(Some(0.1), false, 1100), None);
+        // A ramp inside: no edge, the factor follows.
+        assert_eq!(g.update(Some(0.1), true, 1100), None);
         assert_eq!(g.factor(), 0.1);
-        assert_eq!(g.update(Some(0.97), false, 1200), None);
-        assert!(g.muted(4000));
-        assert_eq!(g.update(Some(0.98), false, 4900), Some(Edge::Exited { scale: 0.98, after_ms: 3900, min: 0.1 }));
+        let x = g.update(Some(0.98), false, 4900);
+        assert_eq!(x, Some(Edge::Exited { scale: 0.98, after_ms: 3900, min: 0.1, step: true }));
+        assert!(x.is_some_and(|e| e.step()));
         assert!(!g.slow());
         assert_eq!(g.factor(), 1.0, "never divided once back");
         assert!(g.muted(4900) && g.muted(5299), "held 400 ms");
         assert!(!g.muted(5300));
+        // A ramp (crash camera): never muted, its edges are not steps.
+        let e = g.update(Some(0.94), false, 6000);
+        assert_eq!(e, Some(Edge::Entered { scale: 0.94, step: false, cancel: false }));
+        assert!(e.is_some_and(|e| !e.step() && !e.cancel()));
+        for t in (6000..9000).step_by(50) {
+            g.update(Some(0.1), false, t);
+            assert!(!g.muted(t), "{t}");
+        }
+        let x = g.update(Some(1.0), false, 9000).expect("exit");
+        assert!(!x.step() && !g.muted(9000), "no hold after a ramp");
         // Unreadable counts as normal play: an exit.
-        g.update(Some(0.1), false, 6000);
-        assert!(matches!(g.update(None, false, 6500), Some(Edge::Exited { scale, after_ms: 500, .. }) if scale == 1.0));
-        assert_eq!(g.update(None, false, 6600), None);
-        // Back to slow inside the hold: muted, a new entry.
-        assert!(matches!(g.update(Some(0.2), false, 6700), Some(Edge::Entered { .. })));
-        assert!(g.muted(6700));
+        g.update(Some(0.1), true, 10_000);
+        assert!(matches!(g.update(None, false, 10_500), Some(Edge::Exited { scale, after_ms: 500, .. }) if scale == 1.0));
+        assert_eq!(g.update(None, false, 10_600), None);
     }
 
     #[test]
     fn a_jolt_up_to_150_ms_before_a_request_drop_is_cancelled() {
+        let entered = |cancel| Some(Edge::Entered { scale: 0.1, step: true, cancel });
         let mut g = SlowGate::default();
         g.update(Some(1.0), false, 0);
         g.note_jolt(1000);
-        assert_eq!(g.update(Some(0.1), true, 1150), Some(Edge::Entered { scale: 0.1, cancel: true }));
+        assert_eq!(g.update(Some(0.1), true, 1150), entered(true));
         // Cancelled once only.
         g.update(Some(1.0), false, 2000);
-        assert_eq!(g.update(Some(0.1), true, 2100), Some(Edge::Entered { scale: 0.1, cancel: false }));
+        assert_eq!(g.update(Some(0.1), true, 2100), entered(false));
         let mut g = SlowGate::default();
         g.note_jolt(1000);
-        assert_eq!(g.update(Some(0.1), true, 1151), Some(Edge::Entered { scale: 0.1, cancel: false }), "151 ms: kept");
+        assert_eq!(g.update(Some(0.1), true, 1151), entered(false), "151 ms: kept");
         let mut g = SlowGate::default();
         g.note_jolt(1000);
-        assert_eq!(g.update(Some(0.1), true, 1000), Some(Edge::Entered { scale: 0.1, cancel: true }), "the same poll");
+        assert_eq!(g.update(Some(0.1), true, 1000), entered(true), "the same poll");
     }
 
     /// Runs `reads(t)` through armed slots and a gate every 4 ms from 1000 ms, a jolt let through at 980 ms (20 ms
-    /// before the drop). Returns whether it was cancelled, and the gate (still muted while slowed).
-    fn drop_after_jolt(reads: impl Fn(u64) -> [Option<f32>; 4]) -> (bool, SlowGate) {
+    /// before the drop). Returns whether it was cancelled, whether a step edge came, and whether 1000-1200 was muted.
+    fn drop_after_jolt(reads: impl Fn(u64) -> [Option<f32>; 4]) -> (bool, bool, bool) {
         let mut slots = armed();
         let mut g = SlowGate::default();
         g.update(slots.scale(&[Some(1.0); 4]), slots.request_low(), 0);
         g.note_jolt(980);
-        let mut cancelled = false;
+        let (mut cancelled, mut step, mut muted) = (false, false, false);
         for t in (1000..1600u64).step_by(4) {
             let scale = slots.scale(&reads(t));
-            match g.update(scale, slots.request_low(), t) {
-                Some(Edge::Entered { cancel: true, .. }) | Some(Edge::Cancel) => cancelled = true,
-                _ => {}
+            if let Some(e) = g.update(scale, slots.request_low(), t) {
+                cancelled |= e.cancel();
+                step |= e.step();
             }
-            assert!(g.muted(t), "{t}: muted for every slot");
+            muted |= t < 1200 && g.muted(t);
         }
-        (cancelled, g)
+        (cancelled, step, muted)
     }
 
     #[test]
-    fn a_crash_camera_never_retracts_the_jolt_but_the_weapon_wheel_and_aim_do() {
+    fn a_crash_camera_never_retracts_or_mutes_but_the_weapon_wheel_and_aim_do() {
         // Run 13's crash camera: the main scale ramps 1.0 → 0.94 → … → 0.1 with the crash slot (f0) low too.
         let ramp = |t: u64| {
             let v = (1.0 - 0.06 - (t - 1000) as f32 * 0.003).max(0.1);
             [Some(v), Some(v), Some(1.0), Some(1.0)]
         };
-        let (cancelled, _) = drop_after_jolt(ramp);
-        assert!(!cancelled, "the crash really happened");
+        assert_eq!(drop_after_jolt(ramp), (false, false, false), "the crash really happened");
         // Weapon wheel: the main scale and f4 step to 0.1.
-        let (cancelled, _) = drop_after_jolt(|_| [Some(0.1), Some(1.0), Some(0.1), Some(1.0)]);
-        assert!(cancelled);
+        assert_eq!(drop_after_jolt(|_| [Some(0.1), Some(1.0), Some(0.1), Some(1.0)]), (true, true, true));
         // Aim: fc at 0.807 on the first sample (run 13), alone.
-        let (cancelled, _) = drop_after_jolt(|_| [Some(1.0), Some(1.0), Some(1.0), Some(0.807)]);
-        assert!(cancelled);
-        // The main scale first, the aim slot 60 ms later: still a request slow motion (late cancel).
-        let (cancelled, _) =
-            drop_after_jolt(|t| [Some(0.9), Some(1.0), Some(1.0), Some(if t >= 1060 { 0.5 } else { 1.0 })]);
-        assert!(cancelled);
-        // ... but 104 ms later it is too late: kept.
-        let (cancelled, _) =
-            drop_after_jolt(|t| [Some(0.9), Some(1.0), Some(1.0), Some(if t >= 1104 { 0.5 } else { 1.0 })]);
-        assert!(!cancelled);
+        assert_eq!(drop_after_jolt(|_| [Some(1.0), Some(1.0), Some(1.0), Some(0.807)]), (true, true, true));
+        // The main scale first, the aim slot 60 ms later: a step after all (late cancel, muted from then).
+        let late = |at: u64| move |t: u64| [Some(0.9), Some(1.0), Some(1.0), Some(if t >= at { 0.5 } else { 1.0 })];
+        assert_eq!(drop_after_jolt(late(1060)), (true, true, true));
+        // ... but 104 ms later it is too late: a ramp.
+        assert_eq!(drop_after_jolt(late(1104)), (false, false, false));
+    }
+
+    #[test]
+    fn a_jolt_in_slow_motion_is_stretched_up_to_2_5_times() {
+        let j = wheel_core::impact::Jolt { dir: 0.5, magnitude: 1.0, ms: 120, ..Default::default() };
+        assert_eq!(stretch(j, 1.0), j, "normal play: unchanged");
+        assert_eq!(stretch(j, 0.98), j);
+        assert_eq!(stretch(j, 0.1).ms, 300, "capped at 2.5");
+        assert_eq!(stretch(j, 0.8).ms, 150);
+        assert_eq!(stretch(j, 0.94).ms, 128, "a crash camera's first step: slightly");
+        assert_eq!(stretch(j, 0.1).magnitude, 1.0, "the same strength");
+        let kerb = wheel_core::impact::Jolt { kerb: true, ms: 50, magnitude: 0.2, ..Default::default() };
+        assert_eq!(stretch(kerb, 0.2).ms, 125, "kerbs too");
     }
 
     #[test]
     fn every_entry_and_exit_is_told_and_a_flicker_is_counted() {
         let mut g = SlowGate::default();
-        let e = g.update(Some(0.1), false, 1000).expect("entry");
-        assert_eq!(g.line(&e, 1000).as_deref(), Some("time scale: 0.10 (slow motion): impacts muted, speeds scaled"));
+        let e = g.update(Some(0.1), true, 1000).expect("entry");
+        assert_eq!(
+            g.line(&e, 1000).as_deref(),
+            Some("time scale: 0.10 (slow motion, weapon wheel or aim: its edges muted): jolts slowed, speeds scaled")
+        );
         // Back at 0.99 (≥ 0.98): told as 1.00, with the minimum.
         let x = g.update(Some(0.99), false, 4900).expect("exit");
         assert_eq!(g.line(&x, 4900).as_deref(), Some("time scale: back to 1.00 after 3900 ms (min 0.10)"));
@@ -569,6 +641,10 @@ mod tests {
         assert!(g.line(&e, 5895).is_some_and(|l| l.contains("0.18")));
         let x = g.update(Some(0.98), false, 9000).expect("exit");
         assert!(g.line(&x, 9000).is_some_and(|l| l.contains("back to 1.00")));
+        // A crash camera.
+        let e = g.update(Some(0.94), false, 12_000).expect("entry");
+        assert_eq!(g.line(&e, 12_000).as_deref(), Some("time scale: 0.94 (slow motion): jolts slowed, speeds scaled"));
+        g.update(Some(1.0), false, 15_000);
         // A flicker: 3 entries a second are told, the 4th and 5th counted on the next line; every exit is told.
         let mut told = 0;
         for k in 0..5u64 {
@@ -585,12 +661,13 @@ mod tests {
         let e = g.update(Some(0.5), false, 22_000).expect("entry");
         let line = g.line(&e, 22_000).expect("a second later");
         assert!(!line.contains("not logged"), "counted once: {line}");
-        // A cancel is told.
+        // A cancel and a late step are told.
         let mut g = SlowGate::default();
         g.note_jolt(990);
         let e = g.update(Some(0.1), true, 1000).expect("entry");
         assert!(g.line(&e, 1000).is_some_and(|l| l.contains("cancelled")));
-        assert!(g.line(&Edge::Cancel, 1050).is_some_and(|l| l.contains("cancelled")));
+        let line = g.line(&Edge::BecameStep { cancel: true }, 1050).unwrap_or_default();
+        assert!(line.contains("weapon wheel or aim") && line.contains("cancelled"), "{line}");
     }
 
     #[test]
@@ -649,7 +726,7 @@ mod tests {
         assert_eq!(g.long_line(20_999, low), None);
         assert_eq!(
             g.long_line(21_000, low).as_deref(),
-            Some("time scale: slow motion for 20 s (slot base+0x6dd88f4=0.10): impacts stay muted")
+            Some("time scale: slow motion for 20 s (slot base+0x6dd88f4=0.10): jolts stay slowed")
         );
         assert_eq!(g.long_line(30_000, low), None, "once");
         g.update(Some(1.0), false, 31_000);

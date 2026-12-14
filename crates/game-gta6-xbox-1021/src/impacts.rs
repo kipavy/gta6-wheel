@@ -2,6 +2,15 @@
 //! is polled about every [`IMPACT_POLL_MS`] (a frame's time is only known to a poll, so the finer the polls the
 //! smaller the timing noise), its physics frames are fed to wheel-core's detector, and the jolts are published for
 //! the runtime thread and logged (at most 2 a second). Reads only.
+//!
+//! The frames are timed by a game clock (real ms times the game's time scale, see [`ImpactFeed`]), so in slow
+//! motion the detector works in game time: a hit at a scale of 0.1 reads as in normal play, and a jolt found then is
+//! played stretched ([`crate::slowmo::stretch`]). wheel-core's detector is unchanged. Its cadence discriminator
+//! (`clock_like`: the step per frame along the travel agrees while the frame interval shifts) still holds in game
+//! time: a time-scale change seen in step with the matrix shrinks the game interval and the step per frame alike, so
+//! the steps disagree and nothing is taken for the clock, while the velocity per game ms stays continuous (no
+//! reading). An emulator stutter (frames rarer in real time, each one game step) is still a shifted interval with
+//! the same step, as before. In normal play the game clock is the real ms.
 
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
@@ -22,24 +31,51 @@ const LOG_MS: u64 = 500;
 #[derive(Debug, Default)]
 pub(crate) struct ImpactFeed {
     veh: u64,
-    /// The last poll that read the matrix (a frame seen now happened since).
-    last_poll: Option<u64>,
-    /// The last position fed and when.
+    /// The game clock at the last poll that read the matrix (a frame seen now happened since).
+    last_poll: Option<f64>,
+    /// The last position fed and when (real ms).
     last: Option<([f32; 3], u64)>,
     pub(crate) det: ImpactDetector,
     pub(crate) log: JoltLog,
+    /// The game clock (game ms: the time scale integrated over the polls, as the speed track's), the real time it
+    /// was last advanced and the factor then. The detector's frames are timed by it, so its velocities are in game
+    /// time: continuous across a time-scale change seen in step with the matrix. In normal play it is the real ms
+    /// since the first poll.
+    clock: f64,
+    clock_at: Option<u64>,
+    clock_factor: f32,
 }
 
 impl ImpactFeed {
-    /// Everything forgotten but the log's pace (impacts off, not driving, paused).
+    /// Everything forgotten but the log's pace and the game clock (impacts off, not driving, paused, a step edge).
     pub(crate) fn reset(&mut self) {
         let log = std::mem::take(&mut self.log);
-        *self = ImpactFeed { log, ..ImpactFeed::default() };
+        let (clock, clock_at, clock_factor) = (self.clock, self.clock_at, self.clock_factor);
+        *self = ImpactFeed { log, clock, clock_at, clock_factor, ..ImpactFeed::default() };
     }
 
-    /// One poll at `now_ms`: the vehicle (0: none) and its matrix read. Returns a jolt when the detector confirms
-    /// one.
+    /// One poll at `now_ms` in normal play (time scale 1.0): see [`ImpactFeed::poll_at`].
     pub(crate) fn poll(&mut self, veh: u64, read: Stable, now_ms: u64, thresholds: impl Into<Thresholds>) -> Option<Jolt> {
+        self.poll_at(veh, read, now_ms, 1.0, thresholds)
+    }
+
+    /// One poll at `now_ms`: the vehicle (0: none), its matrix read and the time scale's speed factor now (from
+    /// [`crate::slowmo::speed_factor`]; 1.0 in normal play). Returns a jolt when the detector confirms one.
+    pub(crate) fn poll_at(
+        &mut self,
+        veh: u64,
+        read: Stable,
+        now_ms: u64,
+        factor: f32,
+        thresholds: impl Into<Thresholds>,
+    ) -> Option<Jolt> {
+        // The game clock: the factor at both ends of the interval averaged (a ramp is linear between polls).
+        let factor = crate::slowmo::speed_factor(Some(factor));
+        if let Some(at) = self.clock_at {
+            self.clock += 0.5 * f64::from(self.clock_factor + factor) * now_ms.saturating_sub(at) as f64;
+        }
+        self.clock_at = Some(now_ms);
+        self.clock_factor = factor;
         if veh != self.veh || veh == 0 {
             self.reset();
             self.veh = veh;
@@ -49,8 +85,9 @@ impl ImpactFeed {
         }
         // The game kept writing the matrix: skip (the next frame's lateness then counts from the last good poll).
         let Stable::Read(m) = read else { return None };
-        let err = self.last_poll.map_or(wheel_core::impact::MAX_ERR_MS, |t| now_ms.saturating_sub(t));
-        self.last_poll = Some(now_ms);
+        let game = self.clock;
+        let err = self.last_poll.map_or(wheel_core::impact::MAX_ERR_MS, |g| game_err(game - g, g, game));
+        self.last_poll = Some(game);
         let Some(m) = m.filter(|m| m.plausible()) else {
             self.det.reset();
             self.last = None;
@@ -64,11 +101,12 @@ impl ImpactFeed {
             }
         }
         self.last = Some((pos, now_ms));
-        self.det.feed(Frame { t_ms: now_ms, err_ms: err, pos, right, fwd, up }, thresholds)
+        self.det.feed(Frame { t_ms: game.floor() as u64, err_ms: err, pos, right, fwd, up }, thresholds)
     }
 
-    /// [`ImpactFeed::poll`] behind the slow-motion gate: a jolt while it is muted is dropped; one let through is
-    /// noted (a slow motion starting just after cancels it).
+    /// [`ImpactFeed::poll_at`] behind the slow-motion gate, at its factor: a jolt while it is muted (a step edge)
+    /// is dropped; one let through is noted (a weapon wheel or aim starting just after cancels it) and, in slow
+    /// motion, stretched ([`crate::slowmo::stretch`]).
     pub(crate) fn poll_gated(
         &mut self,
         veh: u64,
@@ -77,12 +115,24 @@ impl ImpactFeed {
         thresholds: impl Into<Thresholds>,
         gate: &mut SlowGate,
     ) -> Option<Jolt> {
-        let j = self.poll(veh, read, now_ms, thresholds)?;
+        let factor = gate.factor();
+        let j = self.poll_at(veh, read, now_ms, factor, thresholds)?;
         if gate.muted(now_ms) {
             return None;
         }
         gate.note_jolt(now_ms);
-        Some(j)
+        Some(crate::slowmo::stretch(j, factor))
+    }
+}
+
+/// How late a frame seen now can be (game ms): the game time since the poll before (`interval`, between the clock
+/// readings `from` and `to`). Whole readings (normal play): the interval itself, as in real time. Fractional ones (a
+/// slow motion): rounded up, plus 1 for the frames' times being the clock floored.
+fn game_err(interval: f64, from: f64, to: f64) -> u64 {
+    if from.fract() == 0.0 && to.fract() == 0.0 {
+        interval.max(0.0) as u64
+    } else {
+        interval.max(0.0).ceil() as u64 + 1
     }
 }
 
@@ -372,48 +422,131 @@ mod tests {
         assert_eq!(read_words().map(|w| (w.0, w.3)), Some((n + 2, 1300)), "one number per jolt");
     }
 
-    /// North at 130 km/h; the game slows 10x from 1000 to 4000 ms (matrix time); then at 5000 a real side hit.
-    fn slow_motion_drive(t: u64) -> [f32; 3] {
-        let s = t as f32 / 1000.0;
-        let game = if s < 1.0 {
-            s
-        } else if s < 4.0 {
-            1.0 + (s - 1.0) * 0.1
-        } else {
-            1.3 + (s - 4.0)
-        };
-        let x = if s > 5.0 { 4.0 * (s - 5.0) } else { 0.0 };
-        [100.0 + x, 36.1 * game, 5.0]
+    /// A drive in real time (a poll every 4 ms up to `total`): the true time scale `scale(t)` and whether a step slot
+    /// (weapon wheel, aim) is low `request(t)`, both read `lag` ms late; the game clock integrates the true scale
+    /// (per ms); a frame every 17 ms (real) at the game position `pos(game seconds)`. Returns the jolts let through
+    /// (real ms, jolt), a retracted one removed.
+    fn sim(
+        total: u64,
+        scale: impl Fn(u64) -> f32,
+        request: impl Fn(u64) -> bool,
+        lag: u64,
+        pos: impl Fn(f64) -> [f32; 3],
+    ) -> Vec<(u64, Jolt)> {
+        let mut game = vec![0.0f64; total as usize + 1];
+        for t in 1..=total as usize {
+            game[t] = game[t - 1] + f64::from(scale(t as u64 - 1)) / 1000.0;
+        }
+        let mut feed = ImpactFeed::default();
+        let mut gate = SlowGate::default();
+        let mut passed: Vec<(u64, Jolt)> = Vec::new();
+        for now in (0..total).step_by(4) {
+            let seen = now.saturating_sub(lag);
+            if let Some(e) = gate.update(Some(scale(seen)), request(seen), now) {
+                if e.step() {
+                    feed.reset();
+                }
+                if e.cancel() {
+                    passed.pop();
+                }
+            }
+            let frame = now / 17 * 17;
+            if let Some(j) = feed.poll_gated(VEH, north(pos(game[frame as usize])), now, THR, &mut gate) {
+                passed.push((now, j));
+            }
+        }
+        passed
+    }
+
+    /// Northward at `v` m/s (game time); from the game time `hit_g` (s), `side` m/s more to the east.
+    fn shoved(v: f32, hit_g: f64, side: f32) -> impl Fn(f64) -> [f32; 3] {
+        move |g: f64| {
+            let x = if g > hit_g { side * (g - hit_g) as f32 } else { 0.0 };
+            [100.0 + x, v * g as f32, 5.0]
+        }
+    }
+
+    /// The game time (s) at real `t` for `scale`.
+    fn game_at(t: u64, scale: impl Fn(u64) -> f32) -> f64 {
+        (0..t).map(|u| f64::from(scale(u)) / 1000.0).sum()
     }
 
     #[test]
-    fn slow_motion_makes_no_jolt_at_either_edge_and_a_later_hit_still_counts() {
-        use crate::slowmo::Edge;
-        // Ungated, the edges read as front/rear hits (runs 11 and 12).
+    fn a_weapon_wheel_step_makes_no_jolt_at_either_edge_and_a_later_hit_still_counts() {
+        // 130 km/h; the weapon wheel slows the game 10x from 1000 to 4000 ms; a side hit at 5000 ms.
+        let scale = |t: u64| if (1000..4000).contains(&t) { 0.1 } else { 1.0 };
+        let request = |t: u64| (1000..4000).contains(&t);
+        let pos = shoved(36.1, game_at(5000, scale), 4.0);
+        // Ungated and in real time, the edges read as front/rear hits (runs 11 and 12).
         let mut feed = ImpactFeed::default();
-        let ungated = drive(&mut feed, 4900, slow_motion_drive);
+        let ungated = drive(&mut feed, 4900, |t| pos(game_at(t, scale)));
         assert!(!ungated.is_empty(), "the scenario makes the false jolts");
-        // The scale is seen `lag` ms after the matrix slowed (run 12: 2-40 ms).
+        // The scale is seen `lag` ms after the matrix changed (run 12: 2-40 ms).
         for lag in [0u64, 2, 20, 40] {
-            let mut feed = ImpactFeed::default();
-            let mut gate = SlowGate::default();
-            let mut passed: Vec<(u64, Jolt)> = Vec::new();
-            for now in (0..6000u64).step_by(4) {
-                let scale = if (1000 + lag..4000 + lag).contains(&now) { 0.1 } else { 1.0 };
-                if let Some(e) = gate.update(Some(scale), scale < 1.0, now) {
-                    feed.reset();
-                    if let Edge::Entered { cancel: true, .. } = e {
-                        passed.pop();
-                    }
-                }
-                let frame = now / 17 * 17;
-                if let Some(j) = feed.poll_gated(VEH, north(slow_motion_drive(frame)), now, THR, &mut gate) {
-                    passed.push((now, j));
-                }
-            }
+            let passed = sim(6000, scale, request, lag, &pos);
             assert_eq!(passed.len(), 1, "lag {lag}: only the real hit: {passed:?}");
             assert!((5000..5200).contains(&passed[0].0) && passed[0].1.dir > 0.5, "lag {lag}: {passed:?}");
+            assert_eq!(passed[0].1, stretch_none(passed[0].1), "normal play: not stretched");
         }
+    }
+
+    fn stretch_none(j: Jolt) -> Jolt {
+        crate::slowmo::stretch(j, 1.0)
+    }
+
+    /// Run 13's crash camera: from 1000 ms the scale ramps 1.0 → 0.94 → … → 0.1 (crash slot low, no step slot).
+    fn crash_cam(t: u64) -> f32 {
+        if t < 1000 {
+            1.0
+        } else {
+            (0.94 - (t - 1000) as f32 * 0.003).max(0.1)
+        }
+    }
+
+    #[test]
+    fn a_crash_camera_ramp_keeps_the_real_crash_and_makes_no_false_jolt() {
+        // 180 km/h; a -40 g hit 30 ms after the ramp's first step (19 m/s lost at once, game time).
+        let hit_g = game_at(1030, crash_cam);
+        let crash = move |g: f64| {
+            let y = if g > hit_g { 50.0 * hit_g + 31.2 * (g - hit_g) } else { 50.0 * g };
+            [100.0, y as f32, 5.0]
+        };
+        for lag in [0u64, 2, 20] {
+            let passed = sim(3000, crash_cam, |_| false, lag, crash);
+            assert_eq!(passed.len(), 1, "lag {lag}: the crash, once: {passed:?}");
+            let (at, j) = passed[0];
+            assert!(at >= 1030 && j.dir.abs() < 0.3 && j.magnitude > 0.9, "lag {lag}: {passed:?}");
+            assert!((120..=192).contains(&j.ms), "lag {lag}: unstretched or slightly: {j:?}");
+            // No crash: the ramp alone makes no jolt.
+            let quiet = sim(3000, crash_cam, |_| false, lag, move |g: f64| [100.0, 50.0 * g as f32, 5.0]);
+            assert!(quiet.is_empty(), "lag {lag}: {quiet:?}");
+        }
+    }
+
+    #[test]
+    fn a_hit_in_steady_slow_motion_plays_slowed_at_the_same_strength() {
+        // Weapon wheel at 0.1 from 1000 to 6000 ms; a hard side hit at 3000 ms (8 m/s in game time).
+        let scale = |t: u64| if (1000..6000).contains(&t) { 0.1 } else { 1.0 };
+        let request = |t: u64| (1000..6000).contains(&t);
+        let passed = sim(6000, scale, request, 20, shoved(36.1, game_at(3000, scale), 8.0));
+        assert_eq!(passed.len(), 1, "{passed:?}");
+        let j = passed[0].1;
+        // The same hit in normal play.
+        let normal = sim(4000, |_| 1.0, |_| false, 0, shoved(36.1, 2.0, 8.0));
+        assert_eq!(normal.len(), 1, "{normal:?}");
+        let n = normal[0].1;
+        assert!(j.dir > 0.5 && (j.magnitude - n.magnitude).abs() < 0.05, "{j:?} vs {n:?}");
+        assert_eq!((n.ms, j.ms), (120, 300), "x2.5");
+    }
+
+    #[test]
+    fn a_hit_600_ms_into_an_aim_plays_stretched() {
+        // Aim: fc at 0.18 from 1000 ms; a side hit 600 ms in.
+        let scale = |t: u64| if t >= 1000 { 0.18 } else { 1.0 };
+        let passed = sim(4000, scale, |t| t >= 1000, 2, shoved(20.0, game_at(1600, scale), 8.0));
+        assert_eq!(passed.len(), 1, "{passed:?}");
+        assert!(passed[0].0 >= 1600 && passed[0].1.dir > 0.5, "{passed:?}");
+        assert_eq!(passed[0].1.ms, 300, "1 / 0.18 capped at 2.5: {passed:?}");
     }
 
     #[test]
@@ -433,13 +566,14 @@ mod tests {
             }
             out
         };
+        // A step's first 250 ms mute (here from 950 ms; the hit's jolt comes about 1050 ms).
         let mut gate = SlowGate::default();
-        gate.update(Some(0.1), false, 0);
-        assert!(run(&mut gate).is_empty(), "slow motion the whole time");
+        gate.update(Some(0.97), true, 950);
+        assert!(run(&mut gate).is_empty(), "muted");
         let mut gate = SlowGate::default();
         let at = run(&mut gate);
         assert_eq!(at.len(), 1);
-        // Noted: a slow motion 100 ms later cancels it.
+        // Noted: a weapon wheel 100 ms later cancels it.
         assert!(matches!(gate.update(Some(0.1), true, at[0] + 100), Some(crate::slowmo::Edge::Entered { cancel: true, .. })));
     }
 
