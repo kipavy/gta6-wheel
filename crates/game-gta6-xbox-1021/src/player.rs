@@ -712,7 +712,7 @@ pub(crate) fn start(base: usize) {
             // aside while auto-drive is on); while on, the game's steering for the wheel's follow.
             let flags = if veh != 0 { crate::autodrive::read_flags(&mem, base as u64, handle) } else { None };
             crate::autodrive::publish_flags(flags);
-            if let Some(on) = autodrive.feed(veh, handle, flags) {
+            if let Some(on) = autodrive.feed(ms(), veh, handle, flags) {
                 crate::steering::set_autodrive(on);
                 wheel_core::log::line(crate::autodrive::line(on, veh));
             }

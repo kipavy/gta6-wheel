@@ -946,6 +946,29 @@ mod tests {
     }
 
     #[test]
+    fn the_auto_drive_section_says_what_it_detects_and_follows() {
+        assert_eq!(Group::Autodrive.title(Lang::Fr), "Conduite auto du jeu");
+        assert_eq!(Group::Autodrive.title(Lang::En), "Game's auto-drive");
+        let it = |key: &str| ITEMS[idx(key)];
+        assert_eq!(it("autodrive").label, ("Détecter la conduite auto", "Detect auto-drive"));
+        assert_eq!(
+            it("autodrive").hint,
+            (
+                "Quand le jeu conduit (caméra ciné puis maintien Carré/X), le mod lui laisse la direction",
+                "When the game drives (cinematic camera, then hold Square/X), the mod leaves it the steering"
+            )
+        );
+        assert_eq!(it("autodrive_follow").label, ("Volant suit la conduite auto", "Wheel follows auto-drive"));
+        assert_eq!(
+            it("autodrive_follow").hint,
+            ("Le volant tourne tout seul pendant la conduite auto", "The wheel turns by itself during auto-drive")
+        );
+        assert_eq!(it("autodrive_follow_strength").label, ("Force du suivi", "Follow strength"));
+        let r = rows(&Settings::default(), Lang::Fr, true);
+        assert_eq!(r[idx("autodrive")].label, "Détecter la conduite auto");
+    }
+
+    #[test]
     fn rows_show_labels_values_tones_and_the_restart_hint() {
         let s = Settings::default();
         let r = rows(&s, Lang::En, true);

@@ -23,6 +23,8 @@ pub(crate) const C0C_DRIVER2: u64 = 0xa8;
 /// Reads in a row to turn auto-drive on, and off.
 pub(crate) const ENTER_READS: u32 = 3;
 pub(crate) const EXIT_READS: u32 = 2;
+pub(crate) const GUARD_MS: u64 = 2_000;
+pub(crate) const NEVER_ONE_MS: u64 = 10_000;
 
 /// Both words of the vehicle of ECS `handle`, or None when a read fails.
 pub(crate) fn read_flags(m: &Mem, base: u64, handle: u32) -> Option<(u32, u32)> {
@@ -51,7 +53,7 @@ impl Detect {
 
     /// One poll: `veh`/`handle` the vehicle the wheel drives (0: none) and its two words (None: a read failed).
     /// Returns the new state when it changes.
-    pub(crate) fn feed(&mut self, veh: u64, handle: u32, flags: Option<(u32, u32)>) -> Option<bool> {
+    pub(crate) fn feed(&mut self, _now: u64, veh: u64, handle: u32, flags: Option<(u32, u32)>) -> Option<bool> {
         let mut changed = None;
         if (veh, handle) != (self.veh, self.handle) {
             if self.on {
@@ -76,6 +78,11 @@ impl Detect {
             return Some(auto);
         }
         changed
+    }
+
+    /// The log lines since the last call.
+    pub(crate) fn take_lines(&mut self) -> Vec<String> {
+        Vec::new()
     }
 
     /// A seat change (published by the poller): off at once. Returns true if it was on.
@@ -160,74 +167,188 @@ mod tests {
     const DRIVE: Option<(u32, u32)> = Some((1, 1));
     const AUTO: Option<(u32, u32)> = Some((0, 0));
 
-    /// Feeds `reads` and returns the changes.
-    fn run(d: &mut Detect, reads: &[Option<(u32, u32)>]) -> Vec<Option<bool>> {
-        reads.iter().map(|&r| d.feed(VEH, H, r)).collect()
+    /// The detector on the poller's clock: one read every 50 ms.
+    #[derive(Default)]
+    struct Poll {
+        d: Detect,
+        t: u64,
+    }
+
+    impl Poll {
+        /// One read of `veh`/`handle`.
+        fn at(&mut self, veh: u64, handle: u32, r: Option<(u32, u32)>) -> Option<bool> {
+            let c = self.d.feed(self.t, veh, handle, r);
+            self.t += 50;
+            c
+        }
+        /// Reads of VEH/H, and the changes.
+        fn run(&mut self, reads: &[Option<(u32, u32)>]) -> Vec<Option<bool>> {
+            reads.iter().map(|&r| self.at(VEH, H, r)).collect()
+        }
+        /// Enters VEH (one failed read) and drives past the 2 s guard.
+        fn entered() -> Self {
+            let mut p = Poll::default();
+            p.run(&[None]);
+            p.t += GUARD_MS;
+            p
+        }
+        /// From off, after the guard: 1 then 0, auto-drive on.
+        fn turn_on(&mut self) {
+            assert_eq!(self.run(&[DRIVE, DRIVE, DRIVE, AUTO, AUTO, AUTO]), [None, None, None, None, None, Some(true)]);
+        }
     }
 
     #[test]
-    fn three_auto_reads_in_a_row_turn_it_on_and_two_driver_reads_turn_it_off() {
-        let mut d = Detect::default();
-        assert_eq!(run(&mut d, &[DRIVE, DRIVE, AUTO, AUTO]), vec![None, None, None, None]);
-        assert!(!d.on(), "two reads are not enough");
-        assert_eq!(d.feed(VEH, H, AUTO), Some(true), "the third");
-        assert!(d.on());
-        assert_eq!(run(&mut d, &[AUTO, AUTO, DRIVE]), vec![None, None, None]);
-        assert!(d.on(), "one driver read is not enough");
-        assert_eq!(d.feed(VEH, H, DRIVE), Some(false), "the second");
-        assert!(!d.on());
+    fn a_vehicle_at_zero_from_entry_is_never_auto_drive() {
+        let mut p = Poll::default();
+        // A stolen car (run 17): 0 from entry, 45 s of manual driving.
+        assert!(p.run(&[AUTO; 900]).iter().all(Option::is_none));
+        assert!(!p.d.on());
+        assert_eq!(
+            p.d.take_lines(),
+            [
+                "autodrive: flag at entry = 0/0 (vehicle 0x100000040)",
+                "autodrive: flag never 1 in this vehicle; auto-drive not followed here",
+            ]
+        );
+        // Seen at 1 at last: then a 1 to 0 change is followed.
+        p.turn_on();
+        assert!(p.d.take_lines().is_empty());
+    }
+
+    #[test]
+    fn one_then_zero_turns_it_on_after_three_reads_and_two_reads_at_one_turn_it_off() {
+        let mut p = Poll::entered();
+        assert_eq!(p.run(&[DRIVE, DRIVE, DRIVE, AUTO, AUTO]), [None; 5]);
+        assert!(!p.d.on(), "two reads at 0 are not enough");
+        assert_eq!(p.at(VEH, H, AUTO), Some(true), "the third");
+        assert!(p.d.on());
+        assert_eq!(p.run(&[AUTO, AUTO, DRIVE]), [None; 3]);
+        assert!(p.d.on(), "one read at 1 is not enough");
+        assert_eq!(p.at(VEH, H, DRIVE), Some(false), "the second");
+        assert!(!p.d.on());
+        // Two reads at 1 are not a new edge: the pair needs three in a row first.
+        assert_eq!(p.run(&[AUTO; 10]), [None; 10]);
+        p.turn_on();
+    }
+
+    #[test]
+    fn the_pair_must_read_one_three_times_in_a_row_before_the_zeros() {
+        let mut p = Poll::entered();
+        assert_eq!(p.run(&[DRIVE, DRIVE, AUTO, AUTO, AUTO, AUTO]), [None; 6], "two reads at 1");
+        assert_eq!(p.run(&[DRIVE, DRIVE, Some((1, 0)), DRIVE, AUTO, AUTO, AUTO]), [None; 7], "interrupted by one word");
+        p.turn_on();
+    }
+
+    #[test]
+    fn the_edge_must_come_two_seconds_after_a_seat_or_vehicle_change() {
+        // Entry at 1, then 0 within 2 s: not followed, even when the 0 lasts.
+        let mut p = Poll::default();
+        assert_eq!(p.run(&[DRIVE, DRIVE, DRIVE]), [None; 3]);
+        assert!(p.run(&[AUTO; 100]).iter().all(Option::is_none));
+        assert!(!p.d.on());
+        // The first 0 at 2 s exactly: followed.
+        let mut p = Poll::default();
+        p.run(&[DRIVE]);
+        p.t = GUARD_MS - 150;
+        assert_eq!(p.run(&[DRIVE, DRIVE, DRIVE, AUTO, AUTO, AUTO]), [None, None, None, None, None, Some(true)]);
+        // A seat change: the guard starts over.
+        let mut p = Poll::entered();
+        p.run(&[DRIVE; 3]);
+        assert!(!p.d.seat_changed());
+        assert_eq!(p.run(&[DRIVE, DRIVE, DRIVE, AUTO, AUTO, AUTO, AUTO]), [None; 7]);
+        p.t += GUARD_MS;
+        p.turn_on();
+        // Another vehicle: the same.
+        let mut p = Poll::entered();
+        p.run(&[DRIVE; 3]);
+        let other = |p: &mut Poll, r| p.at(VEH + 0x100, H, r);
+        assert_eq!([DRIVE, DRIVE, DRIVE, AUTO, AUTO, AUTO].map(|r| other(&mut p, r)), [None; 6]);
+        p.t += GUARD_MS;
+        assert_eq!([DRIVE, DRIVE, DRIVE, AUTO, AUTO, AUTO].map(|r| other(&mut p, r)), [None, None, None, None, None, Some(true)]);
     }
 
     #[test]
     fn an_interrupted_streak_starts_over() {
-        let mut d = Detect::default();
-        assert_eq!(run(&mut d, &[AUTO, AUTO, DRIVE, AUTO, AUTO]), vec![None; 5]);
-        assert!(!d.on());
-        assert_eq!(d.feed(VEH, H, AUTO), Some(true));
-        assert_eq!(run(&mut d, &[DRIVE, AUTO, DRIVE]), vec![None; 3]);
-        assert!(d.on());
+        let mut p = Poll::entered();
+        assert_eq!(p.run(&[DRIVE, DRIVE, DRIVE, AUTO, AUTO, DRIVE, AUTO, AUTO, AUTO]), [None; 9]);
+        assert!(!p.d.on(), "the 1 between broke the zeros, and only one read at 1 came before the last ones");
+        p.turn_on();
+        assert_eq!(p.run(&[DRIVE, AUTO, DRIVE]), [None; 3]);
+        assert!(p.d.on());
     }
 
     #[test]
     fn both_words_must_read_zero() {
-        let mut d = Detect::default();
-        for flags in [Some((0, 1)), Some((1, 0)), Some((0, 2)), Some((5, 5))] {
-            assert_eq!(run(&mut d, &[flags; 5]), vec![None; 5], "{flags:?}");
-            assert!(!d.on());
+        let mut p = Poll::entered();
+        p.run(&[DRIVE; 3]);
+        for flags in [Some((0, 1)), Some((1, 0)), Some((0, 2))] {
+            assert_eq!(p.run(&[flags; 5]), [None; 5], "{flags:?}");
+            assert!(!p.d.on());
         }
+        // Both non-zero counts as 1.
+        assert_eq!(p.run(&[Some((5, 5)); 3]), [None; 3]);
+        assert_eq!(p.run(&[AUTO; 3]), [None, None, Some(true)]);
         // On: one word back to non-zero counts as the player's.
-        assert_eq!(run(&mut d, &[AUTO; 3]), vec![None, None, Some(true)]);
-        assert_eq!(run(&mut d, &[Some((0, 1)), Some((1, 0))]), vec![None, Some(false)]);
+        assert_eq!(p.run(&[Some((0, 1)), Some((1, 0))]), [None, Some(false)]);
     }
 
     #[test]
     fn a_failed_read_keeps_the_state() {
-        let mut d = Detect::default();
-        assert_eq!(run(&mut d, &[AUTO, None, AUTO, None, None]), vec![None; 5]);
-        assert_eq!(d.feed(VEH, H, AUTO), Some(true), "failed reads are not counted, nor do they break the streak");
-        assert_eq!(run(&mut d, &[None; 10]), vec![None; 10]);
-        assert!(d.on(), "unreadable: still on");
-        assert_eq!(run(&mut d, &[DRIVE, None, DRIVE]), vec![None, None, Some(false)]);
+        let mut p = Poll::entered();
+        assert_eq!(p.run(&[DRIVE, None, DRIVE, None, DRIVE, AUTO, None, AUTO, None, None]), [None; 10]);
+        assert_eq!(p.at(VEH, H, AUTO), Some(true), "failed reads are not counted, nor do they break a streak");
+        assert_eq!(p.run(&[None; 10]), [None; 10]);
+        assert!(p.d.on(), "unreadable: still on");
+        assert_eq!(p.run(&[DRIVE, None, DRIVE]), [None, None, Some(false)]);
+        assert_eq!(p.run(&[None; 10]), [None; 10]);
+        assert!(!p.d.on(), "unreadable: still off");
     }
 
     #[test]
     fn leaving_the_vehicle_a_seat_change_or_another_vehicle_turns_it_off() {
-        let mut d = Detect::default();
-        run(&mut d, &[AUTO; 3]);
-        assert!(d.on());
-        assert_eq!(d.feed(0, 0, None), Some(false), "on foot (or a passenger)");
-        assert_eq!(d.feed(0, 0, None), None);
-        assert_eq!(run(&mut d, &[AUTO; 3]), vec![None, None, Some(true)], "back in: counted from the start");
-        assert_eq!(d.feed(VEH + 0x100, H, AUTO), Some(false), "another vehicle: off, its count starts over");
-        assert!(!d.on());
-        assert_eq!(d.feed(VEH + 0x100, H, AUTO), None);
-        assert_eq!(d.feed(VEH + 0x100, H, AUTO), Some(true));
-        assert_eq!(d.feed(VEH + 0x100, H + 1, AUTO), Some(false), "the same address, another vehicle (handle)");
-        run(&mut d, &[AUTO; 3]);
-        assert!(d.on());
-        assert!(d.seat_changed(), "a seat change: was on");
-        assert!(!d.on());
-        assert!(!d.seat_changed());
+        let mut p = Poll::entered();
+        p.turn_on();
+        assert_eq!(p.at(0, 0, None), Some(false), "on foot (or a passenger)");
+        assert_eq!(p.at(0, 0, None), None);
+        // Back in: counted from the start (the guard, then 1 then 0).
+        assert_eq!(p.run(&[AUTO; 3]), [None; 3]);
+        p.t += GUARD_MS;
+        p.turn_on();
+        assert_eq!(p.at(VEH + 0x100, H, AUTO), Some(false), "another vehicle: off");
+        assert!(!p.d.on());
+        assert_eq!(p.at(VEH + 0x100, H, AUTO), None, "and its 0 from entry is not followed");
+        let mut p = Poll::entered();
+        p.turn_on();
+        assert_eq!(p.at(VEH, H + 1, AUTO), Some(false), "the same address, another vehicle (handle)");
+        let mut p = Poll::entered();
+        p.turn_on();
+        assert!(p.d.seat_changed(), "a seat change: was on");
+        assert!(!p.d.on());
+        assert!(!p.d.seat_changed());
+        assert_eq!(p.run(&[AUTO; 3]), [None; 3], "still off after it");
+    }
+
+    #[test]
+    fn the_entry_line_gives_the_first_read_and_the_never_line_comes_once_after_ten_seconds() {
+        let mut p = Poll::default();
+        assert_eq!(p.run(&[None, None, Some((1, 0))]), [None; 3]);
+        assert_eq!(p.d.take_lines(), ["autodrive: flag at entry = 1/0 (vehicle 0x100000040)"], "the first read made");
+        p.t = NEVER_ONE_MS - 50;
+        p.run(&[AUTO]);
+        assert!(p.d.take_lines().is_empty(), "not yet 10 s");
+        p.run(&[AUTO, AUTO, None, AUTO]);
+        assert_eq!(p.d.take_lines(), ["autodrive: flag never 1 in this vehicle; auto-drive not followed here"]);
+        p.run(&[AUTO; 100]);
+        assert!(p.d.take_lines().is_empty(), "once");
+        // Seen at 1 once: no such line.
+        let mut p = Poll::default();
+        p.run(&[DRIVE]);
+        p.run(&[AUTO; 400]);
+        assert_eq!(p.d.take_lines(), ["autodrive: flag at entry = 1/1 (vehicle 0x100000040)"]);
+        // Each vehicle tells its own entry.
+        p.at(VEH + 0x100, H, Some((0, 0)));
+        assert_eq!(p.d.take_lines(), ["autodrive: flag at entry = 0/0 (vehicle 0x100000140)"]);
     }
 
     #[test]
