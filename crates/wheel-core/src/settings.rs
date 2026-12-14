@@ -191,7 +191,7 @@ fn builtin() -> Settings {
         autotest: false,
         autotest_key: VK_DELETE,
         research: false,
-        menu_key: VK_F7,
+        menu_key: VK_HOME,
         menu_combo: Vec::new(),
         language: Language::Auto,
     }
@@ -305,8 +305,8 @@ pub const VK_INSERT: u8 = 0x2D;
 /// Delete only clears a binding inside its rebind menu), Kerosene under VODKA (F2, F3, F4, F11, F12; Home, End,
 /// F1, F5, F8 on other runtimes) or ViceHook (`~`, Insert). F7, suggested first, is VODKA's first-person view.
 pub const VK_DELETE: u8 = 0x2E;
-/// Windows virtual-key code of F7, the menu's default key.
-pub const VK_F7: u8 = 0x76;
+/// Windows virtual-key code of Home, the menu's default key (not F7: VODKA's first-person view).
+pub const VK_HOME: u8 = 0x24;
 
 /// A key name for `fake_mode_key`, `autotest_key` and `menu_key`: its Windows virtual-key code.
 pub fn parse_key(v: &str) -> Result<u8, String> {
@@ -565,9 +565,9 @@ research = 0
 [menu]
 # In-game settings menu, drawn over the game window. menu_key (same key names as fake_mode_key) opens and closes it,
 # as do menu_combo (wheel buttons pressed together, like mode_combo; empty = none) and View + Menu held 0.5 s on an
-# Xbox pad. Up/down choose, left/right change (hold to repeat), A or Enter toggles, Escape or B closes. Each change is
-# written to this file and applied like any edit.
-menu_key = F7
+# Xbox pad. Up/down choose, left/right change (hold to repeat), A or Enter toggles, the menu key or B closes (not
+# Escape: the game gets it too). Each change is written to this file and applied like any edit.
+menu_key = Home
 menu_combo =
 # The menu's language: auto (the Windows display language: French if it is French, else English) | fr | en
 language = auto
@@ -1035,12 +1035,13 @@ mod tests {
     #[test]
     fn menu_keys_parse_like_fake_mode_key_and_mode_combo() {
         let d = Settings::default();
-        assert_eq!(d.menu_key, VK_F7);
+        assert_eq!(d.menu_key, VK_HOME);
+        assert_ne!(d.menu_key, 0x76, "not F7 (VODKA's first-person view)");
         assert!(d.menu_combo.is_empty(), "no wheel combo by default");
         assert_eq!(d.language, Language::Auto);
-        let (s, w) = Settings::parse("menu_key = Home\nmenu_combo = 3, 4\nlanguage = FR");
+        let (s, w) = Settings::parse("menu_key = End\nmenu_combo = 3, 4\nlanguage = FR");
         assert!(w.is_empty(), "{w:?}");
-        assert_eq!((s.menu_key, s.menu_combo.clone(), s.language), (0x24, vec![3, 4], Language::Fr));
+        assert_eq!((s.menu_key, s.menu_combo.clone(), s.language), (0x23, vec![3, 4], Language::Fr));
         assert_eq!(Settings::parse("language = en").0.language, Language::En);
         assert_eq!(Settings::parse("menu_combo = 7").0.menu_combo, vec![7]);
         assert_eq!(Settings::parse("menu_combo =").0.menu_combo, Vec::<u8>::new());
@@ -1050,7 +1051,7 @@ mod tests {
         let (s, w) = Settings::parse("menu_key = Space\nmenu_combo = 1,x\nmenu_combo = 300\nlanguage = de");
         assert_eq!(w.len(), 4, "{w:?}");
         assert_eq!(s, Settings::default());
-        for key in ["\nmenu_key = F7\n", "\nmenu_combo =\n", "\nlanguage = auto\n"] {
+        for key in ["\nmenu_key = Home\n", "\nmenu_combo =\n", "\nlanguage = auto\n"] {
             assert!(Settings::DEFAULT_INI.contains(key), "documented in the default ini: {key:?}");
         }
     }

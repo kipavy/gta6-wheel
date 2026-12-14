@@ -402,9 +402,27 @@ pub fn rows(s: &Settings, lang: Lang, direct_installed: bool) -> Vec<Row> {
         .collect()
 }
 
-/// The menu's footer line.
-pub fn footer(lang: Lang) -> &'static str {
-    tr(lang, ("↑↓ choisir · ←→ changer · Échap fermer", "↑↓ select · ←→ change · Esc close"))
+/// The name printed on a keyboard key (`menu_key`'s virtual-key code; the names `parse_key` accepts), in `lang`.
+pub fn key_name(vk: u8, lang: Lang) -> String {
+    let fr = lang == Lang::Fr;
+    match vk {
+        0x2D => if fr { "Inser" } else { "Insert" }.to_owned(),
+        0x24 => if fr { "Origine" } else { "Home" }.to_owned(),
+        0x23 => if fr { "Fin" } else { "End" }.to_owned(),
+        0x2E => if fr { "Suppr" } else { "Delete" }.to_owned(),
+        0x13 => "Pause".to_owned(),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        _ => format!("{vk:#04x}"),
+    }
+}
+
+/// The menu's footer line; `menu_key` closes it.
+pub fn footer(lang: Lang, menu_key: u8) -> String {
+    let key = key_name(menu_key, lang);
+    match lang {
+        Lang::Fr => format!("↑↓ choisir · ←→ changer · {key} : fermer"),
+        Lang::En => format!("↑↓ select · ←→ change · {key}: close"),
+    }
 }
 
 /// The menu's title.
@@ -491,7 +509,7 @@ pub struct Nav {
     pub right: bool,
     /// A, Enter.
     pub accept: bool,
-    /// B, Escape.
+    /// B (pad or wheel). Not Escape: the game gets it too (its pause menu).
     pub back: bool,
     /// `menu_key`.
     pub key: bool,
@@ -872,7 +890,14 @@ mod tests {
         assert_eq!((r[d].hint, r[d].tone), (ITEMS[d].hint.1, Tone::Off));
         assert_eq!(title(Lang::Fr), "Volant GTA VI");
         assert_eq!(title(Lang::En), "GTA VI Wheel");
-        assert_eq!(footer(Lang::Fr), "↑↓ choisir · ←→ changer · Échap fermer");
+        assert_eq!(footer(Lang::Fr, settings::VK_HOME), "↑↓ choisir · ←→ changer · Origine : fermer");
+        assert_eq!(footer(Lang::En, settings::VK_HOME), "↑↓ select · ←→ change · Home: close");
+        assert_eq!(footer(Lang::En, Settings::default().menu_key), "↑↓ select · ←→ change · Home: close");
+        assert_eq!(footer(Lang::Fr, 0x7B), "↑↓ choisir · ←→ changer · F12 : fermer");
+        for (name, fr, en) in [("Insert", "Inser", "Insert"), ("End", "Fin", "End"), ("Delete", "Suppr", "Delete"), ("Pause", "Pause", "Pause"), ("F1", "F1", "F1")] {
+            let vk = settings::parse_key(name).unwrap();
+            assert_eq!((key_name(vk, Lang::Fr), key_name(vk, Lang::En)), (fr.to_owned(), en.to_owned()), "{name}");
+        }
     }
 
     #[test]

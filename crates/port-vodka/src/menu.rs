@@ -17,7 +17,6 @@ use crate::overlay::{self, Frame};
 use crate::{sdl_hook, xinput_hook};
 
 const VK_RETURN: i32 = 0x0D;
-const VK_ESCAPE: i32 = 0x1B;
 const VK_LEFT: i32 = 0x25;
 const VK_UP: i32 = 0x26;
 const VK_RIGHT: i32 = 0x27;
@@ -30,6 +29,7 @@ fn key_down(vk: i32) -> bool {
     (unsafe { GetAsyncKeyState(vk) }) as u16 & 0x8000 != 0
 }
 
+/// The keyboard: arrows, Enter and the menu key. Not Escape: the game gets it too and opens its pause menu.
 fn keyboard(menu_key: u8) -> Nav {
     Nav {
         up: key_down(VK_UP),
@@ -37,7 +37,6 @@ fn keyboard(menu_key: u8) -> Nav {
         left: key_down(VK_LEFT),
         right: key_down(VK_RIGHT),
         accept: key_down(VK_RETURN),
-        back: key_down(VK_ESCAPE),
         key: key_down(i32::from(menu_key)),
         ..Nav::default()
     }
@@ -158,6 +157,7 @@ impl MenuRt {
         let frame = self.menu.is_open().then(|| Frame {
             lang: self.lang,
             selected: self.menu.selected(),
+            menu_key: t.user.menu_key,
             rows: menu::rows(&self.working, self.lang, t.direct_installed),
         });
         let game = t.game.map_or(0, |h| h as usize);

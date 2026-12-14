@@ -33,6 +33,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub struct Frame {
     pub lang: Lang,
     pub selected: usize,
+    /// `menu_key` (named in the footer: it closes the menu).
+    pub menu_key: u8,
     pub rows: Vec<Row>,
 }
 
@@ -583,7 +585,7 @@ impl Painter {
             c.round_rect(cx0, yy, content_w, s(1.0).max(1), 0.0, 0xFFFFFF, 30);
         }
         yy += s(4.0);
-        self.text(menu::footer(f.lang), f_small, GREY, (cx0, yy, content_w, s(40.0)));
+        self.text(&menu::footer(f.lang, f.menu_key), f_small, GREY, (cx0, yy, content_w, s(40.0)));
 
         // On screen.
         let Some(sf) = self.surface.as_ref() else { return false };
