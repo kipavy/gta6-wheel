@@ -201,20 +201,22 @@ pub fn hold_with_handbrake(
     let Some(v) = measured_kmh.filter(|_| pressed).map(f32::abs) else {
         return HoldState::default();
     };
-    let held = if last.held {
-        v < HOLD_RELEASE_KMH
-    } else {
-        v <= HOLD_ENGAGE_KMH || (v < HOLD_RELEASE_KMH && predicted_kmh.abs() <= STOPPED_KMH)
-    };
-    HoldState { held, armed: false }
+    if last.held {
+        return HoldState { held: v < HOLD_RELEASE_KMH, armed: false };
+    }
+    if v <= HOLD_ENGAGE_KMH {
+        return HoldState { held: true, armed: false };
+    }
+    // The predicted stop: held on its second tick in a row.
+    let predicted_stop = v < HOLD_RELEASE_KMH && predicted_kmh.abs() <= STOPPED_KMH;
+    HoldState { held: predicted_stop && last.armed, armed: predicted_stop && !last.armed }
 }
 
 /// Whether R13's hold also cuts the drive of the player's gearbox (its clutch, the engaged gear kept, no gear
 /// command): in a forward gear or neutral, where the handbrake alone does not hold a car driven at idle (in-game
 /// run: 1.3-1.9 km/h in 2nd with the handbrake on). Never in reverse (R13 there holds with the handbrake only).
 pub fn hold_cuts_drive(gear: Option<i32>, hold: HoldState) -> bool {
-    let _ = (gear, hold);
-    false
+    hold.held && gear.is_some_and(|g| g >= 0)
 }
 
 #[cfg(test)]

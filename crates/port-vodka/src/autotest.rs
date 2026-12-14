@@ -15,9 +15,10 @@
 //! - e: 1st at a standstill (gear 1 shown, the car stays put; the downshift test is skipped);
 //! - f: reverse, throttle 0.4 until -5 km/h (gear R shown, no gear change once R is shown: no R/1 flapping);
 //! - g: brake 1.0 to a stop, then a 1 s window as in c, never above +1 km/h (no forward lurch);
-//! - h: 1st (gear 1 shown), then neutral for 0.5 s (gear N shown): a real N, 1st engaged under it (our neutral keeps
-//!   the engaged gear: straight from R, Sequential and Automatic would hold R after the test); then control goes
-//!   back to the driver.
+//! - h: brake 1.0 throughout; 1st (gear 1 shown), then neutral for 0.5 s (gear N shown, no other gear change, under
+//!   2 km/h throughout): a real N, 1st engaged under it (our neutral keeps the engaged gear: straight from R,
+//!   Sequential and Automatic would hold R after the test); then control goes back to the driver, our neutral kept
+//!   in every gear mode until their first input ([`AfterPilot`]).
 //!
 //! Aborted at once, every input released and the normal routing back, when the driver touches any real input (a
 //! pad, the wheel, any key but the trigger key; the trigger key pressed again too), leaves the seat, the gearbox
@@ -185,6 +186,8 @@ struct Run {
     kmh: f32,
     /// When a speed was last read.
     speed_ms: u64,
+    /// When steps c and g were last traced ([`Pilot::stop_trace`]).
+    trace_ms: Option<u64>,
 }
 
 /// The test pilot.
@@ -204,9 +207,10 @@ fn controls(step: usize, shown: bool) -> Controls {
         4 => c(GearCommand::Hold(1), 0.0, 0.0),
         5 => c(GearCommand::Hold(-1), 0.4, 0.0),
         6 => c(GearCommand::Hold(-1), 0.0, 1.0),
-        // h: 1st until it is shown, then neutral over it (a real N); never any throttle.
-        _ if shown => c(GearCommand::Hold(0), 0.0, 0.0),
-        _ => c(GearCommand::Hold(1), 0.0, 0.0),
+        // h: 1st until it is shown, then neutral over it (a real N); the brake held throughout (R13 holds the car, its
+        // drive cut), never any throttle.
+        _ if shown => c(GearCommand::Hold(0), 0.0, 1.0),
+        _ => c(GearCommand::Hold(1), 0.0, 1.0),
     }
 }
 
@@ -229,7 +233,7 @@ fn describe(step: usize) -> &'static str {
         4 => "1st at a standstill (downshift test skipped)",
         5 => "reverse, throttle 0.4 until -5 km/h (gear R, no R/1 flapping)",
         6 => "brake 1.0 to a stop, held 1 s (no forward lurch: never above +1 km/h)",
-        _ => "1st, then neutral for 0.5 s (a real N: 1st engaged under it, not R), then control back to the driver",
+        _ => "brake held; 1st, then neutral for 0.5 s (a real N: 1st engaged under it), then control back to the driver",
     }
 }
 
@@ -356,12 +360,16 @@ fn verdict(step: usize, t: &Track, now: u64, kmh: f32) -> Option<(bool, String)>
         // Sequential or Automatic would hold R once the driver has the car back).
         _ => t.neutral_ms.filter(|&n| now.saturating_sub(n) >= 500).map(|n| {
             (
-                t.gear == Some(0),
+                // Steady: the one change (1 to N) only, never an N/1/N flap; held by the brake throughout.
+                t.gear == Some(0) && t.flips == 1 && t.max_abs() < START_KMH,
                 format!(
-                    "gear {}, 1st engaged under it: 1 shown after {}, N {} ms later",
+                    "gear {}, 1st engaged under it: 1 shown after {}, N {} ms later; |speed| at most {:.2} km/h, {} gear \
+                     change(s) after 1",
                     gear_name(t.gear),
                     after(t.gear_ok_ms, t.start_ms),
-                    n.saturating_sub(t.gear_ok_ms.unwrap_or(n))
+                    n.saturating_sub(t.gear_ok_ms.unwrap_or(n)),
+                    t.max_abs(),
+                    t.flips
                 ),
             )
         }),
@@ -376,8 +384,18 @@ impl Pilot {
 
     /// Steps c and g, for the next in-game run: R13's handbrake, the drive cut and the speed, every 250 ms.
     pub(crate) fn stop_trace(&mut self, now_ms: u64, handbrake: bool, cut: bool, kmh: Option<f32>) -> Option<String> {
-        let _ = (now_ms, handbrake, cut, kmh);
-        None
+        let run = self.run.as_mut().filter(|r| r.step == 2 || r.step == 6)?;
+        if run.trace_ms.is_some_and(|t| now_ms.saturating_sub(t) < 250) {
+            return None;
+        }
+        run.trace_ms = Some(now_ms);
+        let speed = kmh.map_or("?".to_owned(), |v| format!("{v:+.2}"));
+        Some(format!(
+            "autotest: step {}: handbrake {}, drive cut {}, {speed} km/h",
+            name(run.step),
+            u8::from(handbrake),
+            u8::from(cut)
+        ))
     }
 
     /// The trigger key was pressed: starts the test when everything is ready, else logs why not. `seat`: the
@@ -436,6 +454,7 @@ impl Pilot {
             skipped: Vec::new(),
             kmh,
             speed_ms: s.now_ms,
+            trace_ms: None,
         });
         Out {
             lines: vec![
@@ -648,7 +667,9 @@ pub(crate) struct AfterPilot {
 
 impl AfterPilot {
     /// The pilot let go.
-    pub(crate) fn start(&mut self) {}
+    pub(crate) fn start(&mut self) {
+        *self = AfterPilot { pending: true, base: None };
+    }
 
     /// Another vehicle (or none): nothing kept.
     pub(crate) fn clear(&mut self) {
@@ -657,13 +678,22 @@ impl AfterPilot {
 
     /// Neutral is still kept.
     pub(crate) fn active(&self) -> bool {
-        false
+        self.pending || self.base.is_some()
     }
 
     /// The gear command for this tick: neutral (`Hold(0)`) while kept, else the driver's `command`.
     pub(crate) fn command(&mut self, input: &WheelInput, command: GearCommand) -> GearCommand {
-        let _ = (input, self.pending, self.base);
-        command
+        if std::mem::take(&mut self.pending) {
+            self.base = Some((*input, command));
+        }
+        let Some((base, at_end)) = self.base else {
+            return command;
+        };
+        if command != at_end || wheel_touched(&base, input, true).is_some() {
+            self.base = None;
+            return command;
+        }
+        GearCommand::Hold(0)
     }
 }
 /// The real inputs the watch reads (a trait so it is tested without Windows).
