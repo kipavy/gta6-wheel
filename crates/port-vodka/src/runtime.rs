@@ -100,8 +100,9 @@ fn apply_research(s: &Settings) {
     game::set_research(s.research);
     if s.research {
         log::line(
-            "research = 1: discovery logging on (vehicle entry dump and mass scan, steering every 250 ms while driving a \
-             linked car; reads only)",
+            "research = 1: discovery logging on (vehicle entry dump and mass scan, steering and the mod's commanded \
+             inputs every 250 ms while driving a linked car, auto-drive scan every 100 ms while driving a car; reads \
+             only)",
         );
     }
 }
@@ -588,6 +589,8 @@ pub fn run(dir: &Path) {
                 PadOut::default()
             }
         };
+        // The LX and triggers sent to the game this tick, for the research line (one relaxed store).
+        game::set_commanded(user_input.map(|_| (pad.lx, pad.lt, pad.rt)));
         if hooked {
             xinput_hook::hide_slot((user.fake_wheel && in_car).then_some(FAKE_SLOT));
             xinput_hook::set_virtual(Some(pad));

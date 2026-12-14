@@ -36,13 +36,26 @@ pub fn set_commanded(sent: Option<(i16, u8, u8)>) {
 
 /// `(lx, lt, rt)` in one word: bit 63 sent, LX in bits 16..32, LT in 8..16, RT in 0..8.
 pub(crate) fn pack_cmd(sent: Option<(i16, u8, u8)>) -> u64 {
-    todo!()
+    match sent {
+        None => 0,
+        Some((lx, lt, rt)) => 1 << 63 | u64::from(lx as u16) << 16 | u64::from(lt) << 8 | u64::from(rt),
+    }
 }
 
 /// `cmd_steer=+0.500 cmd_gas=1.00 cmd_brake=0.00` from a packed word: LX normalised to -1..1, the game's
 /// throttle (RT) and brake (LT) to 0..1; `?` when nothing was sent.
 pub(crate) fn cmd_text(word: u64) -> String {
-    todo!()
+    if word >> 63 == 0 {
+        return "cmd_steer=? cmd_gas=? cmd_brake=?".to_owned();
+    }
+    let lx = (word >> 16) as u16 as i16;
+    let steer = (f32::from(lx) / 32767.0).clamp(-1.0, 1.0);
+    let (lt, rt) = ((word >> 8) as u8, word as u8);
+    format!(
+        "cmd_steer={steer:+.3} cmd_gas={:.2} cmd_brake={:.2}",
+        f32::from(rt) / 255.0,
+        f32::from(lt) / 255.0
+    )
 }
 
 /// In S: D (the per-model steering/handling block), the wheel count (i32) and list, steering and desired steering.
@@ -72,12 +85,12 @@ const BODY_LINEAR: u64 = 0x80;
 const BODY_ANGULAR: u64 = 0x90;
 /// Vehicle component 0x0c (the controls value store) and its processor list `*(C0C+0xe0)`: count (u32) at +0x0c,
 /// entries (pointers) from +0x10.
-const VEH_COMP_CONTROLS: u64 = 0x0c;
-const CONTROLS_PROCESSORS: u64 = 0xe0;
-const LIST_COUNT: u64 = 0x0c;
-const LIST_ENTRIES: u64 = 0x10;
+pub(crate) const VEH_COMP_CONTROLS: u64 = 0x0c;
+pub(crate) const CONTROLS_PROCESSORS: u64 = 0xe0;
+pub(crate) const LIST_COUNT: u64 = 0x0c;
+pub(crate) const LIST_ENTRIES: u64 = 0x10;
 /// More entries than this: not the list.
-const LIST_MAX: u32 = 64;
+pub(crate) const LIST_MAX: u32 = 64;
 /// The steering processor's vtable (RVA), its speed factor and its speed-curve tuning.
 const STEER_PROC_VTABLE_RVA: u64 = 0x0651_1ec0;
 const PROC_FACTOR: u64 = 0xe4;
@@ -468,9 +481,10 @@ impl Research {
             vel.push_str(&format!(" wz={} rad/s", opt(w, 3)));
         }
         out.push(format!(
-            "research: steer={} desired={} lock*steer={} deg wheels(deg)=[{}] P+0xe4={} {vel} matrix={} km/h",
+            "research: steer={} desired={} {} lock*steer={} deg wheels(deg)=[{}] P+0xe4={} {vel} matrix={} km/h",
             opt(steer, 3),
             opt(desired, 3),
+            cmd_text(CMD.load(Relaxed)),
             opt(expected, 1),
             if wheels.is_empty() { "none steered".to_owned() } else { wheels.join(" ") },
             factor.map_or("?".to_owned(), |f| format!("{f:.3}")),

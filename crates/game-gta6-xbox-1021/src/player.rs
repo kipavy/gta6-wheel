@@ -216,11 +216,13 @@ pub(crate) fn walk(base: u64, read: Read) -> Sample {
     Sample::Seen(seated(&m, base))
 }
 
+/// The local player's ped, as the seat walk reads it: `None` when unreadable or not a pointer.
+pub(crate) fn local_player(m: &Mem, base: u64) -> Option<u64> {
+    m.u64(base + LOCAL_PLAYER).filter(|&p| ptr_ok(p))
+}
+
 fn seated(m: &Mem, base: u64) -> Option<PlayerVehicle> {
-    let player = m.u64(base + LOCAL_PLAYER)?;
-    if !ptr_ok(player) {
-        return None;
-    }
+    let player = local_player(m, base)?;
     let handle = m.u32(player + 0x9c)?;
     let veh = vehicle_ped_is_in(m, base, player, handle)?;
     let veh_handle = m.u32(veh + 0x9c)?;
@@ -800,6 +802,7 @@ pub(crate) fn start(base: usize) {
     });
     // Discovery build only (idles unless `research = 1`): its own thread, reads only.
     crate::timescale::start(base);
+    crate::autodrive_scan::start(base);
     match speed {
         Ok(_) => wheel_core::log::line(
             "player vehicle: polling every 50 ms (memory reads, after VODKA); its speed every 16 ms while driving \

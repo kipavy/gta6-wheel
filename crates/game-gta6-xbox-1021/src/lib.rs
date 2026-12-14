@@ -4,11 +4,11 @@
 //! GPL-3.0-or-later; see `gearbox/mod.rs` and `gearbox/hook.rs`. The player-vehicle detection is ported from
 //! VODKA (https://github.com/skuza-oss/vodka), GPL-3.0; see `player.rs`.
 
+mod autodrive_scan;
 pub mod gearbox;
 pub mod image;
 mod impacts;
 pub mod player;
-mod autodrive_scan;
 mod research;
 mod slowmo;
 mod timescale;

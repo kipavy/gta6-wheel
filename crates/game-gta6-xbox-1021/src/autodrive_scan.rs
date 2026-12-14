@@ -18,7 +18,8 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::player::Mem;
+use crate::player::{ptr_ok, veh_comp, Mem};
+use crate::research::{CONTROLS_PROCESSORS, LIST_COUNT, LIST_ENTRIES, LIST_MAX, VEH_COMP_CONTROLS};
 
 /// Bytes read from each region.
 pub(crate) const V_LEN: usize = 0x4000;
@@ -84,12 +85,39 @@ pub(crate) struct Word {
 
 impl Word {
     pub fn new(v: u32) -> Self {
-        todo!()
+        Word { last: v, distinct: [v, 0, 0, 0], n: 1, changes: 0, dropped: false, history: Vec::new() }
     }
 
-    /// One reading at `now`: whether it is a change of a word still kept.
+    /// One reading at `now`: whether it is a change of a word still kept. A 5th distinct value or a 17th change
+    /// drops the word for good (its history freed).
     pub fn observe(&mut self, now: u64, v: u32) -> bool {
-        todo!()
+        if self.dropped || v == self.last {
+            return false;
+        }
+        let n = usize::from(self.n);
+        if !self.distinct[..n].contains(&v) {
+            if n >= MAX_DISTINCT {
+                self.drop_it();
+                return false;
+            }
+            self.distinct[n] = v;
+            self.n += 1;
+        }
+        self.changes += 1;
+        if self.changes > MAX_CHANGES {
+            self.drop_it();
+            return false;
+        }
+        if self.history.len() < HISTORY {
+            self.history.push((now, self.last, v));
+        }
+        self.last = v;
+        true
+    }
+
+    fn drop_it(&mut self) {
+        self.dropped = true;
+        self.history = Vec::new();
     }
 
     pub fn alive(&self) -> bool {
@@ -133,7 +161,21 @@ pub(crate) fn secs(ms: u64) -> String {
 /// `autodrive-scan: t=12.4s: V+0x1a4 0→1, …`: fewest changes so far first, at most [`CHANGE_LINE_MAX`], with
 /// `(+N more)`. `None` when nothing changed. `t_ms` is the time since the scan was armed.
 pub(crate) fn change_line(t_ms: u64, changes: &[Changed]) -> Option<String> {
-    todo!()
+    if changes.is_empty() {
+        return None;
+    }
+    let mut v = changes.to_vec();
+    v.sort_by_key(|c| (c.total, c.region, c.off));
+    let shown: Vec<String> = v
+        .iter()
+        .take(CHANGE_LINE_MAX)
+        .map(|c| format!("{}+{:#x} {}→{}", c.region, c.off, val(c.old), val(c.new)))
+        .collect();
+    let mut line = format!("autodrive-scan: t={}: {}", secs(t_ms), shown.join(", "));
+    if v.len() > CHANGE_LINE_MAX {
+        line.push_str(&format!(" (+{} more)", v.len() - CHANGE_LINE_MAX));
+    }
+    Some(line)
 }
 
 /// At most [`LINES_PER_SECOND`] lines in any one-second window; counts what it refuses.
@@ -145,7 +187,16 @@ pub(crate) struct LineLimit {
 
 impl LineLimit {
     pub fn allow(&mut self, now: u64) -> bool {
-        todo!()
+        while self.stamps.front().is_some_and(|&t| now.saturating_sub(t) >= 1000) {
+            self.stamps.pop_front();
+        }
+        if self.stamps.len() < LINES_PER_SECOND {
+            self.stamps.push_back(now);
+            true
+        } else {
+            self.dropped += 1;
+            false
+        }
     }
 
     /// Lines refused since the last call.
@@ -171,21 +222,139 @@ pub(crate) struct AutoScan {
     armed_at: u64,
     last_summary: u64,
     tracks: Vec<Track>,
-    /// The regions line last told: `(region, base, readable)`.
-    told: Vec<(Region, u64, bool)>,
+    /// The regions last told, and whether any was.
+    told: Vec<(Region, u64)>,
+    told_any: bool,
+    /// Regions whose failed read was told.
+    unreadable: Vec<Region>,
 }
 
 impl AutoScan {
     /// One poll at `now` (ms): `veh`/`handle` the car the player drives (0: none), `snaps` its regions as read.
     /// Returns the lines to log, already through `limit`.
     pub fn poll(&mut self, now: u64, veh: u64, handle: u32, snaps: &[Snap], limit: &mut LineLimit) -> Vec<String> {
-        todo!()
+        let mut lines = Vec::new();
+        if (veh, handle) != (self.veh, self.handle) {
+            // The driver left this car (or took another): its summary, then a fresh scan.
+            if self.veh != 0 {
+                lines.extend(self.summary(now, limit.take_dropped()));
+            }
+            *self = AutoScan { veh, handle, armed_at: now, last_summary: now, ..AutoScan::default() };
+        }
+        if veh != 0 {
+            self.observe(now, snaps, &mut lines);
+            if now.saturating_sub(self.last_summary) >= SUMMARY_EVERY_MS {
+                self.last_summary = now;
+                lines.extend(self.summary(now, limit.take_dropped()));
+            }
+        }
+        lines.into_iter().filter(|_| limit.allow(now)).collect()
+    }
+
+    /// One poll's regions: the regions line when their bases changed, a failed read told once per region, then
+    /// the change line.
+    fn observe(&mut self, now: u64, snaps: &[Snap], lines: &mut Vec<String>) {
+        let bases: Vec<(Region, u64)> = snaps.iter().map(|s| (s.region, s.base)).collect();
+        if !self.told_any || bases != self.told {
+            let list: Vec<String> = bases.iter().map(|(r, b)| format!("{r}={b:#x}")).collect();
+            lines.push(if self.told_any {
+                format!("autodrive-scan: regions now (vehicle {:#x}): {}", self.veh, list.join(" "))
+            } else {
+                format!("autodrive-scan: armed for vehicle {:#x} handle {:#x}: {}", self.veh, self.handle, list.join(" "))
+            });
+            self.told_any = true;
+            self.told = bases;
+        }
+        let mut changed = Vec::new();
+        for s in snaps {
+            let i = match self.tracks.iter().position(|t| t.region == s.region) {
+                Some(i) => {
+                    // Another object in this region's place: its words start over.
+                    if self.tracks[i].base != s.base {
+                        self.tracks[i] = Track { region: s.region, base: s.base, words: Vec::new() };
+                    }
+                    i
+                }
+                None => {
+                    self.tracks.push(Track { region: s.region, base: s.base, words: Vec::new() });
+                    self.tracks.len() - 1
+                }
+            };
+            let Some(bytes) = &s.bytes else {
+                if !self.unreadable.contains(&s.region) {
+                    self.unreadable.push(s.region);
+                    lines.push(format!(
+                        "autodrive-scan: {} at {:#x} unreadable (skipped on each poll its read fails; told once per \
+                         vehicle)",
+                        s.region, s.base
+                    ));
+                }
+                continue;
+            };
+            let track = &mut self.tracks[i];
+            let words = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            if track.words.is_empty() {
+                track.words = words.map(Word::new).collect();
+                continue;
+            }
+            for (k, v) in words.enumerate() {
+                let Some(w) = track.words.get_mut(k) else { break };
+                let old = w.last;
+                if w.observe(now, v) {
+                    changed.push(Changed { region: s.region, off: k as u32 * 4, old, new: v, total: w.changes });
+                }
+            }
+        }
+        lines.extend(change_line(now.saturating_sub(self.armed_at), &changed));
     }
 
     /// The summary of the words with 2..=16 changes, fewest first, at most [`SUMMARY_MAX`] over at most
     /// [`SUMMARY_LINES`] lines; `dropped` lines refused by the rate limit since the last one.
     pub fn summary(&self, now: u64, dropped: u64) -> Vec<String> {
-        todo!()
+        let mut picks: Vec<(u32, Region, u32, &Word)> = self
+            .tracks
+            .iter()
+            .flat_map(|t| t.words.iter().enumerate().map(move |(k, w)| (w.changes, t.region, k as u32 * 4, w)))
+            .filter(|(n, _, _, w)| w.alive() && (2..=MAX_CHANGES).contains(n))
+            .collect();
+        picks.sort_by_key(|&(n, r, off, _)| (n, r, off));
+        picks.truncate(SUMMARY_MAX);
+        let (alive, all) = self.counts();
+        let head = format!(
+            "autodrive-scan: summary (vehicle {:#x}, after {}, {alive} of {all} words kept)",
+            self.veh,
+            secs(now.saturating_sub(self.armed_at))
+        );
+        let tail = if dropped > 0 { format!(" [{dropped} line(s) dropped by the rate limit]") } else { String::new() };
+        if picks.is_empty() {
+            return vec![format!("{head}: no word changed 2..{MAX_CHANGES} times{tail}")];
+        }
+        let entries: Vec<String> = picks
+            .iter()
+            .map(|(n, r, off, w)| {
+                let hist: Vec<String> = w
+                    .history()
+                    .iter()
+                    .map(|&(t, o, v)| format!("{} {}→{}", secs(t.saturating_sub(self.armed_at)), val(o), val(v)))
+                    .collect();
+                format!("{r}+{off:#x}: {n} changes [{}]", hist.join(", "))
+            })
+            .collect();
+        let per_line = entries.len().div_ceil(SUMMARY_LINES).max(1);
+        let chunks: Vec<&[String]> = entries.chunks(per_line).collect();
+        let count = chunks.len();
+        let mut out: Vec<String> = chunks
+            .iter()
+            .enumerate()
+            .map(|(k, c)| {
+                let part = if count > 1 { format!(" [{}/{count}]", k + 1) } else { String::new() };
+                format!("{head}{part}: {}", c.join("; "))
+            })
+            .collect();
+        if let Some(last) = out.last_mut() {
+            last.push_str(&tail);
+        }
+        out
     }
 
     /// Words still kept, of all.
@@ -200,7 +369,69 @@ impl AutoScan {
 /// P, C0C, and the first [`MAX_ENTRIES`] entries of C0C's processor list. A region whose pointer cannot be found
 /// is left out; one whose read fails has no bytes.
 pub(crate) fn read_regions(m: &Mem, base: u64, veh: u64, handle: u32, player: Option<u64>) -> Vec<Snap> {
-    todo!()
+    let read = |region, at: u64, len: usize| Snap { region, base: at, bytes: (m.0)(at, len).filter(|b| b.len() == len) };
+    let mut out = vec![read(Region::V, veh, V_LEN)];
+    if let Some(p) = player.filter(|&p| ptr_ok(p)) {
+        out.push(read(Region::P, p, P_LEN));
+    }
+    let Some((c0c, _)) = veh_comp(m, base, handle, VEH_COMP_CONTROLS) else { return out };
+    out.push(read(Region::C0C, c0c, C0C_LEN));
+    let Some(list) = m.u64(c0c + CONTROLS_PROCESSORS).filter(|&l| ptr_ok(l)) else { return out };
+    let Some(count) = m.u32(list + LIST_COUNT).filter(|&n| n <= LIST_MAX) else { return out };
+    let n = count.min(MAX_ENTRIES) as usize;
+    let Some(raw) = (m.0)(list + LIST_ENTRIES, n * 8).filter(|r| r.len() == n * 8) else { return out };
+    for (i, e) in raw.chunks_exact(8).enumerate() {
+        let p = u64::from_le_bytes([e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]]);
+        if ptr_ok(p) {
+            out.push(read(Region::L(i as u8), p, ENTRY_LEN));
+        }
+    }
+    out
+}
+
+/// Starts the scan thread (it idles while research is off).
+#[cfg(windows)]
+pub(crate) fn start(base: usize) {
+    let t = std::thread::Builder::new().name("gta6_wheel autodrive scan".into()).spawn(move || run(base as u64));
+    if let Err(e) = t {
+        wheel_core::log::line(format!("autodrive-scan: thread not started: {e}"));
+    }
+}
+
+#[cfg(windows)]
+fn run(base: u64) {
+    use crate::player::{game_in_play, local_player, ms, read_guarded, wheel_vehicle_and_handle};
+    use std::time::{Duration, Instant};
+    let mut scan = AutoScan::default();
+    let mut limit = LineLimit::default();
+    let mut next = Instant::now();
+    loop {
+        next += Duration::from_millis(POLL_MS);
+        let now = Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+        } else {
+            next = now;
+        }
+        if !crate::research::on() {
+            scan = AutoScan::default();
+            continue;
+        }
+        // Paused or in the frontend: the scan waits (its state kept).
+        if !game_in_play() {
+            continue;
+        }
+        let (veh, handle) = wheel_vehicle_and_handle();
+        let snaps = if veh != 0 {
+            let m = Mem(&read_guarded);
+            read_regions(&m, base, veh, handle, local_player(&m, base))
+        } else {
+            Vec::new()
+        };
+        for line in scan.poll(ms(), veh, handle, &snaps, &mut limit) {
+            wheel_core::log::line(line);
+        }
+    }
 }
 
 #[cfg(test)]
