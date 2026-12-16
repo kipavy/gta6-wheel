@@ -337,8 +337,21 @@ impl Tyres {
         if (veh, handle) != (self.veh, self.handle) {
             *self = Tyres { veh, handle, ..Tyres::default() };
         }
-        if veh == 0 || !linked {
+        if veh == 0 {
             crate::road::publish(0, &[]);
+            return Out::default();
+        }
+        if !linked {
+            // No tyre log without the link, but the road sampler still gets the car's wheels (a spawned car driven
+            // by the keyboard or an AI is never linked).
+            let wheels: Vec<u64> = match drivetrain_of(m, base, veh, handle) {
+                Ok(d) => (0..4u64)
+                    .map(|i| m.u64(d.sim + SIM_WHEELS + 8 * i).filter(|&p| ptr_ok(p)).unwrap_or(0))
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+            let target = if wheels.iter().any(|&w| w != 0) { veh } else { 0 };
+            crate::road::publish(target, &wheels);
             return Out::default();
         }
         match drivetrain_of(m, base, veh, handle) {
