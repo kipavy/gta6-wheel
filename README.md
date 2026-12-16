@@ -62,6 +62,8 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 
 ### Settings and diagnostics
 - `gta6_wheel.ini`, created on first start and **re-read while you play** (save, applied within half a second).
+  Every setting, including the button mappings (`buttons`, `shifter`, paddles, combos), is described in
+  [dist/README.md](dist/README.md#settings-gta6_wheelini) (also shipped with each release).
   Invalid values fall back to defaults with a warning in the log.
 - **Probe mode** logs every axis and button, to set up any wheel without code.
 - **Kerosene**: works alongside (checked in game). Kerosene re-hooks XInput every ~10 s and calls through the mod's
@@ -182,7 +184,9 @@ confirmer : le retour de force sur un vrai volant. La v0.4.0 (menu en jeu, resse
   gauche : vers la gauche), sous les deux roues avant un bref choc sourd ; un grain léger sur l'asphalte et un grain
   propre à chaque terrain hors route. Plus fort avec la vitesse, rien à l'arrêt ; `road_feel = 0` : le retour de
   force comme avant.
-- Réglages dans un fichier `.ini` modifiable en jeu.
+- Réglages dans un fichier `.ini` modifiable en jeu ; chaque réglage, dont les boutons (`buttons`, `shifter`,
+  palettes, combinaisons), est décrit dans [dist/README.md](dist/README.md#réglages-gta6_wheelini) (aussi joint à
+  chaque release).
 - Fait (jusqu'à la v0.4.0) : braquage par véhicule, direction 1:1 (`steer_direct`), volant plus lourd selon la masse,
   chocs directionnels (aussi en passager), conduite automatique, manettes via SDL3 (XInput en secours), ressenti des
   pneus et du sol, crevaisons, ressenti de la route, menu en jeu (Origine) en français et en anglais.
