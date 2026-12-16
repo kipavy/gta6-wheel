@@ -1,11 +1,13 @@
 //! Cabin wheel animation (`wheel_anim = 1`): the steering wheel drawn in the cabin turns with the real wheel, degree
 //! for degree. Evidence: `docs/research/research-wheel-anim.md`.
 //!
-//! The game turns the cabin wheel (vehicle bone id 0x7f) once per frame in 0x143d00740, with
-//! `SetComponentRotation(V, 0x7f, axis 5, Steering × scale)` called at 0x143d00c4e (`scale` = the model's f32 at
-//! `*(V+0x20)+0x218`, the cabin-wheel angle at full Steering, positive to the left as the game's steering is). That
-//! one call is redirected to a thunk: for the vehicle the wheel drives, with a fresh target, its angle argument
-//! (xmm3) becomes the real wheel's angle in the game's sign. Every other vehicle, bone and caller is untouched.
+//! The game turns the cabin wheel from its "Steering" value times the model's f32 at `*(V+0x20)+0x218` (`scale`, the
+//! cabin-wheel angle at full Steering) in two places ([`SITES`]): the driver's update 0x143d6c9d0 (bone
+//! `steeringwheel` 0x80, else `steering` 0x7f, axis 4, angle `−Steering × scale`, the call at 0x143d6cad3; the one
+//! seen in game, run 1 of 2026-12-16) and the vehicle's update 0x143d00740 (bone 0x7f, axis 5, `+Steering × scale`,
+//! the call at 0x143d00c4e). Each call is redirected to a thunk: for the vehicle the wheel drives, with a fresh
+//! target, its angle argument (xmm3) becomes the real wheel's angle in that site's sign. Every other vehicle, bone and
+//! caller is untouched.
 //!
 //! The routine runs on a game thread: atomics only, no lock, no allocation, no logging. The runtime publishes the
 //! wheel's angle every tick ([`set_wheel_angle`]); the seat poller publishes [`PLAYER_V`] and logs what the hook saw.
@@ -17,14 +19,35 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst};
 
-/// The call to redirect (RVA from the preferred base): `call 0x14528a820` in the cabin-wheel update.
-pub(crate) const SITE: usize = 0x03d0_0c4e;
-/// Its target, `SetComponentRotation` by hierarchy id.
-pub(crate) const TARGET_FN: usize = 0x0528_a820;
-/// The code around the call, checked before redirecting: from 0x143d00c21 (`mov rax,[rdi+0x20]`) to the end of the
-/// call. Bone 0x7f, axis 5, `vmulss xmm3, xmm7, [rax+0x218]`, the three stack arguments, the call itself.
-pub(crate) const CONTEXT_AT: usize = 0x03d0_0c21;
-pub(crate) const CONTEXT: [u8; 0x32] = [
+/// One call that turns the cabin wheel: where it is (RVAs from the preferred base), what it calls, the code checked
+/// around it (from its first instruction to the end of the call), and the sign of its angle against Steering × scale.
+pub(crate) struct Site {
+    pub name: &'static str,
+    pub call: usize,
+    pub target: usize,
+    pub context_at: usize,
+    pub context: &'static [u8],
+    /// +1: the game's angle is `Steering × scale`; −1: `−Steering × scale`.
+    pub sign: f32,
+}
+
+/// The driver's update (0x143d6c9d0): `xmm3 = −1 × Steering' × scale`, `SetComponentRotation` by bone index
+/// (0x14528a840) for `steeringwheel` (else `steering`), axis 4.
+const DRIVER_CONTEXT: [u8; 0x2b] = [
+    0x48, 0x8b, 0x46, 0x20, // mov rax, [rsi+0x20]
+    0xc5, 0xfa, 0x59, 0xc6, // vmulss xmm0, xmm0, xmm6   (xmm0 = -1.0)
+    0x48, 0x89, 0xf1, // mov rcx, rsi
+    0xc5, 0xfa, 0x59, 0x98, 0x18, 0x02, 0x00, 0x00, // vmulss xmm3, xmm0, [rax+0x218]
+    0xb0, 0x01, // mov al, 1
+    0x48, 0xc7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00, // mov qword [rsp+0x28], 0
+    0x88, 0x44, 0x24, 0x30, // mov [rsp+0x30], al
+    0x88, 0x44, 0x24, 0x20, // mov [rsp+0x20], al
+    0xe8, 0x68, 0xdd, 0x51, 0x01, // call 0x14528a840
+];
+
+/// The vehicle's update (0x143d00740): bone 0x7f, axis 5, `xmm3 = Steering × scale`, `SetComponentRotation` by
+/// hierarchy id (0x14528a820).
+const VEHICLE_CONTEXT: [u8; 0x32] = [
     0x48, 0x8b, 0x47, 0x20, // mov rax, [rdi+0x20]
     0x48, 0x89, 0xf9, // mov rcx, rdi
     0xba, 0x7f, 0x00, 0x00, 0x00, // mov edx, 0x7f
@@ -35,6 +58,32 @@ pub(crate) const CONTEXT: [u8; 0x32] = [
     0xc6, 0x44, 0x24, 0x20, 0x01, // mov byte [rsp+0x20], 1
     0xe8, 0xcd, 0x9b, 0x58, 0x01, // call 0x14528a820
 ];
+
+pub(crate) const SITES: [Site; 2] = [
+    Site {
+        name: "driver",
+        call: 0x03d6_cad3,
+        target: 0x0528_a840,
+        context_at: 0x03d6_caad,
+        context: &DRIVER_CONTEXT,
+        sign: -1.0,
+    },
+    Site {
+        name: "vehicle",
+        call: 0x03d0_0c4e,
+        target: 0x0528_a820,
+        context_at: 0x03d0_0c21,
+        context: &VEHICLE_CONTEXT,
+        sign: 1.0,
+    },
+];
+/// The image base the sites were hooked in (the routine tells them apart by their return address).
+static BASE: AtomicU64 = AtomicU64::new(0);
+/// Every call through a thunk (any vehicle), and the last `rcx` seen: for the research line.
+static CALLS: AtomicU32 = AtomicU32::new(0);
+static LAST_RCX: AtomicU64 = AtomicU64::new(0);
+/// The site that last set an angle (index in [`SITES`] + 1; 0: none).
+static LAST_SITE: AtomicU32 = AtomicU32::new(0);
 /// In the vehicle: its model info. In the model info: the cabin-wheel angle (rad) at full Steering.
 pub(crate) const VEH_MODEL: u64 = 0x20;
 pub(crate) const MODEL_WHEEL_SCALE: u64 = 0x218;
@@ -97,9 +146,10 @@ pub(crate) fn seat_changed() {
 
 /// The angle (xmm3) to set, or None to keep the game's: `rcx` is the player's vehicle (non-zero), the angle
 /// (`angle`, rad, right positive) was written less than [`FRESH_MS`] before `now`, and the model's `scale` is a
-/// non-zero number within [`SCALE_MAX`]. The game's angle is `Steering × scale` with Steering positive to the left,
-/// so the angle set is `−angle × sign(scale)`: the cabin wheel turns the way the game turns it for that side.
-pub(crate) fn decide(rcx: u64, player_v: u64, now: u64, at: u64, angle: f32, scale: f32) -> Option<f32> {
+/// non-zero number within [`SCALE_MAX`]. The site's angle is `sign × Steering × scale` with Steering positive to the
+/// left (`sign`: [`Site::sign`]), so the angle set is `−angle × sign × sign(scale)`: the cabin wheel turns the way the
+/// game turns it for that side.
+pub(crate) fn decide(rcx: u64, player_v: u64, now: u64, at: u64, angle: f32, scale: f32, sign: f32) -> Option<f32> {
     if player_v == 0 || rcx != player_v {
         return None;
     }
@@ -109,7 +159,13 @@ pub(crate) fn decide(rcx: u64, player_v: u64, now: u64, at: u64, angle: f32, sca
     if !scale.is_finite() || scale == 0.0 || scale.abs() > SCALE_MAX {
         return None;
     }
-    Some((-angle * scale.signum()).clamp(-ANGLE_MAX, ANGLE_MAX))
+    Some((-angle * sign.signum() * scale.signum()).clamp(-ANGLE_MAX, ANGLE_MAX))
+}
+
+/// The site index for a return address `ret` in the image at `base` (the call's end), if it is one of [`SITES`].
+pub(crate) fn site_of(ret: u64, base: u64) -> Option<usize> {
+    let rva = ret.checked_sub(base)? as usize;
+    SITES.iter().position(|s| s.call + 5 == rva)
 }
 
 /// The hook's counts for the player's vehicle: angles set, and calls left to the game (stale target, odd scale).
@@ -190,14 +246,23 @@ pub(crate) fn poll(news: &mut News, wheel_vehicle: u64, autodrive: bool, now: u6
     news.tick(v, APPLIED_V.load(Relaxed), f32::from_bits(LAST_SCALE.load(Relaxed)), now, &COUNTS)
 }
 
-/// For the research line: `cabin: game=+12.3 set=-145.0 scale=90 deg`, or `cabin: off`.
+/// For the research line: `cabin: calls=12 v=0x… last=0x… site=driver game=+12.3 set=-145.0 scale=90 deg` (the
+/// calls through the thunks since the last line, any vehicle; the player's vehicle and the last `rcx`).
 pub(crate) fn research_text() -> String {
-    let v = PLAYER_V.load(Relaxed);
-    if v == 0 || APPLIED_V.load(Relaxed) != v {
-        return "cabin: off".to_owned();
-    }
     let d = |a: &AtomicU32| f32::from_bits(a.load(Relaxed)).to_degrees();
-    format!("cabin: game={:+.1} set={:+.1} scale={:.0} deg", d(&LAST_GAME), d(&LAST_SET), d(&LAST_SCALE))
+    let site = match LAST_SITE.load(Relaxed) {
+        0 => "-",
+        n => SITES.get(n as usize - 1).map_or("?", |s| s.name),
+    };
+    format!(
+        "cabin: calls={} v={:#x} last={:#x} site={site} game={:+.1} set={:+.1} scale={:.0} deg",
+        CALLS.swap(0, Relaxed),
+        PLAYER_V.load(Relaxed),
+        LAST_RCX.load(Relaxed),
+        d(&LAST_GAME),
+        d(&LAST_SET),
+        d(&LAST_SCALE)
+    )
 }
 
 /// The hook's routine: see the module. Atomics only.
@@ -209,10 +274,13 @@ pub(crate) fn research_text() -> String {
 unsafe extern "C" fn rotation_called(regs: *mut crate::gearbox::hook::Regs) {
     let v = PLAYER_V.load(Relaxed);
     // SAFETY: the thunk's saved registers.
-    let rcx = unsafe { (*regs).rcx };
+    let (rcx, ret) = unsafe { ((*regs).rcx, (*regs).ret) };
+    CALLS.fetch_add(1, Relaxed);
+    LAST_RCX.store(rcx, Relaxed);
     if v == 0 || rcx != v {
         return;
     }
+    let Some(site) = site_of(ret, BASE.load(Relaxed)) else { return };
     // SAFETY: the game read the same two words just before the call (`mov rax,[rdi+0x20]; vmulss …,[rax+0x218]`).
     let scale = unsafe {
         let model = ((rcx + VEH_MODEL) as *const u64).read_unaligned();
@@ -224,11 +292,12 @@ unsafe extern "C" fn rotation_called(regs: *mut crate::gearbox::hook::Regs) {
     let game = unsafe { crate::gearbox::hook::saved_xmm_f32(regs, 3) };
     LAST_GAME.store(game.to_bits(), Relaxed);
     LAST_SCALE.store(scale.to_bits(), Relaxed);
-    match decide(rcx, v, crate::player::ms(), at, angle, scale) {
+    match decide(rcx, v, crate::player::ms(), at, angle, scale, SITES[site].sign) {
         Some(a) => {
             // SAFETY: the thunk's save slot for xmm3, restored into the register after this returns.
             unsafe { crate::gearbox::hook::set_saved_xmm_f32(regs, 3, a) };
             LAST_SET.store(a.to_bits(), Relaxed);
+            LAST_SITE.store(site as u32 + 1, Relaxed);
             COUNTS.set.fetch_add(1, Relaxed);
             if APPLIED_V.load(Relaxed) != v {
                 APPLIED_V.store(v, Relaxed);
@@ -252,21 +321,25 @@ pub(crate) unsafe fn install(base: usize, wheel_anim: bool) {
         log::line("wheel anim: not installed (wheel_anim = 0; set wheel_anim = 1 and restart the game to use it)");
         return;
     }
-    let mut found = [0u8; 0x32];
-    if !crate::image::read_into(base + CONTEXT_AT, &mut found) || found != CONTEXT {
-        log::line(format!(
-            "wheel anim: unavailable (the code at base+{CONTEXT_AT:#x} is not the expected cabin-wheel update: another \
-             build?); the game's own cabin wheel stays"
-        ));
-        return;
-    }
-    // SAFETY: the image's code, the call just checked (`redirect_call` checks it again).
-    match unsafe { crate::gearbox::hook::redirect_call(base + SITE, base + TARGET_FN, rotation_called) } {
-        Ok(()) => {
-            INSTALLED.store(true, Relaxed);
-            log::line(format!("wheel anim: cabin wheel hooked at base+{SITE:#x} (wheel_anim = 1)"));
+    BASE.store(base as u64, Relaxed);
+    for s in &SITES {
+        let mut found = vec![0u8; s.context.len()];
+        if !crate::image::read_into(base + s.context_at, &mut found) || found != s.context {
+            log::line(format!(
+                "wheel anim: {} call unavailable (the code at base+{:#x} is not the expected cabin-wheel update: \
+                 another build?); the game's own animation stays there",
+                s.name, s.context_at
+            ));
+            continue;
         }
-        Err(e) => log::line(format!("wheel anim: unavailable (not hooked: {e})")),
+        // SAFETY: the image's code, the call just checked (`redirect_call` checks it again).
+        match unsafe { crate::gearbox::hook::redirect_call(base + s.call, base + s.target, rotation_called) } {
+            Ok(()) => {
+                INSTALLED.store(true, Relaxed);
+                log::line(format!("wheel anim: cabin wheel ({} call) hooked at base+{:#x} (wheel_anim = 1)", s.name, s.call));
+            }
+            Err(e) => log::line(format!("wheel anim: {} call unavailable (not hooked: {e})", s.name)),
+        }
     }
 }
 
@@ -278,31 +351,31 @@ mod tests {
 
     #[test]
     fn the_angle_is_set_for_the_players_vehicle_with_a_fresh_target() {
-        let d = |rcx, now| decide(rcx, V, now, 1000, 1.5, 1.2);
+        let d = |rcx, now| decide(rcx, V, now, 1000, 1.5, 1.2, 1.0);
         assert_eq!(d(V, 1000), Some(-1.5), "right (+1.5 rad) is the game's negative with a positive scale");
         assert_eq!(d(V, 1099), Some(-1.5));
         assert_eq!(d(V, 1100), None, "100 ms old: the game's angle");
         assert_eq!(d(V + 0x10, 1000), None, "another vehicle");
-        assert_eq!(decide(0, 0, 1000, 1000, 1.5, 1.2), None, "no player vehicle");
-        assert_eq!(decide(V, V, 1000, 0, 1.5, 1.2), None, "no target written");
-        assert_eq!(decide(V, V, 999, 1000, 1.5, 1.2), Some(-1.5), "a clock read just before the write");
+        assert_eq!(decide(0, 0, 1000, 1000, 1.5, 1.2, 1.0), None, "no player vehicle");
+        assert_eq!(decide(V, V, 1000, 0, 1.5, 1.2, 1.0), None, "no target written");
+        assert_eq!(decide(V, V, 999, 1000, 1.5, 1.2, 1.0), Some(-1.5), "a clock read just before the write");
     }
 
     #[test]
     fn the_sign_follows_the_models_scale_and_odd_scales_are_left_to_the_game() {
-        assert_eq!(decide(V, V, 1000, 1000, -0.5, 1.2), Some(0.5), "left: positive, as the game's steering");
-        assert_eq!(decide(V, V, 1000, 1000, -0.5, -1.2), Some(-0.5), "a negative scale turns the other way");
+        assert_eq!(decide(V, V, 1000, 1000, -0.5, 1.2, 1.0), Some(0.5), "left: positive, as the game's steering");
+        assert_eq!(decide(V, V, 1000, 1000, -0.5, -1.2, 1.0), Some(-0.5), "a negative scale turns the other way");
         for scale in [0.0, f32::NAN, f32::INFINITY, 25.0, -25.0] {
-            assert_eq!(decide(V, V, 1000, 1000, 1.0, scale), None, "scale {scale}");
+            assert_eq!(decide(V, V, 1000, 1000, 1.0, scale, 1.0), None, "scale {scale}");
         }
-        assert_eq!(decide(V, V, 1000, 1000, f32::NAN, 1.2), None);
+        assert_eq!(decide(V, V, 1000, 1000, f32::NAN, 1.2, 1.0), None);
     }
 
     #[test]
     fn a_900_degree_wheel_turns_the_cabin_wheel_450_degrees_and_huge_angles_are_capped() {
-        let a = decide(V, V, 1000, 1000, 450f32.to_radians(), 1.0).unwrap();
+        let a = decide(V, V, 1000, 1000, 450f32.to_radians(), 1.0, 1.0).unwrap();
         assert!((a.to_degrees() + 450.0).abs() < 1e-3, "{}", a.to_degrees());
-        assert_eq!(decide(V, V, 1000, 1000, 100.0, 1.0), Some(-ANGLE_MAX));
+        assert_eq!(decide(V, V, 1000, 1000, 100.0, 1.0, 1.0), Some(-ANGLE_MAX));
     }
 
     #[test]
@@ -339,10 +412,22 @@ mod tests {
     }
 
     #[test]
-    fn the_checked_code_ends_with_the_call_to_the_rotation() {
-        let call = &CONTEXT[CONTEXT.len() - 5..];
-        assert!(crate::gearbox::hook::is_call_to(call, SITE, TARGET_FN), "the rel32 reaches 0x528a820 from the site");
-        assert_eq!(CONTEXT_AT + CONTEXT.len(), SITE + 5, "the context ends right after the call");
+    fn the_driver_site_negates_the_angle() {
+        assert_eq!(decide(V, V, 1000, 1000, 1.5, 1.2, -1.0), Some(1.5), "right: positive where the game negates");
+        assert_eq!(decide(V, V, 1000, 1000, -0.5, -1.2, -1.0), Some(0.5));
+    }
+
+    #[test]
+    fn each_checked_code_ends_with_the_call_to_the_rotation() {
+        for s in &SITES {
+            let call = &s.context[s.context.len() - 5..];
+            assert!(crate::gearbox::hook::is_call_to(call, s.call, s.target), "{}: the rel32 reaches the target", s.name);
+            assert_eq!(s.context_at + s.context.len(), s.call + 5, "{}: the context ends right after the call", s.name);
+        }
+        assert_eq!(site_of(0x1_4000_0000 + 0x03d6_cad8, 0x1_4000_0000), Some(0));
+        assert_eq!(site_of(0x1_4000_0000 + 0x03d0_0c53, 0x1_4000_0000), Some(1));
+        assert_eq!(site_of(0x1_4000_0000 + 0x03d0_0c4e, 0x1_4000_0000), None);
+        assert_eq!(site_of(5, 0x1_4000_0000), None);
     }
 
     /// The real routine through the real call-site thunk: our code calls a function with the game's arguments
@@ -371,6 +456,8 @@ mod tests {
         });
         // SAFETY: our page, not running.
         unsafe { crate::gearbox::hook::redirect_call(page + 4, target, rotation_called) }.unwrap();
+        // The call returns to page + 9: as if it were the vehicle site (sign +1).
+        BASE.store((page + 9 - (SITES[1].call + 5)) as u64, Relaxed);
         type Rot = extern "C" fn(u64, u32, u32, f32) -> f32;
         // SAFETY: the code above, Windows x64 convention.
         let f: Rot = unsafe { std::mem::transmute(page) };
