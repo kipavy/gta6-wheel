@@ -197,7 +197,6 @@ pub const ITEMS: [Item; 21] = [
     },
     Item {
         key: "road_feel",
- "weather_feel",
         group: Group::Tyres,
         kind: Kind::Number { range: settings::ROAD_FEEL, step: 0.1, unit: Unit::None },
         label: ("Ressenti de la route", "Road feel"),
@@ -913,6 +912,7 @@ mod tests {
                 "surface_feel",
                 "damage_feel",
                 "road_feel",
+                "weather_feel",
                 "steer_direct",
                 "steer_ratio",
                 "wheel_range_deg",
