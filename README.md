@@ -54,6 +54,11 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 - Centering spring that gets stronger with speed; damping heavy when parked, lighter when moving.
 - The game's rumble (impacts, kerbs) as shakes in the wheel.
 - Forces released instantly on Alt-Tab; unplugged wheel retried every 3 s, no crash.
+- **Road feel** (`road_feel`, 0 to 2, default 1; in the menu under Tyres & road): the road through the steering,
+  from the game's own suspension. A bump or a kerb under one front wheel is a short kick toward that side (left
+  front: to the left), under both front wheels a short thud; a light grain on asphalt and a grain of its own for
+  each surface off the road (grass soft, dirt rougher, undergrowth strongest; their strength from `surface_feel`).
+  Stronger with speed, nothing when stopped. `road_feel = 0` gives exactly the force feedback of v0.3.0.
 
 ### Settings and diagnostics
 - `gta6_wheel.ini`, created on first start and **re-read while you play** (save, applied within half a second).
@@ -167,6 +172,11 @@ confirmer : le retour de force sur un vrai volant. La v0.3.0 (menu en jeu, resse
 - Boîte manuelle : levier en H + embrayage, palettes ou automatique. En boîte manuelle, la marche arrière se conduit
   à l'accélérateur et le frein ne fait plus reculer la voiture à l'arrêt.
 - Retour de force : rappel au centre selon la vitesse, vibrations sur les chocs.
+- Ressenti de la route (`road_feel`, 0 à 2, 1 par défaut ; dans le menu, rubrique Pneus et route) : d'après la
+  suspension du jeu, une bosse ou une bordure sous une roue avant donne un bref coup de volant de ce côté (avant
+  gauche : vers la gauche), sous les deux roues avant un bref choc sourd ; un grain léger sur l'asphalte et un grain
+  propre à chaque terrain hors route. Plus fort avec la vitesse, rien à l'arrêt ; `road_feel = 0` = exactement
+  comme la v0.3.0.
 - Réglages dans un fichier `.ini` modifiable en jeu.
 - Limite actuelle : pendant que le mod tourne, les manettes PlayStation ne sont pas vues (manettes Xbox et volant OK).
 - Prévu ensuite, dans l'ordre : braquage adapté à chaque véhicule, volant plus lourd selon la masse, chocs
