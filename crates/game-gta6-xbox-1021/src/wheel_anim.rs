@@ -29,14 +29,14 @@ pub(crate) struct Site {
     pub context: &'static [u8],
     /// +1: the game's angle is `Steering × scale`; −1: `−Steering × scale`.
     pub sign: f32,
-    /// Whether the game's angle there is scaled by the model's `scale` (else it is an angle in its own right, left
-    /// positive, and the real wheel's angle is set as it is).
+    /// Whether the game's angle there is scaled by the model's `scale` (else it is an angle in its own right, and the
+    /// real wheel's angle is set as it is, in the site's sign).
     pub scaled: bool,
 }
 
 /// The vehicle's update (0x143d00740), the call seen live (run 3 of 2026-12-16, the research probe: the only bone
 /// rotation of the player's car): bone `steeringwheel` 0x80, axis 4, angle from the mailbox `[rsi+0x46c]` (set
-/// elsewhere, FLT_MAX when empty, reset after the call), left positive.
+/// elsewhere, FLT_MAX when empty, reset after the call), right positive (run 4: -103 deg steering left, +103 right).
 const MAILBOX_CONTEXT: [u8; 0x3a] = [
     0xc5, 0xfa, 0x10, 0x9e, 0x6c, 0x04, 0x00, 0x00, // vmovss xmm3, [rsi+0x46c]
     0xc5, 0xf8, 0x2e, 0x1d, 0xd5, 0x62, 0x2c, 0x02, // vucomiss xmm3, [FLT_MAX]
@@ -104,7 +104,7 @@ pub(crate) const SITES: [Site; 3] = [
         target: 0x0528_a820,
         context_at: 0x03d0_0c6b,
         context: &MAILBOX_CONTEXT,
-        sign: 1.0,
+        sign: -1.0,
         scaled: false,
     },
 ];
