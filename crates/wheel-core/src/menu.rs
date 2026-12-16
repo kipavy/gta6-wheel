@@ -258,6 +258,16 @@ pub const ITEMS: [Item; 20] = [
         hint: ("Automatique, séquentielle ou grille en H", "Automatic, sequential or H-pattern"),
     },
     Item {
+        key: "stall",
+        group: Group::Gearbox,
+        kind: Kind::Toggle,
+        label: ("Calage", "Engine stall"),
+        hint: (
+            "Grille en H : on cale sans gaz ou en freinant en prise. Redémarrer : embrayage + gaz",
+            "H-pattern: stalls without throttle or braking in gear. Restart: clutch + throttle",
+        ),
+    },
+    Item {
         key: "require_clutch",
         group: Group::Gearbox,
         kind: Kind::Toggle,
@@ -303,6 +313,7 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "autodrive_follow_strength" => Num(s.autodrive_follow_strength),
         "default_mode" => Mode(s.default_mode),
         "require_clutch" => Bool(s.require_clutch),
+        "stall" => Bool(s.stall),
         _ => return None,
     })
 }
@@ -897,6 +908,7 @@ mod tests {
                 "autodrive_follow",
                 "autodrive_follow_strength",
                 "default_mode",
+                "stall",
                 "require_clutch"
             ]
         );

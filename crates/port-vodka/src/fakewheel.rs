@@ -67,6 +67,8 @@ const VK_NEXT: i32 = 0x22;
 /// `VK_NUMPAD0`; numpad n is `VK_NUMPAD0 + n`.
 const VK_NUMPAD0: i32 = 0x60;
 /// Keyboard driving (in the car): gas, brake, steer left, steer right.
+/// The clutch from the keyboard (End), with LB.
+const VK_CLUTCH: i32 = 0x23;
 const VK_GAS: i32 = b'U' as i32;
 const VK_BRAKE: i32 = b'N' as i32;
 const VK_LEFT: i32 = b'Y' as i32;
@@ -291,7 +293,7 @@ impl FakeWheel {
                 buttons |= bit(n);
             }
         }
-        let clutch = if pad.buttons & XI_LB != 0 { 65535 } else { 0 };
+        let clutch = if pad.buttons & XI_LB != 0 || (self.in_car && key_down(VK_CLUTCH)) { 65535 } else { 0 };
         // Keyboard driving, in the car only: full gas / brake (max with the triggers), steering keys over the stick.
         let drive_key = |vk: i32| self.in_car && key_down(vk);
         let (gas_key, brake_key, left, right) =

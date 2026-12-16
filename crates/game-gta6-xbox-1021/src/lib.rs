@@ -6,6 +6,7 @@
 
 mod autodrive;
 mod autodrive_scan;
+mod engine;
 pub mod gearbox;
 pub mod image;
 mod impacts;
@@ -28,6 +29,7 @@ pub use player::{game_in_play, player_vehicle, vehicle_motion, PlayerVehicle, Ve
 pub use impacts::{latest_jolt, retracted_jolt, set_impacts, set_impacts_riding};
 pub use slowmo::{slow_motion_within, time_factor};
 pub use autodrive::{autodrive_on, autodrive_steer};
+pub use engine::set_stalled;
 pub use steering::{direct_installed, set_steer_direct};
 pub use research::{set_commanded, set_research};
 pub use tyres::{research_mark, road_read, set_tyre_sat, tyre_state};
