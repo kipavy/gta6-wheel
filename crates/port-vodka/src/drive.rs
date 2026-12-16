@@ -241,6 +241,17 @@ pub(crate) fn direct_target(a: &DirectAsk) -> Option<(f32, f32)> {
     Some((s, v.lock_deg))
 }
 
+/// The cabin wheel's angle (`wheel_anim = 1`): the wheel's angle from the centre (degrees, right positive,
+/// [`shaping::wheel_deg`]: the whole physical range, past the game's full lock too), so the wheel drawn in the cabin
+/// turns as the real one does. In fake-wheel mode the same from the pad stick. None (the game's own animation) unless
+/// `wheel_anim` is on, the player drives with input read this tick, and the test pilot does not drive.
+pub(crate) fn cabin_wheel_deg(wheel_anim: bool, in_car: bool, pilot: bool, input: Option<&WheelInput>, s: &Settings) -> Option<f32> {
+    if !wheel_anim || !in_car || pilot {
+        return None;
+    }
+    input.map(|i| shaping::wheel_deg(i, s))
+}
+
 /// Whether the input source was actually read this tick: a real wheel read OK (`wheel_read`), or in fake-wheel mode
 /// the pad read OK on the slot in use (`pad_read`: XInput state, or the SDL path's real pad). Direct steering
 /// publishes its target only then (run 15: a DualSense, not seen through XInput, gave a centred stick and the target
@@ -1018,6 +1029,25 @@ mod tests {
         // A heavy vehicle: the heavy ratio (25 x 22 = 550 > 450: the full lock at the wheel's own stop).
         let heavy = direct_target(&DirectAsk { mass_kg: Some(10_000.0), ..ask(&s, Some(&i)) }).map(|x| x.0);
         assert!(heavy.is_some_and(|t| (t - 187.5 / 450.0).abs() < 1e-4), "{heavy:?}");
+    }
+
+    #[test]
+    fn the_cabin_wheel_turns_by_the_wheels_whole_angle_only_when_asked() {
+        let s = Settings::default();
+        let mut i = input(0.0, 0.0);
+        // Full right on a 900-degree wheel: 450 degrees, past any vehicle's full lock (no saturation).
+        i.steer = 1.0;
+        assert_eq!(cabin_wheel_deg(true, true, false, Some(&i), &s), Some(450.0));
+        i.steer = -0.25;
+        assert_eq!(cabin_wheel_deg(true, true, false, Some(&i), &s), Some(-112.5));
+        let mut narrow = s.clone();
+        narrow.wheel_range_deg = 270.0;
+        assert_eq!(cabin_wheel_deg(true, true, false, Some(&i), &narrow), Some(-33.75), "a 270-degree wheel");
+        // wheel_anim = 0, a passenger or on foot, the test pilot, no input read: the game's own animation.
+        assert_eq!(cabin_wheel_deg(false, true, false, Some(&i), &s), None);
+        assert_eq!(cabin_wheel_deg(true, false, false, Some(&i), &s), None);
+        assert_eq!(cabin_wheel_deg(true, true, true, Some(&i), &s), None);
+        assert_eq!(cabin_wheel_deg(true, true, false, None, &s), None);
     }
 
     /// Run 15 (the car steered the wrong way): the target is in the wheel's convention, right positive, the same

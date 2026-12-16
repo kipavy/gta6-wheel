@@ -176,6 +176,15 @@ fn direct_change_line(on: bool, installed: bool) -> &'static str {
     }
 }
 
+/// `wheel_anim` changed in the ini while the game runs: the cabin wheel's hook is installed at start only.
+fn wheel_anim_change_line(on: bool, installed: bool) -> &'static str {
+    match (on, installed) {
+        (true, true) => "wheel anim: wheel_anim = 1: the cabin wheel follows the wheel",
+        (true, false) => "wheel anim: wheel_anim = 1, but its hook is not installed (at start only): restart the game to use it",
+        (false, _) => "wheel anim: wheel_anim = 0: the game's own cabin wheel animation",
+    }
+}
+
 /// `input_path = xinput` (phase 1): VODKA reads host pads through `SDL3.dll` when it loads (from the folder
 /// `LARP_SDL_PATH` names, else beside `vodka.exe`) and only falls back to XInput when it does not. Point
 /// `LARP_SDL_PATH` at an empty folder of ours so SDL3 fails to load and VODKA uses XInput, the import we hook.
@@ -320,9 +329,11 @@ pub fn run(dir: &Path) {
     }
     // Direct steering's hook is installed at start only (`steer_direct` read now).
     let steer_direct_at_start = user.steer_direct;
+    // The cabin wheel's hook too (`wheel_anim` read now).
+    let wheel_anim_at_start = user.wheel_anim;
     let installer = std::thread::Builder::new().name("gta6_wheel gearbox".into()).spawn(move || {
         // SAFETY: called once, from this dedicated thread, as `install` requires.
-        let _ = unsafe { game::install(steer_direct_at_start) };
+        let _ = unsafe { game::install(steer_direct_at_start, wheel_anim_at_start) };
     });
     if let Err(e) = installer {
         log::line(format!("gearbox install thread not started: {e}"));
@@ -439,6 +450,9 @@ pub fn run(dir: &Path) {
             }
             if n.steer_direct != user.steer_direct {
                 log::line(direct_change_line(n.steer_direct, game::direct_installed()));
+            }
+            if n.wheel_anim != user.wheel_anim {
+                log::line(wheel_anim_change_line(n.wheel_anim, game::wheel_anim_installed()));
             }
             user = n;
             s = active(&user);
@@ -658,6 +672,15 @@ pub fn run(dir: &Path) {
             mass_kg: if in_car { game::player_mass() } else { None },
             s: &s,
         }));
+        // The cabin wheel (`wheel_anim = 1`, hook installed): the wheel's whole angle, every tick (dropped by the hook
+        // after 100 ms; None: the game's own animation at once).
+        game::set_wheel_angle(drive::cabin_wheel_deg(
+            user.wheel_anim && game::wheel_anim_installed(),
+            in_car,
+            pilot_controls.is_some() || pilot.active(),
+            user_input.as_ref().filter(|_| source_read),
+            &s,
+        ));
 
         let pad = match user_input {
             Some(user_in) => {

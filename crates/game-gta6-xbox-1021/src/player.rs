@@ -655,6 +655,7 @@ pub(crate) fn start(base: usize) {
         let mut tyres = crate::tyres::Tyres::default();
         let mut feel = crate::tyres::Feel::default();
         let mut direct = crate::steering::News::default();
+        let mut cabin = crate::wheel_anim::News::default();
         let mut autodrive = crate::autodrive::Detect::default();
         let mut next = Instant::now();
         loop {
@@ -668,6 +669,8 @@ pub(crate) fn start(base: usize) {
                         PLAYER_GEARBOX.store(0, SeqCst);
                         // Direct steering stops at once on any seat change (republished below for a new O).
                         crate::steering::seat_changed();
+                        // The cabin wheel too.
+                        crate::wheel_anim::seat_changed();
                         // The game's auto-drive too: off at once.
                         if autodrive.seat_changed() {
                             crate::steering::set_autodrive(false);
@@ -725,6 +728,10 @@ pub(crate) fn start(base: usize) {
             crate::autodrive::publish_steer(handle, game_steer);
             // Direct steering (`steer_direct`): the O of the vehicle the wheel drives while the runtime wants it.
             for line in crate::steering::poll(&mut direct, veh, link.comp, ms()) {
+                wheel_core::log::line(line);
+            }
+            // The cabin wheel (`wheel_anim`): the vehicle the wheel drives while the runtime sends its angle.
+            for line in crate::wheel_anim::poll(&mut cabin, veh, autodrive.on(), ms()) {
                 wheel_core::log::line(line);
             }
             // How long a walk takes (run 4: the loop took 250 ms), told once after 120 walks while driving.

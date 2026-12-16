@@ -76,6 +76,7 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `steer_lock_default_deg` | 40 | 10 à 80 : braquage (degrés) utilisé dans une voiture liée quand la valeur lue dans le jeu est illisible ou hors plage |
 | `speed_steer_reduction` | 1 | 1 : la réduction de direction du jeu avec la vitesse reste d'origine. 0 : supprimée pour votre voiture seulement (pas encore active dans cette version : acceptée, journalisée, sans effet) |
 | `steer_direct` | 1 | steer_direct = 1 (par défaut) : les roues suivent exactement le volant (sans le lissage ni la réduction de direction du jeu avec la vitesse). Demande le braquage par véhicule (`steer_ratio` > 0). Mettre 0 pour la direction d'origine du jeu (plus douce à haute vitesse). Lu au démarrage : relancer le jeu après l'avoir modifié |
+| `wheel_anim` | 1 | 1 (par défaut) : le volant affiché dans l'habitacle tourne avec le vôtre, degré pour degré (volant de 900° : jusqu'à 450° de chaque côté). 0 : l'animation d'origine du jeu (elle tourne beaucoup moins). Lu au démarrage pour l'activer : relancer le jeu |
 | `steer` | X | Axe de direction : X Y Z Rx Ry Rz Slider0 Slider1 None ; un `-` final inverse (ex. `Rz-`) |
 | `gas` | Y | Axe de l'accélérateur |
 | `brake` | Rz | Axe du frein |
@@ -223,6 +224,7 @@ To start, only touch `probe`; everything else has defaults.
 | `steer_lock_default_deg` | 40 | 10 to 80: the lock (degrees) used in a linked car when the game's reading is unreadable or out of range |
 | `speed_steer_reduction` | 1 | 1: the game's own speed-sensitive steering reduction stays. 0: removed for your car only (not active yet in this build: accepted, logged, no effect) |
 | `steer_direct` | 1 | steer_direct = 1 (default): the road wheels follow the wheel exactly (no game smoothing or speed-sensitive steering reduction). Needs the per-vehicle lock (`steer_ratio` > 0). Set 0 for the game's own steering (softer at high speed). Read at start: restart the game after changing it |
+| `wheel_anim` | 1 | 1 (default): the steering wheel drawn in the cabin turns with yours, degree for degree (a 900° wheel: up to 450° each way). 0: the game's own animation (it turns much less). Turning it on is read at start: restart the game |
 | `steer` | X | Steering axis: X Y Z Rx Ry Rz Slider0 Slider1 None; a trailing `-` inverts (e.g. `Rz-`) |
 | `gas` | Y | Throttle axis |
 | `brake` | Rz | Brake axis |

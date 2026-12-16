@@ -73,6 +73,9 @@ pub struct Settings {
     /// Direct steering (on by default): the road wheels follow the wheel exactly, set where the game turns its steering
     /// into wheel angles (no game smoothing or speed-sensitive reduction). The hook is installed at start only.
     pub steer_direct: bool,
+    /// The steering wheel drawn in the cabin turns with the real wheel, degree for degree (on by default). The hook is
+    /// installed at start only; turning it off applies at once.
+    pub wheel_anim: bool,
     pub axis_steer: AxisMap,
     pub axis_gas: AxisMap,
     pub axis_brake: AxisMap,
@@ -168,6 +171,7 @@ fn builtin() -> Settings {
         steer_lock_default_deg: 40.0,
         speed_steer_reduction: true,
         steer_direct: true,
+        wheel_anim: true,
         axis_steer: am(Axis::X),
         axis_gas: am(Axis::Y),
         axis_brake: am(Axis::Rz),
@@ -383,6 +387,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "steer_lock_default_deg" => s.steer_lock_default_deg = parse_f32(v, 10.0, 80.0)?,
         "speed_steer_reduction" => s.speed_steer_reduction = parse_bool(v)?,
         "steer_direct" => s.steer_direct = parse_bool(v)?,
+        "wheel_anim" => s.wheel_anim = parse_bool(v)?,
         "steer" => s.axis_steer = parse_axis(v)?,
         "gas" => s.axis_gas = parse_axis(v)?,
         "brake" => s.axis_brake = parse_axis(v)?,
@@ -500,6 +505,9 @@ speed_steer_reduction = 1
 # reduction), with the per-vehicle lock (steer_ratio > 0). 0 = the game's own steering (softer at high speed). Read at
 # start: restart the game after changing it.
 steer_direct = 1
+# 1 (default) = the steering wheel drawn in the cabin turns with your wheel, degree for degree (a 900-degree wheel: up
+# to 450 each way). 0 = the game's own animation (it turns much less). Turning it on needs a game restart.
+wheel_anim = 1
 
 [pedals]
 # Axes: X Y Z Rx Ry Rz Slider0 Slider1 None; trailing - inverts (e.g. Rz-)
@@ -977,6 +985,17 @@ mod tests {
         assert!(s.steer_direct);
         assert_eq!(w.len(), 1);
         assert!(Settings::DEFAULT_INI.contains("\nsteer_direct = 1\n"), "documented in the default ini");
+    }
+
+    #[test]
+    fn wheel_anim_is_on_by_default_and_parses() {
+        assert!(Settings::default().wheel_anim, "the cabin wheel follows the real one by default");
+        let (s, w) = Settings::parse("wheel_anim = 0");
+        assert!(!s.wheel_anim && w.is_empty(), "{w:?}");
+        let (s, w) = Settings::parse("wheel_anim = sometimes");
+        assert!(s.wheel_anim);
+        assert_eq!(w.len(), 1);
+        assert!(Settings::DEFAULT_INI.contains("\nwheel_anim = 1\n"), "documented in the default ini");
     }
 
     #[test]
