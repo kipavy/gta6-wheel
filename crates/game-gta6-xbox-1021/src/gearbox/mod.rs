@@ -2258,7 +2258,9 @@ mod tests {
         capped.engaged = 1;
         capped.lowest = 1;
         let mut d = Driver::new();
-        d.command(GearCommand::Sequential(-2), false);
+        d.command(GearCommand::Sequential(-1), false);
+        assert_eq!(plan(&capped, &mut d, stopped).held, Some(0), "first: neutral");
+        d.command(GearCommand::Sequential(-1), false);
         let p = plan(&capped, &mut d, stopped);
         assert_eq!((p.limits, p.held), (Some((1, 1)), Some(1)));
     }
