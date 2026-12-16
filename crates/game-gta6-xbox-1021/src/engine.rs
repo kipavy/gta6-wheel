@@ -94,10 +94,11 @@ mod imp {
     }
 
     fn install() -> Result<usize, String> {
-        let base = match crate::image::find() {
-            crate::image::Found::Image(base) => base,
-            _ => return Err("no 1.0.2.1 title image".to_owned()),
-        };
+        // As the gearbox hook found it: the image is recognised by bytes that hook has replaced since.
+        let base = crate::gearbox::image_base();
+        if base == 0 {
+            return Err("the gearbox is not hooked".to_owned());
+        }
         for (rva, want) in
             [(SET_ENGINE, &SET_ENGINE_PROLOGUE[..]), (START, &START_PROLOGUE[..]), (TICK, &TICK_PROLOGUE[..])]
         {

@@ -2073,6 +2073,12 @@ unsafe extern "C" fn update_returned(_rax: u64, slot: *mut u64) {
 ///
 /// # Safety
 /// Patches the title's code: call once, from our own thread.
+/// The title image the gearbox is hooked in; 0 until then.
+#[cfg(windows)]
+pub(crate) fn image_base() -> usize {
+    IMAGE_BASE.load(Relaxed) as usize
+}
+
 #[cfg(windows)]
 pub unsafe fn install(steer_direct: bool, wheel_anim: bool) -> Result<(), String> {
     use crate::image::{find, Found};
