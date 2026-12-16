@@ -5,6 +5,22 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+## v0.5.0 — 2026-12-16
+
+**Français**
+- Volant de l'habitacle : le volant affiché dans la voiture tourne avec le vôtre, degré pour degré (volant de 900° :
+  jusqu'à 450° de chaque côté), selon `wheel_range_deg`. Activé par défaut ; `wheel_anim = 0` rend l'animation
+  d'origine du jeu. Seulement sur le build du jeu connu : sur un autre, la mod vérifie le code et laisse l'animation du
+  jeu.
+- Limite connue : les mains du conducteur restent accrochées à la jante, donc au-delà d'environ 135° ses bras se
+  tordent. Le jeu n'a pas d'animation où le personnage reprend le volant ; c'est en cours de recherche.
+
+**English**
+- Cabin steering wheel: the wheel drawn in the car turns with yours, degree for degree (a 900° wheel: up to 450° each
+  way), following `wheel_range_deg`. On by default; `wheel_anim = 0` gives back the game's own animation. Only on the
+  known game build: on another one the mod checks the code and leaves the game's animation.
+- Known limit: the driver's hands stay attached to the rim, so past about 135° the arms twist. The game has no
+  hand-over-hand animation; this is being researched.
 ## v0.4.1 — 2026-12-16
 
 **Français**
