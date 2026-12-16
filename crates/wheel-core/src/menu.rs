@@ -197,12 +197,23 @@ pub const ITEMS: [Item; 21] = [
     },
     Item {
         key: "road_feel",
+ "weather_feel",
         group: Group::Tyres,
         kind: Kind::Number { range: settings::ROAD_FEEL, step: 0.1, unit: Unit::None },
         label: ("Ressenti de la route", "Road feel"),
         hint: (
             "Bosses et bordures du côté de la roue, grain du revêtement (0 = désactivé)",
             "Bumps and kerbs on the wheel's side, the surface's grain (0 = off)",
+        ),
+    },
+    Item {
+        key: "weather_feel",
+        group: Group::Tyres,
+        kind: PCT,
+        label: ("Ressenti de la météo", "Weather feel"),
+        hint: (
+            "Volant plus léger sur route mouillée, ça tire et ça vibre dans les flaques et l'eau",
+            "A lighter wheel on a wet road, a tug and a shake through puddles and water",
         ),
     },
     Item {
@@ -305,6 +316,7 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "surface_feel" => Num(s.surface_feel as f32),
         "damage_feel" => Num(s.damage_feel as f32),
         "road_feel" => Num(s.road_feel),
+        "weather_feel" => Num(s.weather_feel as f32),
         "steer_direct" => Bool(s.steer_direct),
         "steer_ratio" => Num(s.steer_ratio),
         "wheel_range_deg" => Num(s.wheel_range_deg),
@@ -1036,7 +1048,7 @@ mod tests {
         assert_eq!(Group::Tyres.title(Lang::Fr), "Pneus et route");
         assert_eq!(Group::Tyres.title(Lang::En), "Tyres & road");
         let keys: Vec<&str> = ITEMS.iter().filter(|i| i.group == Group::Tyres).map(|i| i.key).collect();
-        assert_eq!(keys, ["tyre_feel", "surface_feel", "damage_feel", "road_feel"]);
+        assert_eq!(keys, ["tyre_feel", "surface_feel", "damage_feel", "road_feel", "weather_feel"]);
         // road_feel: 0..2 by 0.1, shown as a plain number (1 = 100%), in French with a comma.
         let it = ITEMS[idx("road_feel")];
         assert_eq!(it.label, ("Ressenti de la route", "Road feel"));

@@ -58,6 +58,22 @@ pub const FLAT_PULL: f32 = 0.08;
 pub const FLAT_VIB: f32 = 0.04;
 pub const FLAT_HZ: (f32, f32) = (2.0, 20.0);
 
+/// Wet road: at full wetness (`weather_feel = 100`) the aligning torque loses this share of itself (a lighter wheel).
+pub const WET_LIGHTEN: f32 = 0.35;
+/// Water over this depth (m) at a wheel counts; its drag is full from [`WATER_FULL_M`].
+pub const WATER_MIN_M: f32 = 0.05;
+pub const WATER_FULL_M: f32 = 0.30;
+/// One front wheel in a puddle or in water pulls toward its side at this share (`weather_feel = 100`, full speed).
+pub const SPLASH_PULL: f32 = 0.10;
+/// Any wheel in a puddle or in water vibrates at this share and frequency.
+pub const SPLASH_VIB: f32 = 0.06;
+pub const SPLASH_HZ: f32 = 14.0;
+/// A torn-off front wheel pulls toward its side at this share (`damage_feel = 100`, full speed); any torn-off wheel
+/// vibrates at this share and frequency.
+pub const GONE_PULL: f32 = 0.22;
+pub const GONE_VIB: f32 = 0.08;
+pub const GONE_HZ: f32 = 6.0;
+
 /// Wheelspin: a wheel's slip ratio from this, or the burnout bits.
 pub const SPIN_SLIPK: f32 = 2.0;
 /// Its rumble: this share of the full force × `rumble`, at this period.
@@ -86,11 +102,31 @@ pub struct WheelRead {
     /// Rotation (rad/s, W+0x14) and radius (m, W+0x1290).
     pub omega: f32,
     pub radius: f32,
+    /// Depth of the sea, a lake or a river at the wheel (m, W+0x13d8); 0 dry.
+    pub water_m: f32,
+    /// The wheel stands in a rain puddle (W+0x139c).
+    pub puddle: bool,
+    /// The wheel is torn off.
+    pub gone: bool,
 }
 
 impl WheelRead {
     pub fn flat(&self) -> bool {
         self.integrity < FLAT_BELOW
+    }
+
+    /// How much water the wheel runs through, 0..1: a puddle is full, open water grows with its depth.
+    pub fn splash(&self) -> f32 {
+        if self.gone {
+            return 0.0;
+        }
+        if self.water_m.is_finite() && self.water_m > WATER_MIN_M {
+            (self.water_m / WATER_FULL_M).min(1.0)
+        } else if self.puddle && self.on {
+            1.0
+        } else {
+            0.0
+        }
     }
 }
 
@@ -108,6 +144,8 @@ pub struct TyreState {
     /// As read, the loads low-passed.
     pub wheels: [Option<WheelRead>; WHEELS],
     pub burnout: bool,
+    /// How wet the road is (0 dry .. 1), from the game's weather.
+    pub wetness: f32,
     /// The fronts' and rears' slip angles (degrees, load-weighted, low-passed); None with no wheel rolling.
     pub alpha_f_deg: Option<f32>,
     pub alpha_r_deg: Option<f32>,
@@ -285,10 +323,12 @@ pub(crate) fn test_state(kmh: f32, alpha_f: f32) -> TyreState {
         material: 0xad,
         omega: v / 0.3925,
         radius: 0.3925,
+        ..WheelRead::default()
     };
     TyreState {
         wheels: [Some(w(4350.0, lat)), Some(w(4350.0, lat)), Some(w(5250.0, 0.0)), Some(w(5250.0, 0.0))],
         burnout: false,
+        wetness: 0.0,
         alpha_f_deg: Some(alpha_f),
         alpha_r_deg: Some(0.0),
         static_front_n: 8700.0,
@@ -363,6 +403,7 @@ impl TyreFilter {
         TyreState {
             wheels,
             burnout: raw.burnout,
+            wetness: 0.0,
             alpha_f_deg: self.alpha_f,
             alpha_r_deg: self.alpha_r,
             static_front_n: self.static_front.unwrap_or(0.0),
@@ -452,6 +493,16 @@ pub fn flat_pull(flats: [bool; WHEELS], fade: f32, damage_feel: u32) -> f32 {
     side * FLAT_PULL * pct(damage_feel) * fade
 }
 
+/// The steady pull of water and of a torn-off wheel at the front (share of full force, + right): toward the side
+/// that drags more.
+pub fn drag_pull(t: &TyreState, fade: f32, s: &Settings) -> f32 {
+    let fade = if fade.is_finite() { fade.clamp(0.0, 1.0) } else { 0.0 };
+    let of = |f: &dyn Fn(&WheelRead) -> f32| t.wheels[1].as_ref().map_or(0.0, f) - t.wheels[0].as_ref().map_or(0.0, f);
+    let water = of(&WheelRead::splash) * SPLASH_PULL * pct(s.weather_feel);
+    let gone = of(&|w: &WheelRead| f32::from(u8::from(w.gone))) * GONE_PULL * pct(s.damage_feel);
+    (water + gone) * fade
+}
+
 /// The rotation frequency (Hz) of a wheel turning at `omega` rad/s, clamped to [`FLAT_HZ`].
 pub fn rotation_hz(omega: f32) -> f32 {
     if !omega.is_finite() {
@@ -495,12 +546,14 @@ pub fn effects(t: &TyreState, game_ms: u64, s: &Settings) -> TyreOut {
         Some(a) if blend > 0.0 => blend * SAT_MAX * sat_curve(deadband(a)) * t.front_load_ratio(),
         _ => 0.0,
     };
+    let wet = if t.wetness.is_finite() { t.wetness.clamp(0.0, 1.0) * pct(s.weather_feel) } else { 0.0 };
+    let sat = sat * (1.0 - WET_LIGHTEN * wet);
     let texture = t
         .offroad()
         .filter(|_| s.surface_feel > 0)
         .map(|m| texture(kmh, m, game_ms, s.surface_feel))
         .filter(|&(a, _)| a > 0.0);
-    let pull = if forward { flat_pull(t.flats(), fade, s.damage_feel) } else { 0.0 };
+    let pull = if forward { flat_pull(t.flats(), fade, s.damage_feel) + drag_pull(t, fade, s) } else { 0.0 };
     let vib = FLAT_VIB * pct(s.damage_feel) * fade;
     let flat_vib = t
         .wheels
@@ -509,6 +562,18 @@ pub fn effects(t: &TyreState, game_ms: u64, s: &Settings) -> TyreOut {
         .find(|w| w.flat())
         .filter(|_| vib > 0.0)
         .map(|w| (vib, rotation_hz(w.omega)));
+    // One vibration on the channel: the strongest of a flat, a torn-off wheel and the water.
+    let splash = t.wheels.iter().flatten().map(WheelRead::splash).fold(0.0f32, f32::max);
+    let gone = t.wheels.iter().flatten().any(|w| w.gone);
+    let others = [
+        (SPLASH_VIB * pct(s.weather_feel) * fade * splash, SPLASH_HZ),
+        (if gone { GONE_VIB * pct(s.damage_feel) * fade } else { 0.0 }, GONE_HZ),
+    ];
+    let flat_vib = others
+        .into_iter()
+        .filter(|&(a, _)| a > 0.0)
+        .chain(flat_vib)
+        .max_by(|a, b| a.0.total_cmp(&b.0));
     TyreOut { blend, sat, pull, texture, flat_vib, spin: s.damage_feel > 0 && t.spinning() }
 }
 
@@ -516,8 +581,72 @@ pub fn effects(t: &TyreState, game_ms: u64, s: &Settings) -> TyreOut {
 mod tests {
     use super::*;
 
+    fn weather(f: impl FnOnce(&mut TyreState)) -> TyreOut {
+        let mut t = test_state(80.0, 5.0);
+        f(&mut t);
+        effects(&t, 0, &Settings { weather_feel: 100, damage_feel: 100, ..Settings::default() })
+    }
+
+    #[test]
+    fn a_wet_road_makes_the_aligning_torque_lighter() {
+        let dry = weather(|_| {});
+        let wet = weather(|t| t.wetness = 1.0);
+        assert!(dry.sat > 0.0);
+        assert!((wet.sat / dry.sat - (1.0 - WET_LIGHTEN)).abs() < 1e-4);
+        assert_eq!(weather(|t| t.wetness = f32::NAN).sat, dry.sat);
+    }
+
+    #[test]
+    fn a_puddle_under_one_front_wheel_pulls_to_its_side_and_under_both_does_not() {
+        let puddle = |i: &'static [usize]| {
+            weather(|t| {
+                for &i in i {
+                    t.wheels[i].as_mut().unwrap().puddle = true;
+                }
+            })
+        };
+        assert!((puddle(&[0]).pull + SPLASH_PULL).abs() < 1e-6);
+        assert!((puddle(&[1]).pull - SPLASH_PULL).abs() < 1e-6);
+        assert_eq!(puddle(&[0, 1]).pull, 0.0);
+        assert_eq!(puddle(&[2]).pull, 0.0);
+        assert_eq!(puddle(&[2]).flat_vib, Some((SPLASH_VIB, SPLASH_HZ)));
+        assert_eq!(puddle(&[]).flat_vib, None);
+    }
+
+    #[test]
+    fn water_drags_with_its_depth() {
+        let at = |m: f32| weather(|t| t.wheels[1].as_mut().unwrap().water_m = m).pull;
+        assert_eq!(at(0.02), 0.0);
+        assert!((at(0.15) - SPLASH_PULL / 2.0).abs() < 1e-6);
+        assert!((at(2.0) - SPLASH_PULL).abs() < 1e-6);
+    }
+
+    #[test]
+    fn weather_feel_0_leaves_dry_behaviour() {
+        let mut t = test_state(80.0, 5.0);
+        let s = Settings { weather_feel: 0, ..Settings::default() };
+        let dry = effects(&t, 0, &s);
+        t.wetness = 1.0;
+        t.wheels[0].as_mut().unwrap().puddle = true;
+        t.wheels[1].as_mut().unwrap().water_m = 1.0;
+        assert_eq!(effects(&t, 0, &s), dry);
+    }
+
+    #[test]
+    fn a_torn_off_front_wheel_pulls_hard_to_its_side_and_a_rear_one_only_shakes() {
+        let front = weather(|t| t.wheels[0].as_mut().unwrap().gone = true);
+        assert!((front.pull + GONE_PULL).abs() < 1e-6);
+        assert_eq!(front.flat_vib, Some((GONE_VIB, GONE_HZ)));
+        let rear = weather(|t| t.wheels[3].as_mut().unwrap().gone = true);
+        assert_eq!(rear.pull, 0.0);
+        assert_eq!(rear.flat_vib, Some((GONE_VIB, GONE_HZ)));
+    }
+
     fn wheel(load: f32, vlat: f32, vlong: f32) -> WheelRead {
         WheelRead {
+            water_m: 0.0,
+            puddle: false,
+            gone: false,
             on: true,
             load,
             vlat,

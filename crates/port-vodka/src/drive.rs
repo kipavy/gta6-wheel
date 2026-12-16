@@ -421,7 +421,7 @@ pub(crate) fn tyre_fake_line(o: &TyreOut, st: &TyreState, road: Option<f32>) -> 
     let periodic = |p: Option<(f32, f32)>| p.map_or("-".to_owned(), |(a, hz)| format!("{:.1}%@{hz:.1}Hz", a * 100.0));
     format!(
         "tyres: fake wheel (not applied): {:.0} km/h sat={:+.3} spring_kept={:.2} pull={:+.3} texture={} flat={} spin={} \
-         road={} alpha_f={} alpha_r={}{}",
+         road={} wet={:.2} water={} alpha_f={} alpha_r={}{}",
         st.speed_kmh(),
         o.sat,
         1.0 - (1.0 - wheel_core::tyre::SPRING_KEEP) * o.blend,
@@ -430,24 +430,43 @@ pub(crate) fn tyre_fake_line(o: &TyreOut, st: &TyreState, road: Option<f32>) -> 
         periodic(o.flat_vib),
         u8::from(o.spin),
         road.map_or("-".to_owned(), |t| format!("{t:+.3}")),
+        st.wetness,
+        water_text(st),
         st.alpha_f_deg.map_or("?".to_owned(), |a| format!("{a:+.1}")),
         st.alpha_r_deg.map_or("?".to_owned(), |a| format!("{a:+.1}")),
         if st.oversteer() { " (oversteer)" } else { "" }
     )
 }
 
+/// Which wheels run through water or are torn off, for the fake wheel's line ("-": none).
+fn water_text(st: &TyreState) -> String {
+    let mut out = Vec::new();
+    for (w, name) in st.wheels.iter().zip(wheel_core::tyre::NAMES) {
+        let Some(w) = w else { continue };
+        if w.gone {
+            out.push(format!("{name}:gone"));
+        } else if w.water_m > wheel_core::tyre::WATER_MIN_M {
+            out.push(format!("{name}:{:.1}m", w.water_m));
+        } else if w.splash() > 0.0 {
+            out.push(format!("{name}:puddle"));
+        }
+    }
+    if out.is_empty() { "-".to_owned() } else { out.join(",") }
+}
+
 /// When the fake wheel's tyre line is due: every [`TYRE_LOG_MS`], and at once when the surface, a flat or the spin
 /// changes.
 #[derive(Debug, Default)]
 pub(crate) struct TyreNews {
-    last: Option<(u64, (bool, [bool; 4], bool))>,
+    last: Option<(u64, (bool, [bool; 4], bool, [bool; 4]))>,
 }
 
 pub(crate) const TYRE_LOG_MS: u64 = 5000;
 
 impl TyreNews {
     pub(crate) fn due(&mut self, now_ms: u64, o: &TyreOut, st: &TyreState) -> bool {
-        let key = (o.texture.is_some(), st.flats(), o.spin);
+        let wet = st.wheels.map(|w| w.is_some_and(|w| w.gone || w.splash() > 0.0));
+        let key = (o.texture.is_some(), st.flats(), o.spin, wet);
         let due = match self.last {
             None => true,
             Some((at, k)) => k != key || now_ms.saturating_sub(at) >= TYRE_LOG_MS,

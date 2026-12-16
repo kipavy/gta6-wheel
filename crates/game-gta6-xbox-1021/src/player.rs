@@ -746,7 +746,14 @@ pub(crate) fn start(base: usize) {
             // their time for the runtime; nothing while paused (the walk reads the pause flags: NotInPlay) or while
             // the time scale reads 0.
             let (state, lines) = if IN_PLAY.load(Acquire) && !crate::slowmo::time_stopped() {
-                feel.poll(&mem, veh, handle, link.comp, link.sim, ms())
+                {
+                    let (mut st, lines) = feel.poll(&mem, veh, handle, link.comp, link.sim, ms());
+                    if let Some(st) = st.as_mut() {
+                        // How wet the roads are (the game's weather, 0..1).
+                        st.wetness = mem.f32(base as u64 + 0xab4_6228).filter(|w| (0.0..=1.0).contains(w)).unwrap_or(0.0);
+                    }
+                    (st, lines)
+                }
             } else {
                 (None, Vec::new())
             };
