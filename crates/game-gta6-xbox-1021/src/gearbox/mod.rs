@@ -2046,12 +2046,13 @@ unsafe extern "C" fn update_returned(_rax: u64, slot: *mut u64) {
 /// Waits (polling every 50 ms, up to 10 minutes) for the title image with the gearbox prologue, then hooks the
 /// gearbox update. Call from a background thread. On timeout or other bytes: logs, returns `Err`, changes nothing.
 /// With `steer_direct` (the ini at start) it also hooks the steering function ([`crate::steering`]; its own checks,
-/// its own log lines, independent of the gearbox hook's outcome).
+/// its own log lines, independent of the gearbox hook's outcome), and with `wheel_anim` the cabin wheel's call
+/// ([`crate::wheel_anim`], the same way).
 ///
 /// # Safety
 /// Patches the title's code: call once, from our own thread.
 #[cfg(windows)]
-pub unsafe fn install(steer_direct: bool) -> Result<(), String> {
+pub unsafe fn install(steer_direct: bool, wheel_anim: bool) -> Result<(), String> {
     use crate::image::{find, Found};
     let fail = |msg: String| {
         log::line(&msg);
@@ -2080,6 +2081,8 @@ pub unsafe fn install(steer_direct: bool) -> Result<(), String> {
     crate::player::start(base);
     // SAFETY: called once, from this install thread (the caller's promise).
     unsafe { crate::steering::install(base, steer_direct) };
+    // SAFETY: as above. With `wheel_anim` (the ini at start): the cabin wheel's call ([`crate::wheel_anim`]).
+    unsafe { crate::wheel_anim::install(base, wheel_anim) };
     let stub = match callhook::after_stub(update_returned) {
         Ok(stub) => stub,
         Err(e) => return fail(format!("gearbox not hooked: no return stub ({e})")),

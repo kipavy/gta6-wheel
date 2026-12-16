@@ -497,7 +497,7 @@ impl Research {
         let row = cmd_row(wheel_core::log::ms(), CMD.load(Relaxed), desired, steer);
         crate::autodrive_scan::csv_rows(std::slice::from_ref(&row));
         out.push(format!(
-            "research: steer={} desired={} {} lock*steer={} deg {} {} wheels(deg)=[{}] P+0xe4={} {vel} matrix={} km/h {}",
+            "research: steer={} desired={} {} lock*steer={} deg {} {} wheels(deg)=[{}] P+0xe4={} {vel} matrix={} km/h {} {}",
             opt(steer, 3),
             opt(desired, 3),
             cmd_text(CMD.load(Relaxed)),
@@ -507,7 +507,8 @@ impl Research {
             if wheels.is_empty() { "none steered".to_owned() } else { wheels.join(" ") },
             factor.map_or("?".to_owned(), |f| format!("{f:.3}")),
             opt(matrix_kmh, 1),
-            crate::tyres::research_feel_text()
+            crate::tyres::research_feel_text(),
+            crate::wheel_anim::research_text()
         ));
     }
 }

@@ -100,6 +100,20 @@ pub(crate) fn test_code_page(to: usize, bytes: &[u8]) -> usize {
     page as usize
 }
 
+/// gta6-wheel addition, tests only: as [`test_code_page`], with the bytes made by `make` from the page's address
+/// (for code with a `call rel32` out of the page).
+#[cfg(test)]
+pub(crate) fn test_code_page_at(to: usize, make: impl FnOnce(usize) -> Vec<u8>) -> usize {
+    let page = near(to).unwrap();
+    let bytes = make(page as usize);
+    // SAFETY: our fresh page.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), page, bytes.len()) };
+    let mut old = 0;
+    // SAFETY: our page.
+    unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
+    page as usize
+}
+
 /// Whether `code` (5 bytes at address `site`) is `call target`.
 pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
     code.len() >= 5
