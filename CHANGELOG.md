@@ -5,12 +5,20 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+## v0.5.1 — 2026-12-16
+
 **Français**
+- Corrigé : à l'arrêt, garder le frein enfoncé faisait faire un doigt d'honneur au personnage. Pour tenir la voiture,
+  la mod appuyait sur RB (le frein à main de GTA V) ; dans GTA VI le frein à main est A (X sur PlayStation) et RB, à
+  l'arrêt, est un geste. La mod appuie maintenant sur A.
 - Point mort aux palettes (mode séquentiel) : 1 ↔ N ↔ R. Palette « descendre » depuis la 1re = point mort (à toute
   vitesse), encore une fois à l'arrêt = marche arrière ; « monter » depuis R = point mort, puis la 1re. Depuis le point
   mort en roulant, « monter » prend le plus petit rapport que la vitesse permet.
 
 **English**
+- Fixed: holding the brake at a stop made the character flip the bird. To hold the car the mod pressed RB (GTA V's
+  handbrake); in GTA VI the handbrake is A (X on PlayStation) and RB in a stopped car is a gesture. The mod now presses
+  A.
 - Neutral on the paddles (sequential mode): 1 ↔ N ↔ R. Paddle down from 1st = neutral (at any speed), once more at a
   stop = reverse; up from R = neutral, then 1st. Up from neutral while rolling engages the lowest gear the speed
   allows.

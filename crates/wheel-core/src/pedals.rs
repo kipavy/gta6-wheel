@@ -13,7 +13,7 @@
 //!   rolling backward faster than that (a slope), the brake is the game's RT, which brakes a car rolling back
 //!   (ruling R11);
 //! - at a stop (measured trusted speed at or under [`HOLD_ENGAGE_KMH`], where the brake lets go, released over
-//!   [`HOLD_RELEASE_KMH`]), the brake pedal holds the car with the game's handbrake (pad RB) while the throttle is
+//!   [`HOLD_RELEASE_KMH`]), the brake pedal holds the car with the game's handbrake (pad A) while the throttle is
 //!   released (ruling R13, [`hold_with_handbrake`]): held, the brake pedal never leaves the car free to creep.
 //!
 //! The speed given is the one [`predicted_kmh`] expects a moment ahead, so the brake is let go just before the
@@ -188,7 +188,7 @@ pub const HOLD_RELEASE_KMH: f32 = 3.0;
 /// R13's state from one tick to the next.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HoldState {
-    /// The handbrake holds the car (pad RB; in a forward gear or neutral the drive is cut too, [`hold_cuts_drive`]).
+    /// The handbrake holds the car (pad A; in a forward gear or neutral the drive is cut too, [`hold_cuts_drive`]).
     pub held: bool,
     /// Not held yet, but the prediction read a stop under [`HOLD_RELEASE_KMH`] measured this tick: held if it
     /// still does next tick.
@@ -196,7 +196,7 @@ pub struct HoldState {
 }
 
 /// Ruling R13: with a manual gearbox (H-pattern or sequential, the pedals routed by gear), the brake pedal pressed
-/// while the car is stopped holds it with the game's handbrake (pad RB) instead of sending nothing, so it stays put
+/// while the car is stopped holds it with the game's handbrake (pad A) instead of sending nothing, so it stays put
 /// on a slope or at a light without the game's brake-to-reverse. Let go as soon as the brake is released or the
 /// throttle pressed.
 ///
