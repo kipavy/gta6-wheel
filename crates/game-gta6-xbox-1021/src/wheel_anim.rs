@@ -240,10 +240,75 @@ impl News {
 
 /// The seat poller, every poll: PLAYER_V published, the news logged. `autodrive`: the game drives.
 pub(crate) fn poll(news: &mut News, wheel_vehicle: u64, autodrive: bool, now: u64) -> Vec<String> {
+    PROBE_V.store(wheel_vehicle, Relaxed);
     let want = ANGLE_AT.load(SeqCst) != 0;
     let v = player_v(want, wheel_vehicle, autodrive);
     PLAYER_V.store(v, SeqCst);
     news.tick(v, APPLIED_V.load(Relaxed), f32::from_bits(LAST_SCALE.load(Relaxed)), now, &COUNTS)
+}
+
+/// Research probe (`research = 1` at start): the entry of `SetComponentRotation` by bone index (0x14528a840, every
+/// bone rotation of every entity goes through it, 0x14528a820 jumps into it). For the vehicle the player sits in
+/// ([`PROBE_V`]), each caller (return address) gets a slot: its bone index, axis, last angle and call count.
+const PROBE_FN: usize = 0x0528_a840;
+const PROBE_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+static PROBE_V: AtomicU64 = AtomicU64::new(0);
+static PROBE_ALL: AtomicU32 = AtomicU32::new(0);
+const SLOTS: usize = 12;
+static SLOT_RET: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+static SLOT_ARGS: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+static SLOT_ANGLE: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+static SLOT_N: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+
+/// The probe's routine: atomics only.
+///
+/// # Safety
+/// Called by the entry thunk of 0x14528a840 with its saved registers.
+#[cfg(windows)]
+unsafe extern "C" fn bone_rotation_entered(regs: *mut crate::gearbox::hook::Regs) {
+    PROBE_ALL.fetch_add(1, Relaxed);
+    let v = PROBE_V.load(Relaxed);
+    // SAFETY: the thunk's saved registers.
+    let r = unsafe { *regs };
+    if v == 0 || r.rcx != v {
+        return;
+    }
+    // SAFETY: the thunk's save slot for xmm3.
+    let angle = unsafe { crate::gearbox::hook::saved_xmm_f32(regs, 3) };
+    let args = ((r.rdx as u32 & 0xffff) << 8) | (r.r8 as u32 & 0xff);
+    for i in 0..SLOTS {
+        let cur = SLOT_RET[i].load(Relaxed);
+        let mine = cur == r.ret
+            || (cur == 0 && SLOT_RET[i].compare_exchange(0, r.ret, Relaxed, Relaxed).map_or_else(|c| c == r.ret, |_| true));
+        if mine {
+            SLOT_ARGS[i].store(args, Relaxed);
+            SLOT_ANGLE[i].store(angle.to_bits(), Relaxed);
+            SLOT_N[i].fetch_add(1, Relaxed);
+            return;
+        }
+    }
+}
+
+/// The probe's part of the research line: `bones: all=N [ret+rva idx/axis angle×n …]`.
+fn probe_text() -> String {
+    let base = BASE.load(Relaxed);
+    let mut s = format!("bones: all={}", PROBE_ALL.swap(0, Relaxed));
+    for i in 0..SLOTS {
+        let ret = SLOT_RET[i].load(Relaxed);
+        if ret == 0 {
+            break;
+        }
+        let a = SLOT_ARGS[i].load(Relaxed);
+        s.push_str(&format!(
+            " [{:#x} b{}/x{} {:+.1}d x{}]",
+            ret.wrapping_sub(base),
+            a >> 8,
+            a & 0xff,
+            f32::from_bits(SLOT_ANGLE[i].load(Relaxed)).to_degrees(),
+            SLOT_N[i].swap(0, Relaxed)
+        ));
+    }
+    s
 }
 
 /// For the research line: `cabin: calls=12 v=0x… last=0x… site=driver game=+12.3 set=-145.0 scale=90 deg` (the
@@ -255,13 +320,14 @@ pub(crate) fn research_text() -> String {
         n => SITES.get(n as usize - 1).map_or("?", |s| s.name),
     };
     format!(
-        "cabin: calls={} v={:#x} last={:#x} site={site} game={:+.1} set={:+.1} scale={:.0} deg",
+        "cabin: calls={} v={:#x} last={:#x} site={site} game={:+.1} set={:+.1} scale={:.0} deg {}",
         CALLS.swap(0, Relaxed),
         PLAYER_V.load(Relaxed),
         LAST_RCX.load(Relaxed),
         d(&LAST_GAME),
         d(&LAST_SET),
-        d(&LAST_SCALE)
+        d(&LAST_SCALE),
+        probe_text()
     )
 }
 
@@ -322,6 +388,16 @@ pub(crate) unsafe fn install(base: usize, wheel_anim: bool) {
         return;
     }
     BASE.store(base as u64, Relaxed);
+    if crate::research::on() {
+        let mut found = [0u8; 8];
+        if crate::image::read_into(base + PROBE_FN, &mut found) && found == PROBE_PROLOGUE {
+            // SAFETY: the image's code, its prologue just checked (as the steering hook's, same bytes).
+            match unsafe { crate::gearbox::hook::hook_entry(base + PROBE_FN, &PROBE_PROLOGUE, bone_rotation_entered) } {
+                Ok(()) => log::line(format!("wheel anim: research probe on bone rotations at base+{PROBE_FN:#x}")),
+                Err(e) => log::line(format!("wheel anim: research probe not installed ({e})")),
+            }
+        }
+    }
     for s in &SITES {
         let mut found = vec![0u8; s.context.len()];
         if !crate::image::read_into(base + s.context_at, &mut found) || found != s.context {
