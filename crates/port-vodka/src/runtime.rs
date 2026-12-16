@@ -41,27 +41,67 @@ const TRUST_PAUSE_MS: u64 = 1000;
 /// A real wheel counts as read (for the impact poll) this long after its last good read.
 const WHEEL_READ_HOLD: Duration = Duration::from_secs(2);
 
-/// The game window, looked for at most once a second while missing.
+/// The game window, looked for at most once a second while missing. Found without its `larp` class (the largest
+/// plain window of the process stands in), it is looked for again every second: a `larp` window, or a larger one
+/// once the game's own window replaces a loading one, takes over.
 struct GameWindow {
     hwnd: Option<HWND>,
+    how: Option<window::Found>,
     next_search: Instant,
+    since: Instant,
+    /// The process's windows were logged while none was found (once).
+    told_none: bool,
 }
 
+/// After this long without a game window, the process's windows are logged once.
+const WINDOW_NONE_LOG: Duration = Duration::from_secs(10);
+
 impl GameWindow {
+    fn new() -> GameWindow {
+        let now = Instant::now();
+        GameWindow { hwnd: None, how: None, next_search: now, since: now, told_none: false }
+    }
+
     fn get(&mut self) -> Option<HWND> {
         if let Some(h) = self.hwnd {
-            if window::exists(h) {
+            if !window::exists(h) {
+                self.hwnd = None;
+                self.how = None;
+                log::line("game window gone");
+            } else if self.how == Some(window::Found::Class) {
                 return Some(h);
             }
-            self.hwnd = None;
-            log::line("game window gone");
         }
         let now = Instant::now();
-        if now >= self.next_search {
-            self.next_search = now + WINDOW_SEARCH;
-            self.hwnd = window::game_window();
-            if let Some(h) = self.hwnd {
-                log::line(format!("game window found ({:#x})", h as usize));
+        if now < self.next_search {
+            return self.hwnd;
+        }
+        self.next_search = now + WINDOW_SEARCH;
+        let all = window::candidates();
+        let list = || all.iter().map(window::Candidate::describe).collect::<Vec<_>>().join("; ");
+        match window::pick(&all) {
+            Some((h, how)) if self.hwnd.map(|o| o as usize) != Some(h) => {
+                self.hwnd = Some(h as HWND);
+                self.how = Some(how);
+                match how {
+                    window::Found::Class => log::line(format!("game window found ({h:#x})")),
+                    window::Found::Largest => log::line(format!(
+                        "game window found ({h:#x}): no `larp` window, the largest visible one of the game stands \
+                         in; this process's windows: [{}]",
+                        list()
+                    )),
+                }
+            }
+            Some((_, how)) => self.how = Some(how),
+            None => {
+                if self.hwnd.is_none() && !self.told_none && now.duration_since(self.since) >= WINDOW_NONE_LOG {
+                    self.told_none = true;
+                    log::line(format!(
+                        "game window: none found after {} s; this process's windows: [{}]",
+                        WINDOW_NONE_LOG.as_secs(),
+                        list()
+                    ));
+                }
             }
         }
         self.hwnd
@@ -305,7 +345,7 @@ pub fn run(dir: &Path) {
     let mut shifter = Shifter::new(s.default_mode);
     let mut wheel = Wheel::new();
     let mut fake = FakeWheel::new();
-    let mut win = GameWindow { hwnd: None, next_search: Instant::now() };
+    let mut win = GameWindow::new();
     let mut was_focused = false;
     let mut was_in_car = false;
     let mut was_seat = None;
