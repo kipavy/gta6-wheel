@@ -1,7 +1,8 @@
 // Manual-6 (https://github.com/jackonick/Manual-6) `src/manual_gearbox/hook.rs`, upstream commit
 // b81bb192aa336523c74605e4d77ef92b6b6534c8, by its authors, GPL-3.0-or-later (derived from VIctory's
-// `callhook.rs`). Copied verbatim, with two gta6-wheel additions (marked below): `set_saved_xmm_f32` (the
-// direct-steering hook writes a float argument) and the test-only `test_code_page`.
+// `callhook.rs`). Copied verbatim, with gta6-wheel additions (marked below): `set_saved_xmm_f32` (the
+// direct-steering hook writes a float argument), `filter_call_f32` (the cabin wheel's hands filter a float result)
+// and the test-only `test_code_page` / `test_code_page_at`.
 //
 // This program is free software: you can redistribute it and/or modify it under the terms of the GNU
 // General Public License as published by the Free Software Foundation, either version 3 of the License,
@@ -239,6 +240,42 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     unsafe { write_code(site, &call) }
 }
 
+/// gta6-wheel addition: what [`filter_call_f32`] runs on the call's result: `(ebp as the caller had it, xmm0) ->
+/// the new xmm0`.
+pub type FilterF32 = unsafe extern "C" fn(u32, f32) -> f32;
+
+/// gta6-wheel addition: the stub of [`filter_call_f32`]. Position independent.
+fn filter_stub(target: usize, filter: usize) -> Vec<u8> {
+    let mut c = vec![0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8]; // sub rsp,0x28; mov rax, target
+    c.extend((target as u64).to_le_bytes());
+    c.extend([0xFF, 0xD0]); // call rax
+    c.extend([0x89, 0xE9, 0x0F, 0x28, 0xC8, 0x48, 0xB8]); // mov ecx, ebp; movaps xmm1, xmm0; mov rax, filter
+    c.extend((filter as u64).to_le_bytes());
+    c.extend([0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3]); // call rax; add rsp,0x28; ret
+    c
+}
+
+/// gta6-wheel addition: redirects the `call target` at `site` to a stub that calls `target` with the same register
+/// arguments (no stack arguments: the call's own shadow space only), then returns `filter(ebp, xmm0)` in xmm0. For a
+/// call whose float result the caller uses, with `ebp` holding something that tells callers apart. Every volatile
+/// register but xmm0 is left as a call leaves it (undefined). Refuses (and changes nothing) unless the 5 bytes there
+/// are that call.
+///
+/// # Safety
+/// `site` is mapped title code that no thread runs yet; `target` takes no stack argument and returns in xmm0.
+pub unsafe fn filter_call_f32(site: usize, target: usize, filter: FilterF32) -> Result<()> {
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    if !is_call_to(found, site, target) {
+        bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
+    }
+    let stub = place(site, &filter_stub(target, filter as usize))?;
+    let mut call = vec![0xE8];
+    call.extend(rel32(site + 5, stub)?);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(site, &call) }
+}
+
 /// Turns the function entry at `entry`, whose first bytes must be
 /// `prologue` (whole instructions, position independent, at least 5
 /// bytes), into a jump to a thunk that runs `before`, then the prologue,
@@ -424,6 +461,36 @@ mod tests {
         // SAFETY: called by the thunk with its saved registers.
         let got = unsafe { [0, 1, 2, 3].map(|n| saved_xmm_f32(regs, n)) };
         FLOATS.lock().unwrap().push(got);
+    }
+
+    extern "C" fn steering_of(x: u64) -> f32 {
+        x as f32 * 0.25
+    }
+
+    unsafe extern "C" fn doubled_for_7(id: u32, v: f32) -> f32 {
+        if id == 7 { v * 2.0 } else { v }
+    }
+
+    #[test]
+    fn a_result_filter_sees_ebp_and_replaces_xmm0() {
+        let target = steering_of as *const () as usize;
+        // push rbp; mov ebp, ecx; sub rsp,0x20; mov rcx, rdx; call target; add rsp,0x20; pop rbp; ret
+        // (f(id, x): the result of target(x), filtered with id in ebp)
+        let page = test_code_page_at(target, |page| {
+            let mut c = vec![0x55, 0x89, 0xCD, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xD1, 0xE8, 0, 0, 0, 0];
+            let rel = (target as i64 - (page as i64 + 15)) as i32;
+            c[11..15].copy_from_slice(&rel.to_le_bytes());
+            c.extend([0x48, 0x83, 0xC4, 0x20, 0x5D, 0xC3]);
+            c
+        });
+        let f: extern "C" fn(u32, u64) -> f32 = unsafe { std::mem::transmute(page) };
+        assert_eq!(f(7, 2), 0.5, "not hooked yet");
+        // SAFETY: our page, not running.
+        assert!(unsafe { filter_call_f32(page + 9, target, doubled_for_7) }.is_err(), "not the call's address");
+        // SAFETY: our page, not running.
+        unsafe { filter_call_f32(page + 10, target, doubled_for_7) }.unwrap();
+        assert_eq!(f(7, 2), 1.0, "filtered with ebp = 7");
+        assert_eq!(f(8, 2), 0.5, "another ebp: as it was");
     }
 
     #[test]
