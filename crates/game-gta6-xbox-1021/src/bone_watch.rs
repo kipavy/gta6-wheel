@@ -90,7 +90,7 @@ pub(crate) fn tick() {
                 // SAFETY: the handler only touches atomics and the faulting context's debug status.
                 unsafe { windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(handler)) };
                 let n = set_all(true);
-                st.note = format!("armed on {n} threads");
+                st.note = format!("armed on {n}");
             }
             st.armed_at = Some(Instant::now());
         }
@@ -98,7 +98,7 @@ pub(crate) fn tick() {
             #[cfg(windows)]
             {
                 let n = set_all(false);
-                st.note = format!("disarmed on {n} threads");
+                st.note = format!("{} / disarmed on {n}", st.note);
             }
             DONE.store(true, Relaxed);
         }
@@ -133,7 +133,7 @@ pub(crate) fn text() -> String {
 }
 
 #[cfg(windows)]
-fn set_all(on: bool) -> usize {
+fn set_all(on: bool) -> String {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::Debug::{GetThreadContext, SetThreadContext, CONTEXT};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -152,24 +152,35 @@ fn set_all(on: bool) -> usize {
     // SAFETY: plain queries of this process and thread.
     let (pid, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
     let mut n = 0;
+    let mut st = [0u32; 4];
+    let mut err = 0u32;
     // SAFETY: Toolhelp and thread-context calls on this process's own threads, each suspended while its context
     // is changed; handles closed.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return 0;
+            return format!("no snapshot (error {})", windows_sys::Win32::Foundation::GetLastError());
         }
         let mut te: THREADENTRY32 = std::mem::zeroed();
         te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
         let mut ok = Thread32First(snap, &mut te) != 0;
         while ok {
             if te.th32OwnerProcessID == pid && te.th32ThreadID != me {
+                st[0] += 1;
                 let h = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, 0, te.th32ThreadID);
+                if h.is_null() {
+                    err = windows_sys::Win32::Foundation::GetLastError();
+                }
                 if !h.is_null() {
+                    st[1] += 1;
                     if SuspendThread(h) != u32::MAX {
+                        st[2] += 1;
                         let mut c: CONTEXT = std::mem::zeroed();
                         c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-                        if GetThreadContext(h, &mut c) != 0 {
+                        if GetThreadContext(h, &mut c) == 0 {
+                            err = windows_sys::Win32::Foundation::GetLastError();
+                        } else {
+                            st[3] += 1;
                             c.Dr7 &= !MASK;
                             if on {
                                 c.Dr0 = a[0];
@@ -179,6 +190,8 @@ fn set_all(on: bool) -> usize {
                             c.Dr6 = 0;
                             if SetThreadContext(h, &c) != 0 {
                                 n += 1;
+                            } else {
+                                err = windows_sys::Win32::Foundation::GetLastError();
                             }
                         }
                         ResumeThread(h);
@@ -190,7 +203,7 @@ fn set_all(on: bool) -> usize {
         }
         CloseHandle(snap);
     }
-    n
+    format!("{n} threads (seen {} opened {} suspended {} read {} error {err})", st[0], st[1], st[2], st[3])
 }
 
 /// Is `q` a return address in the image: preceded by a call?
