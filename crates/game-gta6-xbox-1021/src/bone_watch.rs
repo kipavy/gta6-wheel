@@ -297,9 +297,10 @@ static FROZEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static FROZEN_SET: AtomicBool = AtomicBool::new(false);
 static PATCHED: AtomicU32 = AtomicU32::new(0);
 
-thread_local! {
-    static COPY_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+/// Our copies' sources: a ring of leaked buffers (no thread-local storage: the DLL may be mapped without it).
+const BUF_LEN: usize = (1 << 20) + 128;
+static BUFS: [std::sync::atomic::AtomicPtr<u8>; 4] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; 4];
+static BUF_NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// Installs the copy experiment (start, research only).
 #[cfg(windows)]
@@ -338,20 +339,22 @@ unsafe extern "C" fn copy_called(regs: *mut crate::gearbox::hook::Regs) {
         FROZEN[1].store(u64::from_le_bytes(live[8..].try_into().unwrap_or_default()), Relaxed);
         FROZEN_SET.store(true, Relaxed);
     }
-    COPY_BUF.with(|b| {
-        let Ok(mut b) = b.try_borrow_mut() else { return };
-        // The game's copy may use aligned loads: our data starts at the source's alignment (mod 64).
-        b.resize(len as usize + 128, 0);
-        let k = ((src as usize).wrapping_sub(b.as_ptr() as usize)) & 63;
-        let data = &mut b[k..k + len as usize];
-        if !crate::image::read_into(src as usize, data) {
-            return;
-        }
-        data[off..off + 8].copy_from_slice(&FROZEN[0].load(Relaxed).to_le_bytes());
-        data[off + 8..off + 16].copy_from_slice(&FROZEN[1].load(Relaxed).to_le_bytes());
-        // SAFETY: the thunk restores rdx from here: the copy is made from our buffer, alive until this thread's
-        // next copy.
-        unsafe { (*regs).rdx = data.as_ptr() as u64 };
-        PATCHED.fetch_add(1, Relaxed);
-    });
+    let slot = (BUF_NEXT.fetch_add(1, Relaxed) % 4) as usize;
+    let mut p = BUFS[slot].load(Relaxed);
+    if p.is_null() {
+        p = Box::leak(vec![0u8; BUF_LEN].into_boxed_slice()).as_mut_ptr();
+        BUFS[slot].store(p, Relaxed);
+    }
+    // The game's copy may use aligned loads: our data starts at the source's alignment (mod 64).
+    let k = ((src as usize).wrapping_sub(p as usize)) & 63;
+    // SAFETY: our leaked buffer of BUF_LEN bytes; k < 64 and len < 1 MiB.
+    let data = unsafe { std::slice::from_raw_parts_mut(p.add(k), len as usize) };
+    if !crate::image::read_into(src as usize, data) {
+        return;
+    }
+    data[off..off + 8].copy_from_slice(&FROZEN[0].load(Relaxed).to_le_bytes());
+    data[off + 8..off + 16].copy_from_slice(&FROZEN[1].load(Relaxed).to_le_bytes());
+    // SAFETY: the thunk restores rdx from here: the copy is made from our buffer (reused four copies later).
+    unsafe { (*regs).rdx = data.as_ptr() as u64 };
+    PATCHED.fetch_add(1, Relaxed);
 }
