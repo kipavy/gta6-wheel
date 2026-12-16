@@ -8,6 +8,17 @@
 //! Axes: X = steering from the pad's LX (full deflection = full physical range, i.e. +-`wheel_range_deg`/2,
 //! after a small stick dead zone), Y = gas from RT, Rz = brake from LT, Slider0 = clutch (LB held = 1.0).
 //!
+//! Keyboard driving (no pad needed; only while driving a car, like the digits):
+//!
+//! | key | axis                                                                  |
+//! |-----|-----------------------------------------------------------------------|
+//! | `U` | gas full (Y = 65535; the max of it and RT)                            |
+//! | `N` | brake full (Rz = 65535; the max of it and LT)                         |
+//! | `Y` | steer left, 40% of full deflection (wins over the stick)              |
+//! | `O` | steer right, 40% of full deflection (`Y` and `O` together: the stick) |
+//!
+//! A held driving key counts as input read ([`FakeWheel::pad_read`]) even with no pad on the slot.
+//!
 //! Internal button numbers (1-based, bit n-1 of `RawWheel::buttons`):
 //!
 //! | n     | source                        | mapped to                    |
@@ -55,6 +66,13 @@ const VK_PRIOR: i32 = 0x21;
 const VK_NEXT: i32 = 0x22;
 /// `VK_NUMPAD0`; numpad n is `VK_NUMPAD0 + n`.
 const VK_NUMPAD0: i32 = 0x60;
+/// Keyboard driving (in the car): gas, brake, steer left, steer right.
+const VK_GAS: i32 = b'U' as i32;
+const VK_BRAKE: i32 = b'N' as i32;
+const VK_LEFT: i32 = b'Y' as i32;
+const VK_RIGHT: i32 = b'O' as i32;
+/// The steering keys' deflection (fraction of full, on [`steer_axis`]'s scale).
+const KEY_STEER: f32 = 0.4;
 
 const XI_UP: u16 = 0x0001;
 const XI_DOWN: u16 = 0x0002;
@@ -124,6 +142,11 @@ fn steer_axis(lx: i16) -> i32 {
     } else {
         x.signum() * (x.abs() - STICK_DEADZONE) / (32767.0 - STICK_DEADZONE)
     };
+    deflection_axis(s)
+}
+
+/// A deflection in -1..=1 (full left..full right) as the X axis.
+fn deflection_axis(s: f32) -> i32 {
     (32767.5 + s * 32767.5).round().clamp(0.0, 65535.0) as i32
 }
 
@@ -166,6 +189,8 @@ pub struct FakeWheel {
     real: PadOut,
     /// The last read had a pad: the XInput state read OK on the slot, or the SDL path's real pad given.
     pad_read: bool,
+    /// The last compose had a driving key (`U`, `N`, `Y`, `O`) held in the car.
+    keys_drove: bool,
 }
 
 impl FakeWheel {
@@ -213,12 +238,14 @@ impl FakeWheel {
             .map(|st| PadOut { buttons: st.buttons, lt: st.lt, rt: st.rt, lx: st.lx, ly: st.ly, rx: st.rx, ry: st.ry })
             .unwrap_or_default();
         let raw = self.read_pad(pad, focused, mode_key);
-        self.pad_read = state.is_some();
+        // Keyboard driving is the player's input too, pad or not.
+        self.pad_read = state.is_some() || self.keys_drove;
         raw
     }
 
-    /// Whether the last [`read`](Self::read) found a pad on the slot (or [`read_pad`](Self::read_pad) was given one):
-    /// with no pad the wheel reads centred, which is not the player's input.
+    /// Whether the last [`read`](Self::read) found a pad on the slot or a driving key held in the car (or
+    /// [`read_pad`](Self::read_pad) was given one): with neither the wheel reads centred, which is not the player's
+    /// input.
     pub fn pad_read(&self) -> bool {
         self.pad_read
     }
@@ -265,8 +292,20 @@ impl FakeWheel {
             }
         }
         let clutch = if pad.buttons & XI_LB != 0 { 65535 } else { 0 };
+        // Keyboard driving, in the car only: full gas / brake (max with the triggers), steering keys over the stick.
+        let drive_key = |vk: i32| self.in_car && key_down(vk);
+        let (gas_key, brake_key, left, right) =
+            (drive_key(VK_GAS), drive_key(VK_BRAKE), drive_key(VK_LEFT), drive_key(VK_RIGHT));
+        self.keys_drove = gas_key || brake_key || left || right;
+        let gas = if gas_key { 65535 } else { i32::from(pad.rt) * 257 };
+        let brake = if brake_key { 65535 } else { i32::from(pad.lt) * 257 };
+        let steer = match (left, right) {
+            (true, false) => deflection_axis(-KEY_STEER),
+            (false, true) => deflection_axis(KEY_STEER),
+            _ => steer_axis(pad.lx),
+        };
         RawWheel {
-            axes: [steer_axis(pad.lx), i32::from(pad.rt) * 257, 0, 0, 0, i32::from(pad.lt) * 257, clutch, 0],
+            axes: [steer, gas, 0, 0, 0, brake, clutch, 0],
             buttons,
             pov: pov(pad.buttons),
         }
@@ -420,6 +459,39 @@ mod tests {
         assert!(out.clutch_disengaged);
         let p = to_pad(&input, &s, true, out.consumed, None);
         assert_eq!((p.lx, p.rt, p.buttons), (32767, 255, XI_A));
+    }
+
+    #[test]
+    fn keyboard_drives_in_the_car() {
+        let mut f = FakeWheel::new();
+        let none = PadOut::default();
+        let held = |keys: &'static [u8]| move |vk: i32| keys.iter().any(|&k| vk == i32::from(k));
+        // On foot: ignored.
+        let raw = f.compose(none, INSERT, &held(b"UNYO"));
+        assert_eq!((raw.axes[0], raw.axes[1], raw.axes[5]), (32768, 0, 0));
+        assert!(!f.keys_drove);
+        f.set_in_car(true);
+        // Gas and brake full.
+        let raw = f.compose(none, INSERT, &held(b"U"));
+        assert_eq!((raw.axes[1], raw.axes[5]), (65535, 0));
+        assert!(f.keys_drove);
+        let raw = f.compose(PadOut { rt: 100, ..none }, INSERT, &held(b"N"));
+        assert_eq!((raw.axes[1], raw.axes[5]), (100 * 257, 65535), "brake key, RT kept");
+        let raw = f.compose(PadOut { lt: 50, ..none }, INSERT, &|_| false);
+        assert_eq!((raw.axes[1], raw.axes[5]), (0, 50 * 257));
+        assert!(!f.keys_drove);
+        // Steering: 40% of full deflection, the key over the stick.
+        let left = f.compose(PadOut { lx: 32767, ..none }, INSERT, &held(b"Y")).axes[0];
+        let right = f.compose(PadOut { lx: -32768, ..none }, INSERT, &held(b"O")).axes[0];
+        assert_eq!((left, right), (deflection_axis(-0.4), deflection_axis(0.4)));
+        assert!((left - 19661).abs() <= 1 && (right - 45874).abs() <= 1, "{left} {right}");
+        // Both or neither: the stick.
+        assert_eq!(f.compose(PadOut { lx: 32767, ..none }, INSERT, &held(b"YO")).axes[0], 65535);
+        assert_eq!(f.compose(PadOut { lx: -32768, ..none }, INSERT, &|_| false).axes[0], 0);
+        // Through the shaping: 40% steer, full gas.
+        let s = settings(&Settings::default());
+        let input = to_input(&f.compose(none, INSERT, &held(b"UO")), &s);
+        assert!((input.steer - 0.4).abs() < 1e-3 && input.gas > 0.999, "{input:?}");
     }
 
     #[test]
