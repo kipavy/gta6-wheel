@@ -338,11 +338,18 @@ impl Tyres {
             *self = Tyres { veh, handle, ..Tyres::default() };
         }
         if veh == 0 || !linked {
+            crate::road::publish(0, &[]);
             return Out::default();
         }
         match drivetrain_of(m, base, veh, handle) {
-            Ok(d) => self.poll(m, d.comp, d.sim, now, speed, file_open()),
+            Ok(d) => {
+                let out = self.poll(m, d.comp, d.sim, now, speed, file_open());
+                // The road sampler's target: this vehicle and the wheel pointers just read (research only).
+                crate::road::publish(veh, &self.wheels);
+                out
+            }
             Err(miss) => {
+                crate::road::publish(0, &[]);
                 let mut out = Out::default();
                 self.tell(&mut out, "drivetrain", format!("no drivetrain ({})", miss.reason()));
                 out
@@ -826,12 +833,14 @@ pub(crate) fn drop_marks() {
 
 /// A step marker (`mark_key`, or View + Up held on a pad): `mark: <n>` in the main log at once, and in the tyre log
 /// at the seat poller's next poll (no file work here), n = 1, 2, 3… Only with `research = 1`; from the runtime
-/// thread.
+/// thread. The road sampler writes it too (`# mark <n>`, one atomic here).
 pub fn research_mark() {
     if !crate::research::on() {
         return;
     }
-    wheel_core::log::line(mark_line(next_mark(&MARKS)));
+    let n = next_mark(&MARKS);
+    crate::road::mark(n);
+    wheel_core::log::line(mark_line(n));
 }
 
 #[cfg(test)]
