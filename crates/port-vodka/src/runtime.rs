@@ -674,6 +674,8 @@ pub fn run(dir: &Path) {
         }));
         // The cabin wheel (`wheel_anim = 1`, hook installed): the wheel's whole angle, every tick (dropped by the hook
         // after 100 ms; None: the game's own animation at once).
+        // Its whole range too: the hands' animation is given the half of it as the wheel's max angle.
+        game::set_wheel_range(s.wheel_range_deg);
         game::set_wheel_angle(drive::cabin_wheel_deg(
             user.wheel_anim && game::wheel_anim_installed(),
             in_car,
