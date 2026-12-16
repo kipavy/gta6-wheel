@@ -102,3 +102,34 @@ So the cabin wheel's angle is `Steering × scale`: it follows the pad steering (
 - Bone 0x7f is the rim seen in the cabin (first-person view), and the sign (left = left).
 - The scale per model (`*(V+0x20)+0x218`), and how the game's own angle compares (logged next to ours).
 - The driver's hands: the arms are animated separately; at angles past the game's own range they may leave the rim.
+
+## In game, 2026-12-16 (runs 1 to 5, Buffalo 2007, fake wheel, first person)
+
+- Runs 1-2: the calls at 0x143d00c4e (vehicle, bone 0x7f) and 0x143d6cad3 (driver, 0x143d6c9d0) never run for
+  the player's car (thunk counter 0, patches checked in the process memory). They stay hooked (other models may
+  use them) but are not the visible wheel.
+- Run 3, research probe on the entry of 0x14528a840 (every bone rotation; `research = 1` only): the player's car
+  has one caller, returning to 0x143d00ca5, about 30 calls a second: the call at **0x143d00ca0**, bone
+  `steeringwheel` 0x80, axis 4, angle `[rsi+0x46c]`, a mailbox (FLT_MAX when empty, emptied after the call).
+- Runs 4-5: that call redirected. The game's own angle is **right positive** there (-103 deg holding left, +103 holding
+  right, steering 0.76). With the mod: ±180 deg at 40 % of a 900-degree wheel, ±90 deg with `wheel_range_deg = 450`;
+  screenshots show the rim turning the right way, the game's sign matches the mod's in every call.
+
+### Who fills the mailbox, and the hands
+
+Float writers of `+0x46c` in `.text`: 0x141188xxx/0x1411bdxxx (init), 0x141ddff0f, 0x141888884, 0x1452f90a6,
+0x14548bc48, 0x1457c8359. The driving one is **0x14548bc48**, in the driver's animation update:
+
+```
+0x14548bbcc  mov ecx,[rdi+0x9c] ; mov dl,[rdi+0xfa] ; call 0x140bbe510   ; xmm0 = the steering for the anim
+0x14548bbe5  mov edx,0x39d4b9c3 ; [rsp+0x34] = xmm0 ; call 0x14017c310   ; anim network float parameter (hands)
+0x14548bc00  xmm1 = [rsi+0x34] * [0x146159bd4] - [0x145fc6ed8]
+0x14548bc1a  xmm6 = xmm0 * [0x146159b38] * xmm1 ; [rsi+0x38] = xmm6    ; the wheel angle
+0x14548bc48  [veh_obj+0x46c] = xmm6                                    ; the mailbox read at 0x143d00c6b
+```
+
+So the hands follow the animation parameter 0x39d4b9c3 (the game's steering), and the wheel is that steering times a
+constant: about 135 deg at full steering for this car (103 / 0.763). The hands' clips cover that range only. At
+±180 deg the hands are no longer seen on the rim (screenshot vY). Next: set the parameter from the real wheel's
+angle (angle / the car's own full-steering angle, capped at ±1), so the hands sit exactly on the rim up to the
+clip's end.
