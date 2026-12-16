@@ -108,54 +108,54 @@ pub(crate) const SITES: [Site; 3] = [
         scaled: false,
     },
 ];
-/// The hands: the driver's animation update (0x14548b890) reads the vehicle's Steering (`call 0x144fe3410` at
-/// 0x14548b92c, `ebp` = the vehicle's `[V+0x9c]`), keeps it at `[task+0x30]` and eases the hands' phase toward
-/// `0.5 - 0.5 × Steering / factor`; the wheel angle it posts is `max_deg × (2 × phase - 1)` (the anim float 0x39d4b9c3
-/// is `max_deg`, 135 for the Buffalo). That call's result is filtered ([`crate::gearbox::hook::filter_call_f32`]): for
-/// the player's vehicle the hands get the Steering that puts them on the rim the mod turns ([`hands_param`]).
-const HANDS_CALL: usize = 0x0548_b92c;
-const HANDS_TARGET: usize = 0x04fe_3410;
-const HANDS_AT: usize = 0x0548_b903;
-const HANDS_CONTEXT: [u8; 0x2e] = [
-    0x8b, 0xaa, 0x9c, 0x00, 0x00, 0x00, // mov ebp, [rdx+0x9c]
-    0x48, 0x89, 0xce, // mov rsi, rcx
-    0x48, 0x89, 0xd7, // mov rdi, rdx
-    0x89, 0xe9, // mov ecx, ebp
-    0xe8, 0x6a, 0x7e, 0xa2, 0xff, // call 0x144eb3780
-    0x48, 0x85, 0xc0, // test rax, rax
-    0x0f, 0x84, 0xb7, 0x03, 0x00, 0x00, // jz
-    0x89, 0xe9, // mov ecx, ebp
-    0x49, 0x89, 0xc6, // mov r14, rax
-    0xe8, 0xe7, 0x73, 0xa3, 0xff, // call 0x144ec2d10
-    0x48, 0x89, 0xc1, // mov rcx, rax
-    0xe8, 0xdf, 0x7a, 0xb5, 0xff, // call 0x144fe3410 (GetSteering)
+/// The hands: the driver's animation update (0x14548b890) reads the steering for the animation
+/// (`call 0x140bbe510` with `ecx = [V+0x9c]`, at 0x14548bbdb), then sets the anim network float 0x39d4b9c3 from it
+/// (`call 0x14017c310`, the value at `[r8]`, at 0x14548bbfb), then posts the wheel angle (the mailbox). The first call
+/// marks the thread when it is the player's vehicle; the second, on that thread, gets the hands' parameter from the
+/// real wheel's angle (see [`hands_param`]).
+const HANDS_ID_CALL: usize = 0x0548_bbdb;
+const HANDS_ID_TARGET: usize = 0x00bb_e510;
+const HANDS_ID_AT: usize = 0x0548_bbcc;
+const HANDS_ID_CONTEXT: [u8; 0x14] = [
+    0x8b, 0x8f, 0x9c, 0x00, 0x00, 0x00, // mov ecx, [rdi+0x9c]
+    0x8a, 0x97, 0xfa, 0x00, 0x00, 0x00, // mov dl, [rdi+0xfa]
+    0x41, 0x89, 0xe8, // mov r8d, ebp
+    0xe8, 0x30, 0x29, 0x73, 0xfb, // call 0x140bbe510
 ];
+const HANDS_PARAM_CALL: usize = 0x0548_bbfb;
+const HANDS_PARAM_TARGET: usize = 0x0017_c310;
+const HANDS_PARAM_AT: usize = 0x0548_bbe0;
+const HANDS_PARAM_CONTEXT: [u8; 0x20] = [
+    0x4c, 0x8d, 0x44, 0x24, 0x34, // lea r8, [rsp+0x34]
+    0xba, 0xc3, 0xb9, 0xd4, 0x39, // mov edx, 0x39d4b9c3
+    0x4c, 0x89, 0xe1, // mov rcx, r12
+    0x66, 0x41, 0xb9, 0x02, 0x00, // mov r9w, 2
+    0xc5, 0xf8, 0x28, 0xf0, // vmovaps xmm6, xmm0
+    0xc4, 0xc1, 0x7a, 0x11, 0x00, // vmovss [r8], xmm0
+    0xe8, 0x10, 0x07, 0xcf, 0xfa, // call 0x14017c310
+];
+const HANDS_PARAM: u32 = 0x39d4_b9c3;
 /// The player's vehicle's `[V+0x9c]` (low 32 bits) with bit 32 set; 0: none.
 static PLAYER_ID: AtomicU64 = AtomicU64::new(0);
-/// Learned: the game's wheel angle (rad, the mailbox's sign) per unit of the hands' Steering (f32 bits; 0: not yet).
+/// The thread whose animation update is the player's right now (0: none).
+static HANDS_TID: AtomicU32 = AtomicU32::new(0);
+/// Learned: the game's wheel angle (rad, the mailbox's sign) per unit of the hands' parameter (f32 bits; 0: not yet).
 static HANDS_K: AtomicU32 = AtomicU32::new(0);
-/// The game's own Steering last seen for the player, the one the hands got, and the one before it (f32 bits).
+/// The game's own hands' parameter last seen for the player, and the one set (f32 bits).
 static HANDS_P0: AtomicU32 = AtomicU32::new(0);
 static HANDS_SET: AtomicU32 = AtomicU32::new(0);
-static HANDS_PREV: AtomicU32 = AtomicU32::new(0);
-/// The hands loop over this much rim (rad, each way at most): past it they take the rim again further on (the rim
-/// is round: a grip at 10 and 2 looks the same half a turn on).
-const HANDS_HALF: f32 = std::f32::consts::FRAC_PI_2;
 
-/// The hands' Steering for the wheel angle set in the cabin (`set`, rad, the mailbox's sign), with `k` the game's
-/// wheel angle per unit of Steering: the angle is looped into ±min(|k|, [`HANDS_HALF`]) (the hands follow the rim
-/// exactly up to there, then take it again half a turn on), then divided by `k`. None (the game's own) while `k` is
-/// unknown or odd.
+/// The hands' parameter for the wheel angle set in the cabin (`set`, rad, the mailbox's sign), with `k` the game's
+/// wheel angle per unit of parameter: `set / k`, capped at ±1 (the clips end there: beyond, the hands stay at the
+/// end of their range while the rim turns on). None (the game's own) while `k` is unknown or odd.
 pub(crate) fn hands_param(set: f32, k: f32) -> Option<f32> {
     if !k.is_finite() || k.abs() < 0.2 || k.abs() > SCALE_MAX || !set.is_finite() {
         return None;
     }
-    let half = k.abs().min(HANDS_HALF);
-    let looped = set - 2.0 * half * (set / (2.0 * half)).round();
-    Some((looped / k).clamp(-1.0, 1.0))
+    Some((set / k).clamp(-1.0, 1.0))
 }
-/// What `k` is learned from: the game's wheel angle `g` (rad) for the Steering `p0` its hands got, when `p0` is clear
-/// of 0.
+
+/// What `k` is learned from: the game's wheel angle `g` (rad) for its own parameter `p0`, when `p0` is clear of 0.
 pub(crate) fn learn_k(g: f32, p0: f32) -> Option<f32> {
     if !g.is_finite() || !p0.is_finite() || p0.abs() < 0.15 {
         return None;
@@ -164,27 +164,57 @@ pub(crate) fn learn_k(g: f32, p0: f32) -> Option<f32> {
     (k.abs() >= 0.2 && k.abs() <= SCALE_MAX).then_some(k)
 }
 
-/// The filter on the hands' Steering read (see [`HANDS_CALL`]): `id` is the vehicle's `[V+0x9c]` (ebp), `s` the
-/// game's Steering. Atomics only.
+#[cfg(windows)]
+fn thread_id() -> u32 {
+    // SAFETY: no arguments, no state.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+/// Before `call 0x140bbe510` (ecx = the vehicle's `[V+0x9c]`): marks this thread when it is the player's vehicle.
 ///
 /// # Safety
-/// Called by the filter stub on a game thread.
+/// Called by the call-site thunk with its saved registers.
 #[cfg(windows)]
-unsafe extern "C" fn hands_steering(id: u32, s: f32) -> f32 {
+unsafe extern "C" fn hands_id_called(regs: *mut crate::gearbox::hook::Regs) {
+    // SAFETY: the thunk's saved registers.
+    let id = unsafe { (*regs).rcx } as u32;
     let player = PLAYER_ID.load(Relaxed);
-    if player == 0 || player as u32 != id {
-        return s;
+    let tid = thread_id();
+    if player != 0 && player as u32 == id {
+        HANDS_TID.store(tid, Relaxed);
+    } else if HANDS_TID.load(Relaxed) == tid {
+        HANDS_TID.store(0, Relaxed);
     }
-    HANDS_P0.store(s.to_bits(), Relaxed);
+}
+
+/// Before `call 0x14017c310` (the anim network float, `rdx` its name, `[r8]` its value): on the marked thread, the
+/// hands' parameter follows the real wheel.
+///
+/// # Safety
+/// Called by the call-site thunk with its saved registers; `r8` points at the caller's f32 (`lea r8,[rsp+0x34]`).
+#[cfg(windows)]
+unsafe extern "C" fn hands_param_called(regs: *mut crate::gearbox::hook::Regs) {
+    // SAFETY: the thunk's saved registers.
+    let (name, at) = unsafe { ((*regs).rdx as u32, (*regs).r8) };
+    let tid = thread_id();
+    if name != HANDS_PARAM || HANDS_TID.load(Relaxed) != tid {
+        return;
+    }
+    HANDS_TID.store(0, Relaxed);
+    // SAFETY: the caller's stack slot, just written (`vmovss [r8], xmm0`).
+    let p0 = unsafe { (at as *const f32).read_unaligned() };
+    HANDS_P0.store(p0.to_bits(), Relaxed);
     let v = PLAYER_V.load(Relaxed);
     let when = ANGLE_AT.load(Acquire);
     let angle = f32::from_bits(ANGLE.load(Relaxed));
-    let used = decide(v, v, crate::player::ms(), when, angle, 1.0, SITES[2].sign)
-        .and_then(|set| hands_param(set, f32::from_bits(HANDS_K.load(Relaxed))))
-        .unwrap_or(s);
-    HANDS_PREV.store(HANDS_SET.swap(used.to_bits(), Relaxed), Relaxed);
-    used
+    let mailbox = &SITES[2];
+    let Some(set) = decide(v, v, crate::player::ms(), when, angle, 1.0, mailbox.sign) else { return };
+    let Some(p) = hands_param(set, f32::from_bits(HANDS_K.load(Relaxed))) else { return };
+    // SAFETY: as above; the game reads it back through r8 in the call.
+    unsafe { (at as *mut f32).write_unaligned(p) };
+    HANDS_SET.store(p.to_bits(), Relaxed);
 }
+
 /// The image base the sites were hooked in (the routine tells them apart by their return address).
 static BASE: AtomicU64 = AtomicU64::new(0);
 /// Every call through a thunk (any vehicle), and the last `rcx` seen: for the research line.
@@ -483,14 +513,9 @@ unsafe extern "C" fn rotation_called(regs: *mut crate::gearbox::hook::Regs) {
     let game = unsafe { crate::gearbox::hook::saved_xmm_f32(regs, 3) };
     LAST_GAME.store(game.to_bits(), Relaxed);
     if !SITES[site].scaled {
-        // The mailbox holds the game's own angle for the Steering its hands got: k = angle / Steering, learned while
-        // that Steering holds still (the hands' phase eases toward it).
-        let used = f32::from_bits(HANDS_SET.load(Relaxed));
-        let before = f32::from_bits(HANDS_PREV.load(Relaxed));
-        if (used - before).abs() < 0.01 {
-            if let Some(k) = learn_k(game, used) {
-                HANDS_K.store(k.to_bits(), Relaxed);
-            }
+        // The mailbox holds the game's own angle for the hands' parameter it just set: k = angle / parameter.
+        if let Some(k) = learn_k(game, f32::from_bits(HANDS_P0.load(Relaxed))) {
+            HANDS_K.store(k.to_bits(), Relaxed);
         }
     }
     LAST_SCALE.store(scale.to_bits(), Relaxed);
@@ -553,18 +578,27 @@ pub(crate) unsafe fn install(base: usize, wheel_anim: bool) {
             Err(e) => log::line(format!("wheel anim: {} call unavailable (not hooked: {e})", s.name)),
         }
     }
-    let mut found = [0u8; HANDS_CONTEXT.len()];
-    if !crate::image::read_into(base + HANDS_AT, &mut found) || found != HANDS_CONTEXT {
-        log::line(format!(
-            "wheel anim: hands unavailable (the code at base+{HANDS_AT:#x} is not the expected driver animation: \
-             another build?); the hands keep the game's animation"
-        ));
-        return;
-    }
-    // SAFETY: the image's code, the call just checked (`filter_call_f32` checks it again); GetSteering takes rcx only.
-    match unsafe { crate::gearbox::hook::filter_call_f32(base + HANDS_CALL, base + HANDS_TARGET, hands_steering) } {
-        Ok(()) => log::line(format!("wheel anim: hands hooked at base+{HANDS_CALL:#x}")),
-        Err(e) => log::line(format!("wheel anim: hands unavailable (not hooked: {e})")),
+    let hands: [(&str, usize, usize, usize, &[u8], crate::gearbox::hook::Before); 2] = [
+        ("vehicle id", HANDS_ID_CALL, HANDS_ID_TARGET, HANDS_ID_AT, &HANDS_ID_CONTEXT, hands_id_called),
+        ("parameter", HANDS_PARAM_CALL, HANDS_PARAM_TARGET, HANDS_PARAM_AT, &HANDS_PARAM_CONTEXT, hands_param_called),
+    ];
+    for (name, call, target, at, context, before) in hands {
+        let mut found = vec![0u8; context.len()];
+        if !crate::image::read_into(base + at, &mut found) || found != context {
+            log::line(format!(
+                "wheel anim: hands ({name} call) unavailable (the code at base+{at:#x} is not the expected driver \
+                 animation: another build?); the hands keep the game's animation"
+            ));
+            return;
+        }
+        // SAFETY: the image's code, the call just checked (`redirect_call` checks it again).
+        match unsafe { crate::gearbox::hook::redirect_call(base + call, base + target, before) } {
+            Ok(()) => log::line(format!("wheel anim: hands ({name} call) hooked at base+{call:#x}")),
+            Err(e) => {
+                log::line(format!("wheel anim: hands ({name} call) unavailable (not hooked: {e})"));
+                return;
+            }
+        }
     }
 }
 
@@ -637,18 +671,13 @@ mod tests {
     }
 
     #[test]
-    fn the_hands_follow_the_rim_and_take_it_again_every_half_turn() {
+    fn the_hands_follow_the_rim_up_to_the_end_of_their_clips() {
         let k = (-135f32).to_radians(); // Buffalo: -103 deg at steering 0.763, left positive
         let p = |deg: f32| hands_param(deg.to_radians(), k).unwrap();
-        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
-        assert!(near(p(-80.0), 80.0 / 135.0), "80 deg left: the hands exactly there, left positive");
-        assert!(near(p(67.5), -0.5));
-        assert!(near(p(-100.0), -80.0 / 135.0), "100 left: the grip again half a turn on (80 right of it)");
-        assert!(near(p(-180.0), 0.0), "half a turn: the hands as at the centre");
-        assert!(near(p(450.0), 90.0 / 135.0), "450 right = 90 left of 2.5 turns: on the rim");
-        let small = (-60f32).to_radians(); // a car whose clips end before 90 deg
-        assert!(near(hands_param(50f32.to_radians(), small).unwrap(), -50.0 / 60.0));
-        assert!(near(hands_param(70f32.to_radians(), small).unwrap(), 50.0 / 60.0), "looped at 60");
+        assert!((p(-90.0) - 0.6667).abs() < 1e-3, "90 deg left: two thirds of the clip, left positive");
+        assert!((p(67.5) + 0.5).abs() < 1e-3);
+        assert_eq!(p(-180.0), 1.0, "past the clip: its end");
+        assert_eq!(p(450.0), -1.0);
         assert_eq!(hands_param(1.0, 0.0), None, "k not learned yet");
         assert_eq!(hands_param(1.0, f32::NAN), None);
         assert_eq!(hands_param(f32::NAN, k), None);
@@ -661,10 +690,13 @@ mod tests {
     #[test]
     fn the_hands_calls_are_the_ones_checked() {
         use crate::gearbox::hook::is_call_to;
-        let c = &HANDS_CONTEXT;
-        assert!(is_call_to(&c[c.len() - 5..], HANDS_CALL, HANDS_TARGET), "the call to GetSteering");
-        assert_eq!(HANDS_AT + c.len(), HANDS_CALL + 5);
-        assert_eq!(&c[..6], &[0x8b, 0xaa, 0x9c, 0, 0, 0], "ebp = the vehicle's [V+0x9c], what the filter is given");
+        let c = &HANDS_ID_CONTEXT;
+        assert!(is_call_to(&c[c.len() - 5..], HANDS_ID_CALL, HANDS_ID_TARGET));
+        assert_eq!(HANDS_ID_AT + c.len(), HANDS_ID_CALL + 5);
+        let c = &HANDS_PARAM_CONTEXT;
+        assert!(is_call_to(&c[c.len() - 5..], HANDS_PARAM_CALL, HANDS_PARAM_TARGET));
+        assert_eq!(HANDS_PARAM_AT + c.len(), HANDS_PARAM_CALL + 5);
+        assert_eq!(u32::from_le_bytes(c[6..10].try_into().unwrap()), HANDS_PARAM, "mov edx, the parameter's name");
     }
 
     #[test]
