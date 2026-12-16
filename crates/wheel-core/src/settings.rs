@@ -127,6 +127,8 @@ pub struct Settings {
     /// Road feel (0..2, 1 = 100%): bumps and kerbs from the game's suspension, and the per-surface grain (issue #1);
     /// 0 = exactly as before.
     pub road_feel: f32,
+    /// Rain, puddles and water through the wheel, 0..100.
+    pub weather_feel: u32,
     pub probe: bool,
     pub probe_env: bool,
     pub fake_wheel: bool,
@@ -207,6 +209,7 @@ fn builtin() -> Settings {
         surface_feel: 50,
         damage_feel: 60,
         road_feel: 1.0,
+        weather_feel: 60,
         probe: false,
         probe_env: false,
         fake_wheel: false,
@@ -426,6 +429,10 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "surface_feel" => s.surface_feel = parse_pct(v)?,
         "damage_feel" => s.damage_feel = parse_pct(v)?,
         "road_feel" => s.road_feel = parse_f32(v, ROAD_FEEL.0, ROAD_FEEL.1)?,
+        "weather_feel" => {
+            let p = parse_f32(v, 0.0, PCT_MAX as f32)?;
+            s.weather_feel = p.round() as u32;
+        }
         "probe" => s.probe = parse_bool(v)?,
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
@@ -600,6 +607,8 @@ damage_feel = 60
 # grain on asphalt and a grain per surface off the road (its strength from surface_feel). Nothing when stopped.
 # 0 = exactly as before (the off-road texture only).
 road_feel = 1
+# weather_feel 0..100: a lighter wheel on a wet road, a tug and a shake through puddles and water (0 = off).
+weather_feel = 60
 
 [debug]
 probe = 0
@@ -1134,6 +1143,13 @@ mod tests {
         let (s, w) = Settings::parse("stall = 0");
         assert!(!s.stall && w.is_empty(), "{w:?}");
         assert!(Settings::DEFAULT_INI.contains("\nstall = 1\n"), "documented in the default ini");
+    }
+
+    #[test]
+    fn weather_feel_parses_default_60() {
+        assert_eq!(Settings::default().weather_feel, 60);
+        assert_eq!(Settings::parse("weather_feel = 0").0.weather_feel, 0);
+        assert!(Settings::DEFAULT_INI.contains("\nweather_feel = 60\n"), "documented in the default ini");
     }
 
     #[test]

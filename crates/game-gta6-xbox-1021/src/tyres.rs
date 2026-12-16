@@ -534,6 +534,22 @@ const W_BURST_MARK: u64 = 0x12cc;
 pub(crate) const BURST_MARK_BAND: (f32, f32) = (0.5, 3.0);
 /// A wheel is flat after this many consecutive polls with the integrity under 0.5 and the burst mark in its band.
 pub(crate) const FLAT_POLLS: u8 = 3;
+/// In W (research-weather-water-detach.md): depth of open water at the wheel (f32, m) and the surface type's hash
+/// (u32; a rain puddle's below).
+const W_WATER: u64 = 0x13d8;
+const W_SURFACE: u64 = 0x139c;
+const SURFACE_PUDDLE: u32 = 0x600d_74fe;
+/// In W: the wheel's breakable part (i16, -1: none). W+0x1190 bit 9 is set once that part is gone, bit 31 once the
+/// wheel is missing.
+const W_PART: u64 = 0x11ae;
+const PART_GONE_BIT: u64 = 1 << 9;
+const MISSING_BIT: u64 = 1 << 31;
+
+/// A wheel reads torn off.
+pub(crate) fn reads_gone(flags: u64, part: Option<u16>) -> bool {
+    flags & MISSING_BIT != 0 || (flags & PART_GONE_BIT != 0 && part.is_some_and(|p| p != 0xffff))
+}
+
 /// W+0x1190 bits 2 (rears) and 3 (fronts): the game's burnout state.
 pub(crate) const BURNOUT_BITS: u64 = 0xc;
 /// In S: the wheel count (i32), when O is not known (an electric car's link).
@@ -558,6 +574,9 @@ pub(crate) fn read_wheel(m: &Mem, w: u64, y: u64, i: u64) -> Option<WheelRead> {
         material: m.u16(w + W_MATERIAL).unwrap_or(0),
         omega: finite(m.f32(w + W_OMEGA)).unwrap_or(0.0),
         radius: finite(m.f32(w + W_RADIUS)).unwrap_or(0.0),
+        water_m: finite(m.f32(w + W_WATER)).filter(|d| (0.0..100.0).contains(d)).unwrap_or(0.0),
+        puddle: m.u32(w + W_SURFACE) == Some(SURFACE_PUDDLE),
+        gone: m.u64(w + W_F1190).is_some_and(|f| reads_gone(f, m.u16(w + W_PART))),
     })
 }
 
@@ -574,6 +593,10 @@ pub(crate) struct Feel {
     /// Per wheel: read not flat at least once on this vehicle (a flat after it is a burst; before it, "already").
     seen_intact: [bool; WHEELS],
     burst: [bool; WHEELS],
+    /// Per wheel: consecutive polls that read it torn off, read whole at least once, and told.
+    gone_polls: [u8; WHEELS],
+    seen_whole: [bool; WHEELS],
+    torn: [bool; WHEELS],
     /// The wheel pointers this poll read (FL, FR, RL, RR; 0: none), for the road feel's fast reads.
     ptrs: [u64; WHEELS],
     /// The wheel count this poll read (0: none).
@@ -627,6 +650,18 @@ impl Feel {
                 }
                 if self.flat_polls[i] < FLAT_POLLS {
                     r.integrity = r.integrity.max(1.0);
+                }
+                // Torn off only as a change: whole once on this vehicle, then gone for FLAT_POLLS polls.
+                if r.gone && self.seen_whole[i] {
+                    self.gone_polls[i] = self.gone_polls[i].saturating_add(1).min(FLAT_POLLS);
+                } else {
+                    self.gone_polls[i] = 0;
+                    self.seen_whole[i] |= !r.gone;
+                }
+                r.gone = self.gone_polls[i] >= FLAT_POLLS;
+                if r.gone && !self.torn[i] {
+                    self.torn[i] = true;
+                    lines.push(format!("tyre: {} torn off", NAMES[i]));
                 }
             }
         }
@@ -1326,6 +1361,15 @@ mod tests {
         f.put(W[1] + W_BURST_MARK, &mark.to_le_bytes());
         f.put(S + SIM_Y + Y_ON, &[1, 1]);
         f
+    }
+
+    #[test]
+    fn a_wheel_reads_torn_off_from_the_missing_bit_or_a_gone_part() {
+        assert!(!reads_gone(0x401, Some(27)));
+        assert!(reads_gone(0x601, Some(27)));
+        assert!(!reads_gone(0x601, Some(0xffff)), "no breakable part: bit 9 says nothing");
+        assert!(!reads_gone(0x601, None));
+        assert!(reads_gone(1 << 31, None));
     }
 
     #[test]
