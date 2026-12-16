@@ -6,7 +6,7 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 > **Status: in development (December 2026).** Confirmed in game with a pad (fake-wheel mode): gear changes and the
 > clutch (test pilot 8/8), holding at a stop, per-vehicle steering lock and mass, the SDL and XInput input paths,
 > impact detection and the game's slow motion, direct 1:1 steering, auto-drive detection and passenger impacts. Not yet
-> confirmed: force feedback on a real wheel. v0.4.0 (in-game menu, tyre and surface feel, flat tyres, road feel from the suspension) is published as a pre-release; v0.4.1 finds the game window when it is not named `larp` (no wheel input and no menu before, seen on VODKA 0.7.1); v0.5.0 turns the steering wheel drawn in the cabin with yours, degree for degree (the driver's arms still twist past about 135°). Version française plus bas.
+> confirmed: force feedback on a real wheel. v0.4.0 (in-game menu, tyre and surface feel, flat tyres, road feel from the suspension) is published as a pre-release; v0.4.1 finds the game window when it is not named `larp` (no wheel input and no menu before, seen on VODKA 0.7.1); v0.5.0 turns the steering wheel drawn in the cabin with yours, degree for degree (the driver's arms still twist past about 135°); v0.5.1 holds at a stop with the handbrake (A) instead of a gesture (RB) and adds neutral to the paddles. Version française plus bas.
 
 > **No game files.** You need your own copy of GTA VI (Xbox Series build 1.0.2.1). Story mode only, never online.
 
@@ -35,7 +35,8 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 - Drives the **game's own gearbox**: its shift timing, torque cut, rev limiter and engine braking.
 - **Three modes**, switched with a wheel button combo:
   - **H-shifter + clutch** (default): lever position = gear (R, 1–6); lever in neutral = neutral.
-  - **Sequential**: paddles up/down; down from 1st at a near standstill is reverse, up from reverse is 1st.
+  - **Sequential**: paddles up/down, with neutral between 1st and reverse (1 ↔ N ↔ R): down from 1st is neutral,
+    down from neutral at a near standstill is reverse; up from neutral is the lowest gear the speed allows.
   - **Automatic**: stock gearbox; a paddle press switches to sequential, like real cars.
 - Clutch pedal past an adjustable point frees the engine. Optional "clutch required": no clutch, no gear.
 - Over-revving downshifts are refused (neutral + a jolt in the wheel). Mission gear limits are respected. Only your
@@ -171,7 +172,7 @@ GPL-3.0-or-later.
 Mod volant pour GTA VI (mode histoire) sur VODKA, **en développement**. Confirmés en jeu à la manette (mode faux volant) : les vitesses et
 l'embrayage (pilote d'essai 8/8), le maintien à l'arrêt, le braquage et la masse de chaque véhicule, les entrées SDL et
 XInput, la détection des chocs, les ralentis du jeu, la direction 1:1, la conduite automatique et les chocs en passager. Reste à
-confirmer : le retour de force sur un vrai volant. La v0.4.0 (menu en jeu, ressenti des pneus et du sol, crevaisons, ressenti de la route d'après la suspension) est publiée en pré-version ; la v0.4.1 trouve la fenêtre du jeu quand elle ne s'appelle pas `larp` (avant : ni volant ni menu, vu sous VODKA 0.7.1) ; la v0.5.0 fait tourner le volant affiché dans l'habitacle avec le vôtre, degré pour degré (les bras du conducteur se tordent encore au-delà d'environ 135°).
+confirmer : le retour de force sur un vrai volant. La v0.4.0 (menu en jeu, ressenti des pneus et du sol, crevaisons, ressenti de la route d'après la suspension) est publiée en pré-version ; la v0.4.1 trouve la fenêtre du jeu quand elle ne s'appelle pas `larp` (avant : ni volant ni menu, vu sous VODKA 0.7.1) ; la v0.5.0 fait tourner le volant affiché dans l'habitacle avec le vôtre, degré pour degré (les bras du conducteur se tordent encore au-delà d'environ 135°) ; la v0.5.1 tient la voiture à l'arrêt avec le frein à main (A) au lieu d'un geste (RB) et ajoute le point mort aux palettes.
 
 - Un seul fichier à copier dans `VODKA\mods`, compatible avec les mises à jour de VODKA.
 - Pour les volants à retour de force (réglé pour le PXN V99 ; Fanatec, Logitech, Thrustmaster… devraient marcher).
