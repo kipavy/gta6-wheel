@@ -122,7 +122,7 @@ mod imp {
             crate::image::read_into(at as usize, &mut b).then_some(b)
         };
         let m = Mem(&read);
-        let Some(d) = crate::player::drivetrain_of(&m, base, vehicle, handle) else { return 0 };
+        let Ok(d) = crate::player::drivetrain_of(&m, base, vehicle, handle) else { return 0 };
         m.u64(d.sim + 0x28)
             .filter(|&c| ptr_ok(c) && m.u64(c + 8).is_some_and(|v| v & !0xf == vehicle))
             .unwrap_or(0)
