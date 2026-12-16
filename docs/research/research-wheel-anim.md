@@ -133,3 +133,19 @@ constant: about 135 deg at full steering for this car (103 / 0.763). The hands' 
 ±180 deg the hands are no longer seen on the rim (screenshot vY). Next: set the parameter from the real wheel's
 angle (angle / the car's own full-steering angle, capped at ±1), so the hands sit exactly on the rim up to the
 clip's end.
+## The hands (2026-12-16, runs 6 to 14)
+
+- The anim float `0x39d4b9c3` set at `0x14548bbfb` is the wheel's **max angle** from a per-model table (`0x140bbe510`,
+  default `[0x14615a1a8]` = 360, Buffalo and Bus 135), not the steering. Giving it the real wheel's half range (450)
+  and the hands `-rim/half` as steering: no re-grip animation, the hands stay on the rim (reverted).
+- The hands are IK-attached to the rim. Putting the game's rim back at `0x14548bbdb` (driver animation, before the
+  vehicle update) changes nothing: `SetComponentRotation` (`0x14528a840`) only **queues** the rotation
+  (`0x144e2a370`, command `bone<<16 | 0x200`); it is applied later.
+- Skeleton: `skel = 0x144e258a0(V)`, `arr = [skel]`, `n = [skel+0x1d8]` (bone count, 370 / 355), the slot map at
+  `arr + n*0x60 + 0x30` (word per bone), local transforms at `arr + slot*0x30 + 0x30`, object transforms at
+  `arr + n*0x30 + slot*0x30 + 0x30` (as `vtable+0xd8` → `0x144ec0a70` reads them).
+- Hardware data breakpoint (`bone_watch.rs`, research only; 201 threads armed, no crash), 6 s holding the wheel:
+  357 hits. Per frame, only a bulk copy reads the rim's **local** transform (memcpy `0x145f40570` called at
+  `0x144f875e7`, a frame block marked `0xf00d`). The writes (`0x144da591b…0x144da59d8`, from `0x1448ab43b`) happen
+  only while the angle changes. The object transform is barely read (`0x144f18104` gather, a few times): the hands'
+  IK and the renderer read the per-frame copy, not this skeleton.
