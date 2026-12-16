@@ -435,6 +435,7 @@ pub(crate) unsafe fn install(base: usize, wheel_anim: bool) {
         let mut found = [0u8; 8];
         if crate::image::read_into(base + PROBE_FN, &mut found) && found == PROBE_PROLOGUE {
             // SAFETY: the image's code, its prologue just checked (as the steering hook's, same bytes).
+            crate::bone_watch::install(base);
             match unsafe { crate::gearbox::hook::hook_entry(base + PROBE_FN, &PROBE_PROLOGUE, bone_rotation_entered) } {
                 Ok(()) => log::line(format!("wheel anim: research probe on bone rotations at base+{PROBE_FN:#x}")),
                 Err(e) => log::line(format!("wheel anim: research probe not installed ({e})")),

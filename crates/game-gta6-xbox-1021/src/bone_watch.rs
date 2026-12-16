@@ -110,7 +110,7 @@ pub(crate) fn tick() {
 pub(crate) fn text() -> String {
     let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = format!(
-        "watch: bone={} skel={:#x} arr={:#x} i={:#x} w={:#x} at={:#x}/{:#x} {} hits={}",
+        "watch: bone={} skel={:#x} arr={:#x} i={:#x} w={:#x} at={:#x}/{:#x} {} copies={} hits={}",
         BONE.load(Relaxed) as i32,
         SEEN[0].load(Relaxed),
         SEEN[1].load(Relaxed),
@@ -119,6 +119,7 @@ pub(crate) fn text() -> String {
         ADDR[0].load(Relaxed),
         ADDR[1].load(Relaxed),
         st.note,
+        PATCHED.swap(0, Relaxed),
         HITS.load(Relaxed)
     );
     for i in 0..SLOTS {
@@ -273,4 +274,81 @@ unsafe extern "system" fn handler(info: *mut windows_sys::Win32::System::Diagnos
         }
         -1 // EXCEPTION_CONTINUE_EXECUTION
     }
+}
+
+/// Experiment (research only): the per-frame copy of the skeleton's local transforms (memcpy `0x145f40570` called at
+/// `0x144f875e2`, `rcx` the frame block, `rdx` the skeleton's array, `r8` its size). When it copies the player's
+/// skeleton, the copy gets the rim's local transform frozen at its first value (the wheel centred), while the live
+/// skeleton keeps turning with the wheel: on screen, a centred rim means the renderer draws the copy, and where the
+/// hands go tells which one their IK reads.
+const COPY_AT: usize = 0x04f8_75cd;
+const COPY_CALL: usize = 0x04f8_75e2;
+const COPY_TARGET: usize = 0x05f4_0570;
+const COPY_CONTEXT: [u8; 0x1a] = [
+    0x4c, 0x8b, 0x65, 0x00, // mov r12, [rbp]
+    0x48, 0x8d, 0x55, 0x10, // lea rdx, [rbp+0x10]
+    0x4c, 0x89, 0xf9, // mov rcx, r15
+    0x49, 0xc1, 0xec, 0x10, // shr r12, 0x10
+    0x4d, 0x21, 0xf4, // and r12, r14
+    0x4d, 0x89, 0xe0, // mov r8, r12
+    0xe8, 0x89, 0x8f, 0xfb, 0x00, // call 0x145f40570
+];
+static FROZEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static FROZEN_SET: AtomicBool = AtomicBool::new(false);
+static PATCHED: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    static COPY_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Installs the copy experiment (start, research only).
+#[cfg(windows)]
+pub(crate) fn install(base: usize) {
+    let mut found = [0u8; COPY_CONTEXT.len()];
+    if !crate::image::read_into(base + COPY_AT, &mut found) || found != COPY_CONTEXT {
+        wheel_core::log::line(format!("bone watch: skeleton copy not found at base+{COPY_AT:#x}"));
+        return;
+    }
+    // SAFETY: the image's code, the call just checked (`redirect_call` checks it again).
+    match unsafe { crate::gearbox::hook::redirect_call(base + COPY_CALL, base + COPY_TARGET, copy_called) } {
+        Ok(()) => wheel_core::log::line(format!("bone watch: skeleton copy hooked at base+{COPY_CALL:#x}")),
+        Err(e) => wheel_core::log::line(format!("bone watch: skeleton copy not hooked ({e})")),
+    }
+}
+
+/// Before the skeleton copy: for the player's skeleton, the copy is made from a buffer of ours with the rim frozen.
+///
+/// # Safety
+/// Called by the call-site thunk with its saved registers.
+#[cfg(windows)]
+unsafe extern "C" fn copy_called(regs: *mut crate::gearbox::hook::Regs) {
+    let a = ADDR[1].load(Relaxed);
+    // SAFETY: the thunk's saved registers.
+    let (src, len) = unsafe { ((*regs).rdx, (*regs).r8) };
+    if a == 0 || len < 16 || len > 1 << 20 || a < src || a + 16 > src + len {
+        return;
+    }
+    let off = (a - src) as usize;
+    let mut live = [0u8; 16];
+    if !crate::image::read_into(a as usize, &mut live) {
+        return;
+    }
+    if !FROZEN_SET.load(Relaxed) {
+        FROZEN[0].store(u64::from_le_bytes(live[..8].try_into().unwrap_or_default()), Relaxed);
+        FROZEN[1].store(u64::from_le_bytes(live[8..].try_into().unwrap_or_default()), Relaxed);
+        FROZEN_SET.store(true, Relaxed);
+    }
+    COPY_BUF.with(|b| {
+        let Ok(mut b) = b.try_borrow_mut() else { return };
+        b.resize(len as usize, 0);
+        if !crate::image::read_into(src as usize, &mut b) {
+            return;
+        }
+        b[off..off + 8].copy_from_slice(&FROZEN[0].load(Relaxed).to_le_bytes());
+        b[off + 8..off + 16].copy_from_slice(&FROZEN[1].load(Relaxed).to_le_bytes());
+        // SAFETY: the thunk restores rdx from here: the copy is made from our buffer, alive until this thread's
+        // next copy.
+        unsafe { (*regs).rdx = b.as_ptr() as u64 };
+        PATCHED.fetch_add(1, Relaxed);
+    });
 }
