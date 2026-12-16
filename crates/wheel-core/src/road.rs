@@ -20,20 +20,34 @@
 //!
 //! Torque sign: + pushes the rim right, as the tyre forces. A bump under the left front wheel pushes its contact patch
 //! back; the patch sits outboard of the steering axis (positive scrub radius), so the wheel's front swings out, to the
-//! left: the rim is yanked to the left (−). Under the right front: to the right (+).
+//! left: the rim is yanked to the left (−). Under the right front: to the right (+). Reversing, the bump pushes the
+//! patch the other way (against the travel, now forward): the torque turns round (`dir` in [`RoadFeel::tick`]).
+//!
+//! Calibrated on recorded drives (`road_fixture.csv`, replayed in the tests; runs 20-22, December 2026), at
+//! `road_feel = 1`, over 15 km/h: city asphalt (173/174/175/147) 0.45% of full force RMS, 99th percentile 1.7% (the
+//! only peaks over 2% are real single-wheel bumps); the two kerbs of run 20 (+5.5 cm under one front wheel) 5.5% and
+//! 7.0%; a field (grass, brush, dirt) 3.2% RMS; a baseball field's mown grass and infield 1.0% RMS.
+//!
+//! Sim gaps: the game updates the wheels about 40 times a second. No update for [`GAP_S`] (a hitch, a pause, a load)
+//! and the filters start over at the next one: a bump during the gap is lost, never turned into a spike. Not measured
+//! in the game's slow motion: if it keeps updating at about the same rate with smaller steps, nothing resets (the
+//! filters run on real time, so a slowed bump is a slower, softer kick); if it updated less often than every 0.15 s,
+//! every update would restart the filters and the bumps would simply be off until it ends.
 
 use crate::settings::Settings;
 use crate::tyre::{shaped_texture, WHEELS};
 
 /// The high-pass's corner (Hz): keeps the road (above about 2-3 Hz), drops the body's heave and roll.
 pub const HP_HZ: f32 = 2.5;
-/// The soft deadband on each wheel's high-passed compression (m): the sim's own jitter on smooth asphalt stays quiet.
-pub const DEADBAND_M: f32 = 0.0015;
+/// The soft deadband on each wheel's high-passed compression (m). Recorded asphalt reads 2-5 mm RMS after the
+/// high-pass on each wheel, independently left and right: a 1.5 mm deadband let it through as a 0.9% RMS buzz with
+/// 3% peaks (35 Hz, flipping sign); 5 mm keeps it at 0.45% RMS while a kerb (40-55 mm) loses little.
+pub const DEADBAND_M: f32 = 0.005;
 /// The soft limit's scale (m): a bump this large (after the deadband) gives tanh(1) = 76% of the maximum.
 pub const BUMP_SAT_M: f32 = 0.03;
-/// The bump torque's ceiling (share of the full force, `road_feel = 1`): a +4 cm kerb under one front wheel gives
-/// about 7% (the aligning torque is about 10% at the defaults, an impact 70%).
-pub const BUMP_MAX: f32 = 0.10;
+/// The bump torque's ceiling (share of the full force, `road_feel = 1`): a recorded +5.5 cm kerb under one front wheel
+/// gives 5.5-7% (the aligning torque is about 10% at the defaults, an impact 70%).
+pub const BUMP_MAX: f32 = 0.09;
 /// The thud's ceiling on the vibration channel (share of the full force, `road_feel = 1`).
 pub const THUD_MAX: f32 = 0.06;
 /// The rears' weight in the thud (they do not steer: no torque from them).
@@ -44,8 +58,11 @@ pub const REAR_GRAIN: f32 = 0.6;
 pub const FADE_KMH: (f32, f32) = (3.0, 20.0);
 /// The thud's pitch (Hz) when no grain sets one.
 pub const THUD_HZ: f32 = 12.0;
-/// No new sim update for this long (s): the filters start over and nothing is held (a stall, a pause).
+/// No new sim update for this long (s): the filters start over at the next one and nothing is held meanwhile (a stall,
+/// a hitch, a pause; see the module notes).
 pub const GAP_S: f32 = 0.15;
+/// After an impact kerb jolt the bump torque stays muted this long (s): a recorded kerb's kick is over by then.
+pub const KERB_MUTE_AFTER_S: f32 = 0.25;
 /// The time between two sim updates is taken as at least this (s).
 pub const MIN_DT_S: f32 = 0.004;
 /// A compression jump larger than this (m) between two updates is no road: that wheel's filter starts over.
@@ -219,6 +236,8 @@ pub struct RoadFeel {
     /// The bump torque and the thud of the last update (held until the next one).
     torque: f32,
     thud: f32,
+    /// The bump torque stays muted this long yet (s): an impact kerb jolt played this kerb ([`Self::mute_bumps`]).
+    mute_s: f32,
 }
 
 impl RoadFeel {
@@ -226,16 +245,44 @@ impl RoadFeel {
         *self = RoadFeel::default();
     }
 
+    /// An impact kerb jolt started (the impacts already kick the wheel for this kerb): no bump torque for `secs` (the
+    /// jolt's length and [`KERB_MUTE_AFTER_S`] after it), so the kerb is felt once. The thud and the grain stay
+    /// (the shakes are silenced only while the jolt plays, as before). Not a number or negative: nothing.
+    pub fn mute_bumps(&mut self, secs: f32) {
+        if secs.is_finite() {
+            self.mute_s = self.mute_s.max(secs.min(1.0));
+        }
+    }
+
+    /// The bump torque is muted ([`mute_bumps`](Self::mute_bumps)).
+    pub fn muted(&self) -> bool {
+        self.mute_s > 0.0
+    }
+
     /// One runtime tick, `dt_s` (real time) after the last: `read` the wheels now (`None`: unreadable, no vehicle),
     /// `kmh` the car's speed, `game_ms` the game's clock. None (and the state cleared) with `road_feel = 0` or nothing
     /// read: the caller keeps the tyre texture as before.
-    pub fn tick(&mut self, read: Option<&RoadRead>, dt_s: f32, kmh: f32, game_ms: u64, s: &Settings) -> Option<RoadOut> {
+    ///
+    /// `dir` the direction of travel: +1 forward, -1 reversing, 0 neither (creeping, unknown: no bump torque, the thud
+    /// and the grain stay). Reversing turns the bump torque round: the bump then pushes the contact patch forward
+    /// (against the travel), so the bumped wheel's front swings in, not out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick(
+        &mut self,
+        read: Option<&RoadRead>,
+        dt_s: f32,
+        kmh: f32,
+        dir: f32,
+        game_ms: u64,
+        s: &Settings,
+    ) -> Option<RoadOut> {
         let k = strength(s);
         let Some(read) = read.filter(|_| k > 0.0) else {
             self.reset();
             return None;
         };
         let dt = if dt_s.is_finite() { dt_s.clamp(0.0, 1.0) } else { 0.0 };
+        self.mute_s = (self.mute_s - dt).max(0.0);
         self.since_s = (self.since_s + dt).min(10.0);
         let mut raw = [None; WHEELS];
         for (r, w) in raw.iter_mut().zip(read.iter()) {
@@ -265,7 +312,8 @@ impl RoadFeel {
                 }
             }
             let scale = k * bump_fade(kmh);
-            self.torque = scale * bump_torque(y[0], y[1]);
+            let dir = if dir.is_finite() { dir.clamp(-1.0, 1.0) } else { 0.0 };
+            self.torque = dir * scale * bump_torque(y[0], y[1]);
             self.thud = scale * thud(y);
         } else if self.since_s > GAP_S {
             // No update for a while: nothing held.
@@ -278,7 +326,8 @@ impl RoadFeel {
             (None, true) => Some((self.thud, THUD_HZ)),
             (None, false) => None,
         };
-        Some(RoadOut { torque: self.torque, texture })
+        let torque = if self.muted() { 0.0 } else { self.torque };
+        Some(RoadOut { torque, texture })
     }
 
     /// The grain of the roughest surface under the wheels in contact (fronts full, rears [`REAR_GRAIN`]); asphalt and
@@ -350,7 +399,7 @@ mod tests {
                 update += 1;
                 read = jitter(at(t), update);
             }
-            out.push(f.tick(Some(&read), 0.004, kmh, (t * 1000.0) as u64, s).unwrap_or_default());
+            out.push(f.tick(Some(&read), 0.004, kmh, 1.0, (t * 1000.0) as u64, s).unwrap_or_default());
         }
         out
     }
@@ -415,9 +464,9 @@ mod tests {
     #[test]
     fn the_deadband_is_soft_and_the_limit_saturates() {
         assert_eq!(soft_deadband(0.0, DEADBAND_M), 0.0);
-        assert!(soft_deadband(0.001, DEADBAND_M) < 0.0004, "jitter under the deadband: almost nothing");
-        assert!((soft_deadband(0.003, DEADBAND_M) - 0.0015).abs() < 1e-7, "meets the line at the knee");
-        assert!((soft_deadband(0.02, DEADBAND_M) - 0.0185).abs() < 1e-7);
+        assert!(soft_deadband(0.002, DEADBAND_M) < 0.0003, "asphalt jitter under the deadband: almost nothing");
+        assert!((soft_deadband(2.0 * DEADBAND_M, DEADBAND_M) - DEADBAND_M).abs() < 1e-7, "meets the line at the knee");
+        assert!((soft_deadband(0.04, DEADBAND_M) - (0.04 - DEADBAND_M)).abs() < 1e-7);
         assert_eq!(soft_deadband(-0.02, DEADBAND_M), -soft_deadband(0.02, DEADBAND_M));
         assert_eq!(soft_deadband(f32::NAN, DEADBAND_M), 0.0);
         let mut last = 0.0f32;
@@ -556,8 +605,8 @@ mod tests {
 
     #[test]
     fn asphalt_like_noise_stays_quiet() {
-        // ±5 mm of independent noise on every wheel at every update (as rough as the research's asphalt): under 1% of
-        // full force RMS, never half the ceiling.
+        // ±5 mm of independent noise on every wheel at every update (white, rougher than the recorded asphalt's spectrum
+        // at the same RMS): under 0.5% of full force RMS, no peak at 2%.
         let mut f = RoadFeel::default();
         let mut x = 12345u32;
         let mut rnd = move || {
@@ -572,13 +621,158 @@ mod tests {
             for wh in r.iter_mut().flatten() {
                 wh.compression += rnd();
             }
-            let o = f.tick(Some(&r), 0.025, 80.0, k * 25, &s()).unwrap_or_default();
+            let o = f.tick(Some(&r), 0.025, 80.0, 1.0, k * 25, &s()).unwrap_or_default();
             sum += o.torque * o.torque;
             peak = peak.max(o.torque.abs());
         }
         let rms = (sum / n as f32).sqrt();
-        assert!(rms < 0.01, "{rms}");
-        assert!(peak < BUMP_MAX / 2.0, "{peak}");
+        assert!(rms < 0.005, "{rms}");
+        assert!(peak < 0.02, "{peak}");
+    }
+
+    /// The recorded drives (`road_fixture.csv`): (segment, rows of (t ms, km/h, wheels)).
+    fn fixture() -> Vec<(String, Vec<(u64, f32, RoadRead)>)> {
+        let mut segs: Vec<(String, Vec<(u64, f32, RoadRead)>)> = Vec::new();
+        for line in include_str!("road_fixture.csv").lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let c: Vec<&str> = line.split(',').collect();
+            assert_eq!(c.len(), 12, "{line}");
+            let n = |i: usize| c[i].parse::<f32>().unwrap();
+            let off = c[11].parse::<u32>().unwrap();
+            let mut r: RoadRead = [None; WHEELS];
+            for (i, wh) in r.iter_mut().enumerate() {
+                let material = c[7 + i].parse::<u16>().unwrap();
+                *wh = Some(RoadWheel { compression: n(3 + i) * 1e-5, material, offroad: off >> i & 1 == 1 });
+            }
+            let row = (c[1].parse::<u64>().unwrap(), n(2), r);
+            match segs.last_mut() {
+                Some((name, rows)) if name == c[0] => rows.push(row),
+                _ => segs.push((c[0].to_string(), vec![row])),
+            }
+        }
+        segs
+    }
+
+    /// Replays a recorded segment at the runtime's 4 ms tick (each tick reads the latest recorded row): the torque of
+    /// every tick over 15 km/h.
+    fn replay(rows: &[(u64, f32, RoadRead)], dir: f32) -> Vec<f32> {
+        let mut f = RoadFeel::default();
+        let s = s();
+        let (t0, t1) = (rows[0].0, rows[rows.len() - 1].0);
+        let mut i = 0;
+        let mut out = Vec::new();
+        let mut t = t0;
+        while t <= t1 {
+            while i + 1 < rows.len() && rows[i + 1].0 <= t {
+                i += 1;
+            }
+            let (_, kmh, r) = &rows[i];
+            let o = f.tick(Some(r), 0.004, *kmh, dir, t, &s).unwrap_or_default();
+            if *kmh > 15.0 {
+                out.push(o.torque);
+            }
+            t += 4;
+        }
+        out
+    }
+
+    fn rms(v: &[f32]) -> f32 {
+        (v.iter().map(|x| x * x).sum::<f32>() / v.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn recorded_asphalt_is_quiet_kerbs_are_clear_and_a_field_is_busy() {
+        let segs = fixture();
+        let mut asphalt = Vec::new();
+        let (mut kerbs, mut field, mut grass) = (Vec::new(), Vec::new(), Vec::new());
+        for (name, rows) in &segs {
+            let out = replay(rows, 1.0);
+            assert!(out.len() > 100, "{name}: {}", out.len());
+            let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            if name.starts_with("asphalt") {
+                // City asphalt (173/174/175/147), 25-57 km/h: a faint life, no buzz.
+                assert!(rms(&out) < 0.005, "{name}: rms {}", rms(&out));
+                assert!(peak < 0.02, "{name}: peak {peak}");
+                asphalt.extend(out);
+            } else if name.starts_with("kerbs") {
+                kerbs = out;
+            } else if name.starts_with("field") {
+                field.extend(out);
+            } else {
+                grass.extend(out);
+            }
+        }
+        assert!(asphalt.len() > 1000 && !kerbs.is_empty() && !field.is_empty() && !grass.is_empty());
+        // Run 20: the left front rides up a kerb at 1.35 s (+5.5 cm), the right front at 1.92 s: each a clear kick
+        // toward its side, well over anything on asphalt.
+        let min = kerbs.iter().copied().fold(0.0f32, f32::min);
+        let max = kerbs.iter().copied().fold(0.0f32, f32::max);
+        assert!(min < -0.045, "left front kerb: {min}");
+        assert!(max > 0.05, "right front kerb: {max}");
+        assert!(-min <= BUMP_MAX && max <= BUMP_MAX);
+        // A field (grass, brush, dirt; 15-45 km/h): busy, several times the asphalt; mown grass in between.
+        let (a, f, g) = (rms(&asphalt), rms(&field), rms(&grass));
+        assert!(f > 0.02 && f > 4.0 * a, "field {f} vs asphalt {a}");
+        assert!(g > a && g < f, "grass {g}: between asphalt {a} and field {f}");
+    }
+
+    #[test]
+    fn an_impact_kerb_jolt_mutes_the_bump_torque_not_the_thud() {
+        let s = s();
+        let run = |mute: bool| {
+            let mut f = RoadFeel::default();
+            let mut out = Vec::new();
+            for k in 0..80u32 {
+                let mut r = jitter(rest(), k);
+                if (40..46).contains(&k) {
+                    r[0] = w(0.18, ASPHALT, false);
+                }
+                if mute && k == 40 {
+                    f.mute_bumps(0.06 + KERB_MUTE_AFTER_S);
+                }
+                out.push(f.tick(Some(&r), 0.025, 60.0, 1.0, u64::from(k) * 25, &s).unwrap_or_default());
+            }
+            out
+        };
+        let (plain, muted) = (run(false), run(true));
+        assert!(plain[40].torque < -0.03, "{:?}", plain[40]);
+        // Muted from the jolt for its 60 ms and 0.25 s after (12 updates of 25 ms), then as before.
+        assert!(muted[40..52].iter().all(|o| o.torque == 0.0));
+        assert!(muted[53..].iter().zip(&plain[53..]).all(|(m, p)| m.torque == p.torque));
+        // The thud and the grain are untouched.
+        assert!(muted.iter().zip(&plain).all(|(m, p)| m.texture == p.texture));
+        assert!(plain[40].texture.map_or(0.0, |t| t.0) > plain[39].texture.map_or(0.0, |t| t.0));
+        // Not a number: nothing; a reset clears it.
+        let mut f = RoadFeel::default();
+        f.mute_bumps(f32::NAN);
+        f.mute_bumps(-1.0);
+        assert!(!f.muted());
+        f.mute_bumps(0.3);
+        assert!(f.muted());
+        f.reset();
+        assert!(!f.muted());
+    }
+
+    #[test]
+    fn reversing_turns_the_kick_round_and_creeping_gives_none() {
+        let segs = fixture();
+        let kerbs = &segs.iter().find(|(n, _)| n.starts_with("kerbs")).expect("kerbs").1;
+        let fwd = replay(kerbs, 1.0);
+        let back = replay(kerbs, -1.0);
+        assert_eq!(fwd.len(), back.len());
+        assert!(fwd.iter().zip(&back).all(|(a, b)| (a + b).abs() < 1e-6), "the same kicks, the other way");
+        assert!(back.iter().copied().fold(0.0f32, f32::max) > 0.045, "left front kerb backwards: to the right");
+        assert!(replay(kerbs, 0.0).iter().all(|t| *t == 0.0), "no direction: no kick");
+        // The thud stays whatever the direction.
+        let thud = |dir: f32| {
+            let mut f = RoadFeel::default();
+            let mut m = 0.0f32;
+            for (k, (t, kmh, r)) in kerbs.iter().enumerate() {
+                let o = f.tick(Some(r), 0.025, *kmh, dir, *t + k as u64, &s()).unwrap_or_default();
+                m = m.max(o.texture.map_or(0.0, |x| x.0));
+            }
+            m
+        };
+        assert!(thud(0.0) > 0.0 && (thud(0.0) - thud(1.0)).abs() < 1e-6 && (thud(-1.0) - thud(1.0)).abs() < 1e-6);
     }
 
     #[test]
@@ -600,7 +794,7 @@ mod tests {
         let mut g = RoadFeel::default();
         let none: RoadRead = [None; WHEELS];
         for k in 0..100u64 {
-            let o = g.tick(Some(&none), 0.004, 60.0, k * 4, &s());
+            let o = g.tick(Some(&none), 0.004, 60.0, 1.0, k * 4, &s());
             assert_eq!(o.map(|o| o.torque), Some(0.0));
             assert_eq!(o.and_then(|o| o.texture), None, "no wheel in contact: no grain");
         }
@@ -613,9 +807,9 @@ mod tests {
         for k in 0..100u64 {
             let mut r = rest();
             r[0] = w(0.14 + (k % 2) as f32 * 0.04, ASPHALT, false);
-            assert_eq!(f.tick(Some(&r), 0.025, 60.0, k * 25, &off), None);
+            assert_eq!(f.tick(Some(&r), 0.025, 60.0, 1.0, k * 25, &off), None);
         }
-        assert_eq!(f.tick(None, 0.025, 60.0, 0, &s()), None, "nothing read");
+        assert_eq!(f.tick(None, 0.025, 60.0, 1.0, 0, &s()), None, "nothing read");
         assert_eq!(strength(&Settings { road_feel: f32::NAN, ..s() }), 0.0);
         assert_eq!(strength(&Settings { road_feel: 5.0, ..s() }), 2.0);
     }
@@ -625,21 +819,21 @@ mod tests {
         let mut f = RoadFeel::default();
         let s = s();
         for k in 0..40u32 {
-            f.tick(Some(&jitter(rest(), k)), 0.025, 60.0, u64::from(k) * 25, &s);
+            f.tick(Some(&jitter(rest(), k)), 0.025, 60.0, 1.0, u64::from(k) * 25, &s);
         }
         let mut r = rest();
         // A kick, then the sim stops updating (the same bits for 0.2 s): the torque goes to 0.
         r[0] = w(0.18, ASPHALT, false);
-        let kick = f.tick(Some(&r), 0.025, 60.0, 1000, &s).unwrap_or_default();
+        let kick = f.tick(Some(&r), 0.025, 60.0, 1.0, 1000, &s).unwrap_or_default();
         assert!(kick.torque < -0.03, "{kick:?}");
         let mut last = kick;
         for k in 0..50u64 {
-            last = f.tick(Some(&r), 0.004, 60.0, 1000 + k * 4, &s).unwrap_or_default();
+            last = f.tick(Some(&r), 0.004, 60.0, 1.0, 1000 + k * 4, &s).unwrap_or_default();
         }
         assert_eq!(last.torque, 0.0);
         // It resumes without a spike from the old compression.
         r[0] = w(0.14, ASPHALT, false);
-        assert_eq!(f.tick(Some(&r), 0.025, 60.0, 1300, &s).map(|o| o.torque), Some(0.0));
+        assert_eq!(f.tick(Some(&r), 0.025, 60.0, 1.0, 1300, &s).map(|o| o.torque), Some(0.0));
     }
 
     #[test]
@@ -648,7 +842,7 @@ mod tests {
             let mut f = RoadFeel::default();
             let mut o = RoadOut::default();
             for _ in 0..20 {
-                o = f.tick(Some(&r), 0.025, kmh, 0, s).unwrap_or_default();
+                o = f.tick(Some(&r), 0.025, kmh, 1.0, 0, s).unwrap_or_default();
             }
             o.texture.map_or(0.0, |t| t.0)
         };
@@ -694,7 +888,7 @@ mod tests {
         assert_eq!(grain(air, &full, 60.0), 0.0);
         // The pitch stays in the texture's range and rises with speed.
         let mut f = RoadFeel::default();
-        let hz = |f: &mut RoadFeel, kmh| f.tick(Some(&on(173, false)), 0.025, kmh, 0, &full).and_then(|o| o.texture).map_or(0.0, |t| t.1);
+        let hz = |f: &mut RoadFeel, kmh| f.tick(Some(&on(173, false)), 0.025, kmh, 1.0, 0, &full).and_then(|o| o.texture).map_or(0.0, |t| t.1);
         let (slow, fast) = (hz(&mut f, 20.0), hz(&mut f, 120.0));
         assert!(slow >= TEXTURE_HZ.0 && fast <= TEXTURE_HZ.1 && fast > slow, "{slow} {fast}");
     }

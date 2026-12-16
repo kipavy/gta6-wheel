@@ -180,6 +180,27 @@ impl TyreState {
             .fold((0u32, 0.0f32), |(n, s), w| (n + 1, s + w.vlong));
         n > 0 && sum / n as f32 > FORWARD_MIN_VLONG
     }
+
+    /// The direction of travel of the front axle: +1 forward ([`forward`](Self::forward)), -1 reversing (the mean vlong
+    /// of the readable fronts under -[`FORWARD_MIN_VLONG`]), 0 creeping or no front read.
+    pub fn direction(&self) -> f32 {
+        let (n, sum) = self.wheels[..2]
+            .iter()
+            .flatten()
+            .filter(|w| w.vlong.is_finite())
+            .fold((0u32, 0.0f32), |(n, s), w| (n + 1, s + w.vlong));
+        if n == 0 {
+            return 0.0;
+        }
+        let v = sum / n as f32;
+        if v > FORWARD_MIN_VLONG {
+            1.0
+        } else if v < -FORWARD_MIN_VLONG {
+            -1.0
+        } else {
+            0.0
+        }
+    }
 }
 
 /// The steady part of the tyre effects: the spring hand-over, the aligning torque and the flat pull.
@@ -798,6 +819,12 @@ mod tests {
         assert!(state(6.0, 0.0).forward());
         assert!(!state(5.0, 0.0).forward());
         assert!(!TyreState::default().forward(), "no fronts read");
+        // The direction of travel, the same threshold both ways.
+        assert_eq!(state(6.0, 0.0).direction(), 1.0);
+        assert_eq!(state(-6.0, 0.0).direction(), -1.0);
+        assert_eq!(state(5.0, 0.0).direction(), 0.0);
+        assert_eq!(state(-5.0, 0.0).direction(), 0.0);
+        assert_eq!(TyreState::default().direction(), 0.0);
     }
 
     #[test]
