@@ -35,7 +35,8 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 - Drives the **game's own gearbox**: its shift timing, torque cut, rev limiter and engine braking.
 - **Three modes**, switched with a wheel button combo:
   - **H-shifter + clutch** (default): lever position = gear (R, 1–6); lever in neutral = neutral.
-  - **Sequential**: paddles up/down; down from 1st at a near standstill is reverse, up from reverse is 1st.
+  - **Sequential**: paddles up/down, with neutral between 1st and reverse (1 ↔ N ↔ R): down from 1st is neutral,
+    down from neutral at a near standstill is reverse; up from neutral is the lowest gear the speed allows.
   - **Automatic**: stock gearbox; a paddle press switches to sequential, like real cars.
 - Clutch pedal past an adjustable point frees the engine. Optional "clutch required": no clutch, no gear.
 - Over-revving downshifts are refused (neutral + a jolt in the wheel). Mission gear limits are respected. Only your

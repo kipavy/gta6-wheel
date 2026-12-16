@@ -1117,8 +1117,9 @@ pub fn forward_gears() -> Option<i32> {
 /// The gear to hold after the pending shifts: `revs(g)` is the share of
 /// gear `g`'s top revs at the present speed (None when unknown).
 ///
-/// Down from first is reverse (the box has one, the car nearly stopped: first under [`REVERSE_FROM_FIRST`] of its
-/// top revs, unknown allowed; else refused); up from reverse is first. With the pedals routed by gear
+/// Down from first is neutral ([`SEQ_NEUTRAL`], at any speed); down from neutral is reverse (the box has one, the
+/// car nearly stopped: first under [`REVERSE_FROM_FIRST`] of its top revs, unknown allowed; else refused). Up from
+/// reverse is neutral, up from neutral the lowest forward gear the road speed allows. With the pedals routed by gear
 /// (`wheel_core::pedals`) the brake no longer backs the car up, so sequential needs its own way into reverse.
 #[cfg(test)]
 fn decide(b: &Box_, held: i32, pending: i32, revs: impl Fn(i32) -> Option<f32>) -> (i32, i32) {
@@ -1149,7 +1150,10 @@ fn decide_full(
     stopped: Option<bool>,
 ) -> (i32, i32, i32) {
     let has_reverse = b.reverse >= 0 && b.reverse < b.first;
-    let mut gear = if (held >= b.first && held <= b.top()) || (has_reverse && held == b.reverse) {
+    let mut gear = if held == SEQ_NEUTRAL
+        || (held >= b.first && held <= b.top())
+        || (has_reverse && held == b.reverse)
+    {
         held
     } else if has_reverse && b.engaged == b.reverse {
         b.reverse
@@ -1158,8 +1162,11 @@ fn decide_full(
     };
     let (mut refused, mut blocked) = (0, 0);
     while pending > 0 {
-        if has_reverse && gear == b.reverse {
-            gear = b.first;
+        if gear == SEQ_NEUTRAL {
+            // Up from neutral: the lowest forward gear the road speed allows (first at a stop).
+            gear = (b.first..=b.top()).find(|&g| !revs(g).is_some_and(|r| r > OVER_REV)).unwrap_or(b.top());
+        } else if has_reverse && gear == b.reverse {
+            gear = SEQ_NEUTRAL;
         } else if gear < b.top() {
             gear += 1;
         } else {
@@ -1168,27 +1175,36 @@ fn decide_full(
         pending -= 1;
     }
     while pending < 0 {
-        if gear > b.first {
+        if gear == SEQ_NEUTRAL {
+            // Down from neutral: reverse, the car nearly stopped (no reverse: neutral stays).
+            if has_reverse {
+                let rolling = match stopped {
+                    Some(stopped) => !stopped,
+                    None => revs(b.first).is_some_and(|r| r > REVERSE_FROM_FIRST),
+                };
+                if rolling {
+                    refused += 1;
+                } else {
+                    gear = b.reverse;
+                }
+            }
+        } else if gear > b.first {
             if revs(gear - 1).is_some_and(|r| r > OVER_REV) {
                 refused += 1;
             } else {
                 gear -= 1;
             }
-        } else if has_reverse && gear == b.first {
-            let rolling = match stopped {
-                Some(stopped) => !stopped,
-                None => revs(b.first).is_some_and(|r| r > REVERSE_FROM_FIRST),
-            };
-            if rolling {
-                refused += 1;
-            } else {
-                gear = b.reverse;
-            }
+        } else if gear == b.first {
+            // Down from first: neutral, at any speed (nothing to over-rev).
+            gear = SEQ_NEUTRAL;
         }
         pending += 1;
     }
     (gear, refused, blocked)
 }
+
+/// Sequential neutral, between first and reverse (1 ↔ N ↔ R): not a gearbox index.
+const SEQ_NEUTRAL: i32 = -2;
 
 /// Sequential down to reverse only under this speed (km/h, either way) when the vehicle's own speed is trusted.
 const REVERSE_MAX_KMH: f32 = 3.0;
@@ -1300,13 +1316,19 @@ fn plan(b: &Box_, d: &mut Driver, revs: impl Fn(i32) -> Option<f32>) -> Plan {
             let (gear, refused, blocked) = decide_full(b, d.held, pending, revs, stopped);
             d.held = gear;
             p.refused = refused > 0;
-            let lim = limits(b, gear);
-            p.limits = Some(lim);
-            // The gear the limits hold (a mission forbidding reverse holds first), as a driver counts it.
-            let held = b.gear_of(lim.0);
-            p.held = Some(held);
-            // Up past the top, or held above the game's highest allowed: the highest allowed forward gear.
-            p.capped = cap(d, b.gear_of(gear).saturating_add(blocked), held, blocked > 0);
+            if gear == SEQ_NEUTRAL {
+                // Neutral, as the H-pattern's (the limits and the cut below).
+                p.neutral = true;
+                p.held = Some(0);
+            } else {
+                let lim = limits(b, gear);
+                p.limits = Some(lim);
+                // The gear the limits hold (a mission forbidding reverse holds first), as a driver counts it.
+                let held = b.gear_of(lim.0);
+                p.held = Some(held);
+                // Up past the top, or held above the game's highest allowed: the highest allowed forward gear.
+                p.capped = cap(d, b.gear_of(gear).saturating_add(blocked), held, blocked > 0);
+            }
         }
         GearCommand::Hold(n) => {
             let target = if d.refused_hold == Some(n) { None } else { hold_index(b, n) };
@@ -2113,8 +2135,8 @@ mod tests {
         let free = |_| Some(0.5);
         assert_eq!(decide(&b, -1, 1, free), (3, 0));
         assert_eq!(decide(&b, 6, 2, free), (6, 0));
-        // Down from first while rolling (first at half its top revs): reverse refused, each step.
-        assert_eq!(decide(&b, 1, -3, free), (1, 3));
+        // Down from first while rolling (first at half its top revs): neutral, then reverse refused, each step.
+        assert_eq!(decide(&b, 1, -3, free), (SEQ_NEUTRAL, 2));
         // Down from 4 to 3 would land at 1.2 of 3rd's top revs: refused.
         assert_eq!(decide(&b, 4, -1, |g| Some(if g == 3 { 1.2 } else { 0.6 })), (4, 1));
         // Unknown revs: allowed.
@@ -2139,22 +2161,45 @@ mod tests {
     }
 
     #[test]
-    fn sequential_reaches_reverse_from_first_when_nearly_stopped() {
+    fn sequential_goes_first_neutral_reverse_when_nearly_stopped() {
         let b = gearbox();
         // Stopped in first: the engine idles, first reads ~12% of its top revs.
         let stopped = |g| Some(if g == 1 { 0.12 } else { 0.05 });
-        assert_eq!(decide(&b, 1, -1, stopped), (0, 0));
-        assert_eq!(decide(&b, 2, -3, stopped), (0, 0), "2 -> 1 -> R, the third step stays in R");
-        assert_eq!(decide(&b, 0, 1, stopped), (1, 0), "up from reverse: first");
-        assert_eq!(decide(&b, 0, 2, stopped), (2, 0));
+        assert_eq!(decide(&b, 1, -1, stopped), (SEQ_NEUTRAL, 0), "down from first: neutral");
+        assert_eq!(decide(&b, SEQ_NEUTRAL, -1, stopped), (0, 0), "down from neutral: reverse");
+        assert_eq!(decide(&b, 2, -3, stopped), (0, 0), "2 -> 1 -> N -> R");
+        assert_eq!(decide(&b, 2, -4, stopped), (0, 0), "the fourth step stays in R");
+        assert_eq!(decide(&b, 0, 1, stopped), (SEQ_NEUTRAL, 0), "up from reverse: neutral");
+        assert_eq!(decide(&b, 0, 2, stopped), (1, 0), "R -> N -> 1");
+        assert_eq!(decide(&b, SEQ_NEUTRAL, 0, stopped), (SEQ_NEUTRAL, 0), "neutral held");
         assert_eq!(decide(&b, 0, 0, stopped), (0, 0), "reverse held");
-        assert_eq!(decide(&b, 1, -1, |_| None), (0, 0), "unknown speed: allowed");
-        // Rolling forward in first: refused.
-        assert_eq!(decide(&b, 1, -1, |g| Some(if g == 1 { 0.5 } else { 0.2 })), (1, 1));
-        // No reverse: stays in first, nothing refused.
+        assert_eq!(decide(&b, SEQ_NEUTRAL, -1, |_| None), (0, 0), "unknown speed: allowed");
+        // Rolling forward: first -> neutral is allowed, neutral -> reverse refused.
+        let rolling = |g| Some(if g == 1 { 0.5 } else { 0.2 });
+        assert_eq!(decide(&b, 1, -1, rolling), (SEQ_NEUTRAL, 0));
+        assert_eq!(decide(&b, SEQ_NEUTRAL, -1, rolling), (SEQ_NEUTRAL, 1));
+        // No reverse: down from neutral stays in neutral, nothing refused.
         let mut nr = b;
         nr.reverse = -1;
-        assert_eq!(decide(&nr, 1, -1, stopped), (1, 0));
+        assert_eq!(decide(&nr, 1, -2, stopped), (SEQ_NEUTRAL, 0));
+    }
+
+    #[test]
+    fn up_from_neutral_takes_the_lowest_gear_the_speed_allows() {
+        let b = gearbox();
+        assert_eq!(decide(&b, SEQ_NEUTRAL, 1, |_| Some(0.05)), (1, 0), "at a stop: first");
+        assert_eq!(decide(&b, SEQ_NEUTRAL, 1, |_| None), (1, 0), "unknown speed: first");
+        // Coasting fast: first and second would over-rev, third would not.
+        let fast = |g| Some(match g {
+            1 => 2.5,
+            2 => 1.4,
+            3 => 0.9,
+            _ => 0.6,
+        });
+        assert_eq!(decide(&b, SEQ_NEUTRAL, 1, fast), (3, 0));
+        assert_eq!(decide(&b, SEQ_NEUTRAL, 2, fast), (4, 0), "a second step goes on up");
+        // Every gear over-revs: the top gear.
+        assert_eq!(decide(&b, SEQ_NEUTRAL, 1, |_| Some(3.0)), (6, 0));
     }
 
     #[test]
@@ -2162,12 +2207,13 @@ mod tests {
         let b = gearbox();
         // The revs say stopped, but the vehicle's own speed (trusted) wins: rolling at 5 km/h: refused.
         let idle = |g| Some(if g == 1 { 0.12 } else { 0.05 });
-        assert_eq!(decide_with(&b, 1, -1, idle, Some(false)), (1, 1));
-        assert_eq!(decide_with(&b, 1, -1, idle, Some(true)), (0, 0));
+        let n = SEQ_NEUTRAL;
+        assert_eq!(decide_with(&b, n, -1, idle, Some(false)), (n, 1));
+        assert_eq!(decide_with(&b, n, -1, idle, Some(true)), (0, 0));
         // The revs say rolling (0.5), the speed says stopped: allowed.
-        assert_eq!(decide_with(&b, 1, -1, |_| Some(0.5), Some(true)), (0, 0));
+        assert_eq!(decide_with(&b, n, -1, |_| Some(0.5), Some(true)), (0, 0));
         // No trusted speed: the revs, as `decide`.
-        assert_eq!(decide_with(&b, 1, -1, |_| Some(0.5), None), (1, 1));
+        assert_eq!(decide_with(&b, n, -1, |_| Some(0.5), None), (n, 1));
         // Other downshifts keep the over-rev check whatever the speed says.
         assert_eq!(decide_with(&b, 4, -1, |g| Some(if g == 3 { 1.2 } else { 0.6 }), Some(true)), (4, 1));
     }
@@ -2190,8 +2236,14 @@ mod tests {
         let mut d = Driver::new();
         d.command(GearCommand::Sequential(-1), false);
         let p = plan(&b, &mut d, stopped);
-        assert_eq!(p.held, Some(-1), "down from first: R held, before the game engages it");
-        assert_eq!(p.limits, Some((0, 0)));
+        assert_eq!((p.held, p.neutral, p.cut), (Some(0), true, true), "down from first: neutral, the drive cut");
+        assert_eq!(p.limits, Some(neutral_limits(&b)));
+        d.command(GearCommand::Sequential(-1), false);
+        let p = plan(&b, &mut d, stopped);
+        assert_eq!(p.held, Some(-1), "down from neutral: R held, before the game engages it");
+        assert_eq!((p.limits, p.neutral), (Some((0, 0)), false));
+        d.command(GearCommand::Sequential(1), false);
+        assert_eq!(plan(&b, &mut d, stopped).held, Some(0), "up from R: neutral");
         d.command(GearCommand::Sequential(1), false);
         assert_eq!(plan(&b, &mut d, stopped).held, Some(1));
         d.command(GearCommand::Sequential(1), false);
@@ -2206,7 +2258,7 @@ mod tests {
         capped.engaged = 1;
         capped.lowest = 1;
         let mut d = Driver::new();
-        d.command(GearCommand::Sequential(-1), false);
+        d.command(GearCommand::Sequential(-2), false);
         let p = plan(&capped, &mut d, stopped);
         assert_eq!((p.limits, p.held), (Some((1, 1)), Some(1)));
     }

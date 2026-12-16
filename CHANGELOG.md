@@ -5,6 +5,15 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+**Français**
+- Point mort aux palettes (mode séquentiel) : 1 ↔ N ↔ R. Palette « descendre » depuis la 1re = point mort (à toute
+  vitesse), encore une fois à l'arrêt = marche arrière ; « monter » depuis R = point mort, puis la 1re. Depuis le point
+  mort en roulant, « monter » prend le plus petit rapport que la vitesse permet.
+
+**English**
+- Neutral on the paddles (sequential mode): 1 ↔ N ↔ R. Paddle down from 1st = neutral (at any speed), once more at a
+  stop = reverse; up from R = neutral, then 1st. Up from neutral while rolling engages the lowest gear the speed
+  allows.
 ## v0.5.0 — 2026-12-16
 
 **Français**
