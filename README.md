@@ -23,7 +23,7 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 - Works with **any DirectInput wheel** with its driver (PXN, Fanatec, Logitech, Thrustmaster, Moza…). Tuned and tested
   on a **PXN V99** only.
 
-### Steering and pedals (phase 1)
+### Steering and pedals
 - Wheel read directly (PC mode), at full precision. **No dead zone**: the car reacts to the smallest correction.
 - Adjustable wheel rotation (900° by default) and steering lock.
 - **Three analog pedals**: throttle, brake, clutch; a small rest dead zone ignores Hall-sensor noise.
@@ -31,7 +31,7 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 - **Active only in the driver's seat of a car** (read from game memory, as VODKA does): on foot, as a passenger,
   on a bike, boat or aircraft the wheel sends nothing, and your pad / keyboard work as usual.
 
-### Gearbox (phase 1, built on [Manual-6](https://github.com/jackonick/Manual-6))
+### Gearbox (built on [Manual-6](https://github.com/jackonick/Manual-6))
 - Drives the **game's own gearbox**: its shift timing, torque cut, rev limiter and engine braking.
 - **Three modes**, switched with a wheel button combo:
   - **H-shifter + clutch** (default): lever position = gear (R, 1–6); lever in neutral = neutral.
@@ -50,7 +50,7 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
   slope or at a light, never creeps and is never backed up by the brake. It takes over where the brake lets go
   (2 km/h). Automatic and electric cars keep the stock pedals.
 
-### Force feedback (phase 1)
+### Force feedback
 - Centering spring that gets stronger with speed; damping heavy when parked, lighter when moving.
 - The game's rumble (impacts, kerbs) as shakes in the wheel.
 - Forces released instantly on Alt-Tab; unplugged wheel retried every 3 s, no crash.
@@ -75,16 +75,17 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
   d-pad, buttons) works as usual (camera, minigames). Keyboard driving (in the car): U gas, N brake, Y / O steer
   left / right (40%).
 
-### Known phase 1 limits
-- **Input path** (`input_path`, phase 1.5): VODKA keeps reading pads through SDL3 (`auto`, the default). The mod
+### Known limits
+- **Input path** (`input_path`): VODKA keeps reading pads through SDL3 (`auto`, the default). The mod
   wraps the SDL3 gamepad functions VODKA binds (a `GetProcAddress` hook on `vodka.exe`): while you drive, the wheel
   is one more SDL gamepad ("gta6_wheel virtual wheel") and the real pads' left stick X and triggers (and left stick Y with a real wheel; LB in fake
   wheel mode) read 0. A DualSense / DualShock 4 is read by VODKA's own HID reader in its default PlayStation mode: it
-  keeps working but cannot be muted. If VODKA uses XInput instead, the phase-1 XInput hooks carry the wheel;
+  keeps working but cannot be muted. If VODKA uses XInput instead, the XInput hooks carry the wheel;
   `input_path = xinput` forces that (points `LARP_SDL_PATH` at an empty folder, `gta6_wheel_nosdl`). `keep_sdl` is
   deprecated. With `LARP_DUALSENSE=native` and a PlayStation pad connected, VODKA drops every other pad (the log
   warns).
-- Steering still goes through the game's virtual stick (with its smoothing): not 1:1 yet.
+- Steering is direct 1:1 by default (`steer_direct = 1`, with the per-vehicle lock): no game smoothing.
+  `steer_direct = 0` goes back to the game's own steering (its virtual stick and smoothing), read at start.
 - Pedals have 256 steps.
 - Electric cars: steering, pedals and force feedback work, but no gearbox (they have none); the log says so as soon
   as you get in. In other cars the gearbox is taken over **the moment you get in**: the mod follows your vehicle to
@@ -93,22 +94,19 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
   part throttle (or, with a pad, RT pressed fully and let go a few times).
   A parked car stays controlled while you stay at the wheel: the game stops updating its gearbox (`car parked`), and
   it picks up again as soon as the car moves (`car awake`); the test pilot can start then too.
-- No in-game menu.
 
-### Next: phase 1.5 (in this order)
-1. **Steering lock per vehicle**: wheel rotation matched to each car, van, truck or bus.
-2. **Heavier wheel for heavier vehicles**: force feedback scaled by the vehicle's mass.
-3. **Directional impacts**: a hit from the left pulls the wheel the right way, not just a shake.
-4. **Pads through SDL3**: inject into VODKA's SDL3 pads instead of forcing XInput, so PlayStation pads keep working.
+### Done (up to v0.4.0)
+- Direct wheel input, three pedals, H-shifter / sequential / automatic on the game's own gearbox, holding at a stop.
+- Steering lock per vehicle, direct 1:1 steering (`steer_direct`), a heavier wheel for heavier vehicles.
+- Directional impacts (also as a passenger), auto-drive handling, the game's slow motion.
+- Pads through SDL3 (`input_path = auto`), with XInput as a fallback.
+- Tyre feel (aligning torque, light when the front slides), surface feel, flat tyres, road feel from the suspension.
+- In-game menu (Home), in French and English.
 
-### Phase 2 (reverse engineering, not guaranteed)
-- **1:1 steering**: wheel angle = front wheel angle, no game smoothing, a per-car soft lock.
-- **Physics-based force feedback**: grip, wheel going light when understeering, weight transfer, kerbs, impacts.
-- Full-precision pedals; electric cars without limits.
-
-### Later, maybe
-- A settings window with live wheel / pedals / forces, then perhaps an in-game menu.
-- Ready-made settings for other wheels; other ports (LarpCity, ReVIctory) and maybe the official PC release.
+### Next
+- Force feedback confirmed on a real wheel (PXN V99, mid-January), then tuning from that test.
+- Road feel ([issue #1](https://github.com/kipavy/gta6-wheel/issues/1), still open): to check and tune on the real wheel.
+- Ready-made settings for other wheels; maybe other ports (LarpCity, ReVIctory) and the official PC release.
 
 ## Building
 
@@ -179,6 +177,11 @@ confirmer : le retour de force sur un vrai volant. La v0.4.0 (menu en jeu, resse
   propre à chaque terrain hors route. Plus fort avec la vitesse, rien à l'arrêt ; `road_feel = 0` : le retour de
   force comme avant.
 - Réglages dans un fichier `.ini` modifiable en jeu.
-- Limite actuelle : pendant que le mod tourne, les manettes PlayStation ne sont pas vues (manettes Xbox et volant OK).
-- Prévu ensuite, dans l'ordre : braquage adapté à chaque véhicule, volant plus lourd selon la masse, chocs
-  directionnels, manettes PlayStation via SDL3 ; puis direction 1:1 et retour de force calculé sur la physique du jeu.
+- Fait (jusqu'à la v0.4.0) : braquage par véhicule, direction 1:1 (`steer_direct`), volant plus lourd selon la masse,
+  chocs directionnels (aussi en passager), conduite automatique, manettes via SDL3 (XInput en secours), ressenti des
+  pneus et du sol, crevaisons, ressenti de la route, menu en jeu (Origine) en français et en anglais.
+- Limites : une manette PlayStation reste lue par VODKA lui-même (le mod ne peut pas couper son stick ni ses
+  gâchettes en conduite) ; pédales sur 256 pas ; pas de boîte pour les voitures électriques (elles n'en ont pas).
+- Ensuite : confirmer le retour de force sur un vrai volant (PXN V99, mi-janvier) et l'ajuster, dont le ressenti de
+  la route ([issue #1](https://github.com/kipavy/gta6-wheel/issues/1), encore ouverte) ; réglages prêts pour d'autres
+  volants ; peut-être d'autres portages (LarpCity, ReVIctory) et la version PC officielle.

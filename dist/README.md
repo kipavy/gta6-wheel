@@ -89,7 +89,7 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `default_mode` | hpattern | Mode au démarrage : `automatic`, `sequential` ou `hpattern` |
 | `require_clutch` | 0 | 1 : pas d'embrayage, pas de vitesse |
 | `buttons` | vide | Bouton du volant vers bouton de manette, ex. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
-| `input_path` | auto | Comment le volant arrive au jeu. `auto` : VODKA garde SDL3 (toutes les manettes marchent, DualSense compris) ; le volant devient une manette SDL de plus pendant la conduite, et le stick gauche X, les gâchettes et l'axe vertical du stick gauche avec un vrai volant de vos manettes sont coupés pendant ce temps (sauf une manette PlayStation lue par VODKA lui-même, qui ne peut pas être coupée : n'y touchez pas en conduisant) ; si VODKA passe par XInput, les crochets XInput prennent le relais. `sdl` : la voie SDL3 seule. `xinput` : comme en phase 1, VODKA forcé sur XInput. Lu au démarrage seulement |
+| `input_path` | auto | Comment le volant arrive au jeu. `auto` : VODKA garde SDL3 (toutes les manettes marchent, DualSense compris) ; le volant devient une manette SDL de plus pendant la conduite, et le stick gauche X, les gâchettes et l'axe vertical du stick gauche avec un vrai volant de vos manettes sont coupés pendant ce temps (sauf une manette PlayStation lue par VODKA lui-même, qui ne peut pas être coupée : n'y touchez pas en conduisant) ; si VODKA passe par XInput, les crochets XInput prennent le relais. `sdl` : la voie SDL3 seule. `xinput` : comme dans les premières versions, VODKA forcé sur XInput. Lu au démarrage seulement |
 | `keep_sdl` | — | Obsolète (phase 1) : `keep_sdl = 1` équivaut à `input_path = auto` ; `keep_sdl = 0` ne fait plus rien |
 | `ffb` | 1 | 1 : retour de force activé |
 | `spring` | 30 | 0 à 100 : force de rappel au centre |
@@ -125,9 +125,10 @@ Faux volant : la manette est transmise au jeu (stick gauche X = direction, gâch
 vitesses se passent au clavier, touches du haut ou pavé numérique (verrouillage numérique actif) : 1 à 6, 0 point mort,
 9 marche arrière ; Page Haut / Page Bas font office de palettes. Le mode levier en H se conduit comme un automatique tant qu'aucune touche n'est pressée (après le pilote de test : point mort, comme il laisse la voiture).
 
-## Limites connues (phase 1)
+## Limites connues
 
-- La direction passe encore par le stick virtuel du jeu (avec son lissage) : pas encore du 1:1.
+- Direction 1:1 par défaut (`steer_direct = 1`, avec le braquage par véhicule) : sans lissage du jeu.
+  `steer_direct = 0` revient à la direction du jeu (son stick virtuel et son lissage), lu au démarrage.
 - Pédales sur 8 bits (256 pas).
 - Une manette PlayStation (DualSense, DualShock 4) reste lue par VODKA lui-même : le mod ne peut pas couper son stick
   ni ses gâchettes pendant la conduite (voir `input_path`). Avec le réglage « PlayStation : Native » du lanceur
@@ -136,7 +137,6 @@ vitesses se passent au clavier, touches du haut ou pavé numérique (verrouillag
   (elle n'en a pas).
 - Si le lien exact véhicule → boîte échoue (autre version du jeu), la boîte n'est reconnue qu'après un instant de gaz
   partiel.
-- Pas de menu en jeu.
 - Compatibilité Kerosene : **vérifiée en jeu** (Kerosene repose son crochet XInput toutes les ~10 s et passe par celui du mod ; le mod le laisse faire tant que son propre crochet est encore appelé).
 
 ## Crédits et licence
@@ -236,7 +236,7 @@ To start, only touch `probe`; everything else has defaults.
 | `default_mode` | hpattern | Mode at start: `automatic`, `sequential` or `hpattern` |
 | `require_clutch` | 0 | 1: no clutch, no gear |
 | `buttons` | empty | Wheel button to pad button, e.g. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
-| `input_path` | auto | How the wheel reaches the game. `auto`: VODKA keeps SDL3 (every pad works, DualSense too); the wheel is one more SDL gamepad while you drive, and your pads' left stick X and triggers (and left stick Y with a real wheel) are muted then (except a PlayStation pad read by VODKA itself, which cannot be muted: leave it alone while driving); if VODKA ends up on XInput, the XInput hooks take over. `sdl`: the SDL3 way only. `xinput`: as in phase 1, VODKA forced onto XInput. Read at start only |
+| `input_path` | auto | How the wheel reaches the game. `auto`: VODKA keeps SDL3 (every pad works, DualSense too); the wheel is one more SDL gamepad while you drive, and your pads' left stick X and triggers (and left stick Y with a real wheel) are muted then (except a PlayStation pad read by VODKA itself, which cannot be muted: leave it alone while driving); if VODKA ends up on XInput, the XInput hooks take over. `sdl`: the SDL3 way only. `xinput`: as in the first versions, VODKA forced onto XInput. Read at start only |
 | `keep_sdl` | — | Deprecated (phase 1): `keep_sdl = 1` is `input_path = auto`; `keep_sdl = 0` does nothing any more |
 | `ffb` | 1 | 1: force feedback on |
 | `spring` | 30 | 0 to 100: centring spring strength |
@@ -272,9 +272,10 @@ Fake wheel: the pad is passed through to the game (left stick X steers, triggers
 gears are keyboard keys, top row or numpad (NumLock on): 1 to 6, 0 neutral, 9 reverse. The H-pattern mode drives as an
 automatic until you press a gear key (after the test pilot: neutral, as it leaves the car). Page Up / Page Down act as the paddles.
 
-## Known limits (phase 1)
+## Known limits
 
-- Steering still goes through the game's virtual stick (with its smoothing): not 1:1 yet.
+- Steering is direct 1:1 by default (`steer_direct = 1`, with the per-vehicle lock): no game smoothing.
+  `steer_direct = 0` goes back to the game's own steering (its virtual stick and smoothing), read at start.
 - Pedals have 8 bits (256 steps).
 - A PlayStation pad (DualSense, DualShock 4) stays read by VODKA itself: the mod cannot mute its stick or triggers
   while you drive (see `input_path`). With the launcher's "PlayStation: Native" setting (`LARP_DUALSENSE=native`),
@@ -282,7 +283,6 @@ automatic until you press a gear key (after the test pilot: neutral, as it leave
 - In manual modes, in reverse the throttle drives backward; electric cars have no gearbox to take over.
 - If the exact vehicle → gearbox link fails (another game build), the gearbox is recognised only after a moment of part
   throttle.
-- No in-game menu.
 - Kerosene compatibility: **checked in game** (Kerosene re-hooks XInput every ~10 s and calls through the mod's hook; the mod leaves it in place while its own hook is still called).
 
 ## Credits and license
