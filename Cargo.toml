@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/wheel-core", "crates/game-gta6-xbox-1021", "crates/port-vodka"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
