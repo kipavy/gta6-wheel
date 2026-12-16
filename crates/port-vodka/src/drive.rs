@@ -556,9 +556,9 @@ mod tests {
         assert_eq!(
             tyre_fake_line(&o, &st, None),
             "tyres: fake wheel (not applied): 0 km/h sat=+0.100 spring_kept=0.70 pull=-0.080 texture=5.0%@20.0Hz flat=- \
-             spin=1 road=- alpha_f=+2.0 alpha_r=-7.0 (oversteer)"
+             spin=1 road=- wet=0.00 water=- alpha_f=+2.0 alpha_r=-7.0 (oversteer)"
         );
-        assert!(tyre_fake_line(&o, &st, Some(-0.0712)).contains(" spin=1 road=-0.071 alpha_f="));
+        assert!(tyre_fake_line(&o, &st, Some(-0.0712)).contains(" spin=1 road=-0.071 wet=0.00 water=- alpha_f="));
         // Every 5 s, and at once on a change of surface, flats or spin.
         let mut n = TyreNews::default();
         assert!(n.due(0, &o, &st));
