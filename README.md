@@ -6,7 +6,7 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
 > **Status: in development (December 2026).** Confirmed in game with a pad (fake-wheel mode): gear changes and the
 > clutch (test pilot 8/8), holding at a stop, per-vehicle steering lock and mass, the SDL and XInput input paths,
 > impact detection and the game's slow motion, direct 1:1 steering, auto-drive detection and passenger impacts. Not yet
-> confirmed: force feedback on a real wheel. v0.3.0 (in-game menu, tyre and surface feel, flat tyres) is published as a pre-release. Version française plus bas.
+> confirmed: force feedback on a real wheel. v0.4.0 (in-game menu, tyre and surface feel, flat tyres, road feel from the suspension) is published as a pre-release. Version française plus bas.
 
 > **No game files.** You need your own copy of GTA VI (Xbox Series build 1.0.2.1). Story mode only, never online.
 
@@ -72,7 +72,8 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
   Insert by default). Gears on the top-row keys or the **numpad** (NumLock on): 1-6, 0 neutral, 9 reverse; the
   H-pattern drives as an automatic until you press one (after the test pilot: neutral, as it left the car). While driving, the pad is **passed through** to the game:
   left stick X steers, triggers are the pedals, LB is the clutch; everything else (left stick Y, right stick,
-  d-pad, buttons) works as usual (camera, minigames).
+  d-pad, buttons) works as usual (camera, minigames). Keyboard driving (in the car): U gas, N brake, Y / O steer
+  left / right (40%).
 
 ### Known phase 1 limits
 - **Input path** (`input_path`, phase 1.5): VODKA keeps reading pads through SDL3 (`auto`, the default). The mod
@@ -164,7 +165,7 @@ GPL-3.0-or-later.
 Mod volant pour GTA VI (mode histoire) sur VODKA, **en développement**. Confirmés en jeu à la manette (mode faux volant) : les vitesses et
 l'embrayage (pilote d'essai 8/8), le maintien à l'arrêt, le braquage et la masse de chaque véhicule, les entrées SDL et
 XInput, la détection des chocs, les ralentis du jeu, la direction 1:1, la conduite automatique et les chocs en passager. Reste à
-confirmer : le retour de force sur un vrai volant. La v0.3.0 (menu en jeu, ressenti des pneus et du sol, crevaisons) est publiée en pré-version.
+confirmer : le retour de force sur un vrai volant. La v0.4.0 (menu en jeu, ressenti des pneus et du sol, crevaisons, ressenti de la route d'après la suspension) est publiée en pré-version.
 
 - Un seul fichier à copier dans `VODKA\mods`, compatible avec les mises à jour de VODKA.
 - Pour les volants à retour de force (réglé pour le PXN V99 ; Fanatec, Logitech, Thrustmaster… devraient marcher).
