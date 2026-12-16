@@ -29,7 +29,27 @@ pub(crate) struct Site {
     pub context: &'static [u8],
     /// +1: the game's angle is `Steering × scale`; −1: `−Steering × scale`.
     pub sign: f32,
+    /// Whether the game's angle there is scaled by the model's `scale` (else it is an angle in its own right, left
+    /// positive, and the real wheel's angle is set as it is).
+    pub scaled: bool,
 }
+
+/// The vehicle's update (0x143d00740), the call seen live (run 3 of 2026-12-16, the research probe: the only bone
+/// rotation of the player's car): bone `steeringwheel` 0x80, axis 4, angle from the mailbox `[rsi+0x46c]` (set
+/// elsewhere, FLT_MAX when empty, reset after the call), left positive.
+const MAILBOX_CONTEXT: [u8; 0x3a] = [
+    0xc5, 0xfa, 0x10, 0x9e, 0x6c, 0x04, 0x00, 0x00, // vmovss xmm3, [rsi+0x46c]
+    0xc5, 0xf8, 0x2e, 0x1d, 0xd5, 0x62, 0x2c, 0x02, // vucomiss xmm3, [FLT_MAX]
+    0x75, 0x02, // jnz
+    0x7b, 0x30, // jnp (empty: skip)
+    0x48, 0x89, 0xf9, // mov rcx, rdi
+    0xba, 0x80, 0x00, 0x00, 0x00, // mov edx, 0x80
+    0x41, 0xb8, 0x04, 0x00, 0x00, 0x00, // mov r8d, 4
+    0xc6, 0x44, 0x24, 0x30, 0x00, // mov byte [rsp+0x30], 0
+    0x48, 0xc7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00, // mov qword [rsp+0x28], 0
+    0xc6, 0x44, 0x24, 0x20, 0x01, // mov byte [rsp+0x20], 1
+    0xe8, 0x7b, 0x9b, 0x58, 0x01, // call 0x14528a820
+];
 
 /// The driver's update (0x143d6c9d0): `xmm3 = −1 × Steering' × scale`, `SetComponentRotation` by bone index
 /// (0x14528a840) for `steeringwheel` (else `steering`), axis 4.
@@ -59,7 +79,7 @@ const VEHICLE_CONTEXT: [u8; 0x32] = [
     0xe8, 0xcd, 0x9b, 0x58, 0x01, // call 0x14528a820
 ];
 
-pub(crate) const SITES: [Site; 2] = [
+pub(crate) const SITES: [Site; 3] = [
     Site {
         name: "driver",
         call: 0x03d6_cad3,
@@ -67,6 +87,7 @@ pub(crate) const SITES: [Site; 2] = [
         context_at: 0x03d6_caad,
         context: &DRIVER_CONTEXT,
         sign: -1.0,
+        scaled: true,
     },
     Site {
         name: "vehicle",
@@ -75,6 +96,16 @@ pub(crate) const SITES: [Site; 2] = [
         context_at: 0x03d0_0c21,
         context: &VEHICLE_CONTEXT,
         sign: 1.0,
+        scaled: true,
+    },
+    Site {
+        name: "steeringwheel",
+        call: 0x03d0_0ca0,
+        target: 0x0528_a820,
+        context_at: 0x03d0_0c6b,
+        context: &MAILBOX_CONTEXT,
+        sign: 1.0,
+        scaled: false,
     },
 ];
 /// The image base the sites were hooked in (the routine tells them apart by their return address).
@@ -347,10 +378,14 @@ unsafe extern "C" fn rotation_called(regs: *mut crate::gearbox::hook::Regs) {
         return;
     }
     let Some(site) = site_of(ret, BASE.load(Relaxed)) else { return };
-    // SAFETY: the game read the same two words just before the call (`mov rax,[rdi+0x20]; vmulss …,[rax+0x218]`).
-    let scale = unsafe {
-        let model = ((rcx + VEH_MODEL) as *const u64).read_unaligned();
-        ((model + MODEL_WHEEL_SCALE) as *const f32).read_unaligned()
+    let scale = if SITES[site].scaled {
+        // SAFETY: the game read the same two words just before the call (`mov rax,[rdi+0x20]; vmulss …,[rax+0x218]`).
+        unsafe {
+            let model = ((rcx + VEH_MODEL) as *const u64).read_unaligned();
+            ((model + MODEL_WHEEL_SCALE) as *const f32).read_unaligned()
+        }
+    } else {
+        1.0
     };
     let at = ANGLE_AT.load(Acquire);
     let angle = f32::from_bits(ANGLE.load(Relaxed));
@@ -502,6 +537,7 @@ mod tests {
         }
         assert_eq!(site_of(0x1_4000_0000 + 0x03d6_cad8, 0x1_4000_0000), Some(0));
         assert_eq!(site_of(0x1_4000_0000 + 0x03d0_0c53, 0x1_4000_0000), Some(1));
+        assert_eq!(site_of(0x1_4000_0000 + 0x03d0_0ca5, 0x1_4000_0000), Some(2));
         assert_eq!(site_of(0x1_4000_0000 + 0x03d0_0c4e, 0x1_4000_0000), None);
         assert_eq!(site_of(5, 0x1_4000_0000), None);
     }
