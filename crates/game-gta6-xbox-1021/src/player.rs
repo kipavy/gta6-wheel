@@ -744,6 +744,8 @@ pub(crate) fn start(base: usize) {
                 (None, Vec::new())
             };
             crate::tyres::publish_feel(veh, handle, ms(), state);
+            // The road feel's wheel pointers (the runtime reads their suspension every tick), with a state only.
+            crate::tyres::publish_road(veh, handle, ms(), state.and(feel.road_wheels()));
             for line in lines {
                 wheel_core::log::line(line);
             }

@@ -395,20 +395,22 @@ impl WeightNews {
 /// The line told once per seating when the tyre signals first come in.
 pub(crate) fn tyre_feel_line(s: &Settings, fake_wheel: bool) -> String {
     format!(
-        "tyres: feel on (tyre_feel {}, surface_feel {}, damage_feel {}; {})",
+        "tyres: feel on (tyre_feel {}, surface_feel {}, damage_feel {}, road_feel {}; {})",
         s.tyre_feel,
         s.surface_feel,
         s.damage_feel,
+        s.road_feel,
         if fake_wheel { "fake wheel: computed and logged, not applied" } else { "real wheel" }
     )
 }
 
-/// The fake wheel's tyre line: what the real wheel would get.
-pub(crate) fn tyre_fake_line(o: &TyreOut, st: &TyreState) -> String {
+/// The fake wheel's tyre line: what the real wheel would get (`road`: the road feel's bump torque; None: off or not
+/// read, and `o.texture` is then the tyre texture, else the road's grain).
+pub(crate) fn tyre_fake_line(o: &TyreOut, st: &TyreState, road: Option<f32>) -> String {
     let periodic = |p: Option<(f32, f32)>| p.map_or("-".to_owned(), |(a, hz)| format!("{:.1}%@{hz:.1}Hz", a * 100.0));
     format!(
         "tyres: fake wheel (not applied): {:.0} km/h sat={:+.3} spring_kept={:.2} pull={:+.3} texture={} flat={} spin={} \
-         alpha_f={} alpha_r={}{}",
+         road={} alpha_f={} alpha_r={}{}",
         st.speed_kmh(),
         o.sat,
         1.0 - (1.0 - wheel_core::tyre::SPRING_KEEP) * o.blend,
@@ -416,6 +418,7 @@ pub(crate) fn tyre_fake_line(o: &TyreOut, st: &TyreState) -> String {
         periodic(o.texture),
         periodic(o.flat_vib),
         u8::from(o.spin),
+        road.map_or("-".to_owned(), |t| format!("{t:+.3}")),
         st.alpha_f_deg.map_or("?".to_owned(), |a| format!("{a:+.1}")),
         st.alpha_r_deg.map_or("?".to_owned(), |a| format!("{a:+.1}")),
         if st.oversteer() { " (oversteer)" } else { "" }
@@ -516,15 +519,16 @@ mod tests {
     #[test]
     fn the_tyre_lines_say_what_is_on_and_what_the_fake_wheel_would_feel() {
         let s = Settings::default();
-        assert_eq!(tyre_feel_line(&s, false), "tyres: feel on (tyre_feel 60, surface_feel 50, damage_feel 60; real wheel)");
+        assert_eq!(tyre_feel_line(&s, false), "tyres: feel on (tyre_feel 60, surface_feel 50, damage_feel 60, road_feel 1; real wheel)");
         assert!(tyre_feel_line(&s, true).ends_with("; fake wheel: computed and logged, not applied)"));
         let st = TyreState { alpha_f_deg: Some(2.04), alpha_r_deg: Some(-7.0), ..TyreState::default() };
         let o = TyreOut { blend: 0.5, sat: 0.1, pull: -0.08, texture: Some((0.05, 20.0)), flat_vib: None, spin: true };
         assert_eq!(
-            tyre_fake_line(&o, &st),
+            tyre_fake_line(&o, &st, None),
             "tyres: fake wheel (not applied): 0 km/h sat=+0.100 spring_kept=0.70 pull=-0.080 texture=5.0%@20.0Hz flat=- \
-             spin=1 alpha_f=+2.0 alpha_r=-7.0 (oversteer)"
+             spin=1 road=- alpha_f=+2.0 alpha_r=-7.0 (oversteer)"
         );
+        assert!(tyre_fake_line(&o, &st, Some(-0.0712)).contains(" spin=1 road=-0.071 alpha_f="));
         // Every 5 s, and at once on a change of surface, flats or spin.
         let mut n = TyreNews::default();
         assert!(n.due(0, &o, &st));

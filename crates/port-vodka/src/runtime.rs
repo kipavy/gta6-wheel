@@ -362,6 +362,8 @@ pub fn run(dir: &Path) {
     let mut tyre_news = drive::TyreNews::default();
     // Eases the aligning torque, the spring hand-over and the flat pull in and out (reversing, stale, dropped).
     let mut tyre_ramp = wheel_core::tyre::TyreRamp::default();
+    // The road feel (`road_feel` > 0): the suspension's filters and each wheel's surface, fed every tick.
+    let mut road_feel = wheel_core::road::RoadFeel::default();
     let mut next_tick = Instant::now();
 
     loop {
@@ -423,6 +425,7 @@ pub fn run(dir: &Path) {
             feel_told = false;
             tyre_news.reset();
             tyre_ramp.reset();
+            road_feel.reset();
             handbrake_held = pedals::HoldState::default();
             after_pilot.clear();
             play.reset();
@@ -822,9 +825,23 @@ pub fn run(dir: &Path) {
                 time_factor: factor,
                 steady: Some(steady),
             });
+        // The road feel (issue #1): the suspension read every tick (a few guarded reads, only with road_feel > 0 and a
+        // live tyre state); None (road_feel = 0, nothing read): the tyre texture as before.
+        let road = match state {
+            Some(t) if s.road_feel > 0.0 => {
+                road_feel.tick(game::road_read().as_ref(), real_dt_s, t.speed_kmh(), game_clock_ms as u64, &s)
+            }
+            _ => {
+                road_feel.reset();
+                None
+            }
+        };
         let tyre_out = feel.map(|f| {
             let mut o = wheel_core::tyre::effects(&f.state, f.game_ms, &s);
             (o.blend, o.sat, o.pull) = (steady.blend, steady.sat, steady.pull);
+            if let Some(r) = road {
+                o.texture = r.texture;
+            }
             o
         });
         game::set_tyre_sat(tyre_out.map(|o| o.sat));
@@ -836,7 +853,7 @@ pub fn run(dir: &Path) {
         if user.fake_wheel {
             if let (Some(f), Some(o)) = (feel, tyre_out) {
                 if tyre_news.due(started.elapsed().as_millis() as u64, &o, &f.state) {
-                    log::line(drive::tyre_fake_line(&o, &f.state));
+                    log::line(drive::tyre_fake_line(&o, &f.state, road.map(|r| r.torque)));
                 }
             }
         }
@@ -887,6 +904,7 @@ pub fn run(dir: &Path) {
                 c.jolt = jolt_now;
                 // The tyres (the follow and riding leave them out).
                 c.tyres = feel;
+                c.road = road;
             }
             // The title's rumble request: from the SDL pads (any of them, VODKA routes it to the last pad used) on
             // the SDL path, else from the XInput virtual pad.

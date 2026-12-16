@@ -574,6 +574,10 @@ pub(crate) struct Feel {
     /// Per wheel: read not flat at least once on this vehicle (a flat after it is a burst; before it, "already").
     seen_intact: [bool; WHEELS],
     burst: [bool; WHEELS],
+    /// The wheel pointers this poll read (FL, FR, RL, RR; 0: none), for the road feel's fast reads.
+    ptrs: [u64; WHEELS],
+    /// The wheel count this poll read (0: none).
+    count: u32,
 }
 
 /// A wheel reads flat: integrity under 0.5 and the burst mark set, finite and in its plausible band (a 0 integrity
@@ -591,6 +595,8 @@ impl Feel {
             *self = Feel { veh, handle, ..Feel::default() };
         }
         let mut lines = Vec::new();
+        self.ptrs = [0; WHEELS];
+        self.count = 0;
         if veh == 0 || !ptr_ok(s) {
             self.last_ms = None;
             return (None, lines);
@@ -600,10 +606,12 @@ impl Feel {
             self.last_ms = None;
             return (None, lines);
         };
+        self.count = n;
         let y = s + SIM_Y;
         let mut raw = TyreSample::default();
         for (i, slot) in raw.wheels.iter_mut().enumerate().take(n as usize) {
             let Some(w) = m.u64(s + SIM_WHEELS + 8 * i as u64).filter(|&p| ptr_ok(p)) else { continue };
+            self.ptrs[i] = w;
             *slot = read_wheel(m, w, y, i as u64);
             if slot.is_some() && m.u64(w + W_F1190).is_some_and(|f| f & BURNOUT_BITS != 0) {
                 raw.burnout = true;
@@ -644,6 +652,80 @@ impl Feel {
             }
         }
         (Some(st), lines)
+    }
+
+    /// The four wheel pointers of the last poll for the road feel: only for a vehicle with four wheels or more (the
+    /// FL/FR/RL/RR map; a bike's two wheels are no left and right) and at least one pointer.
+    pub(crate) fn road_wheels(&self) -> Option<[u64; WHEELS]> {
+        (self.count >= WHEELS as u32 && self.ptrs.iter().any(|&p| p != 0)).then_some(self.ptrs)
+    }
+}
+
+// ---- The road feel's fast reads (issue #1): from the runtime thread, every tick while driving -------------------
+
+/// In W: the suspension compression (f32, m) starts the block read at once; the material (u16) and the off-road flag
+/// (u32) sit in it.
+const ROAD_FROM: u64 = W_DEPTH;
+const ROAD_LEN: usize = (W_OFFROAD + 4 - W_DEPTH) as usize;
+
+/// The wheel pointers the poller last published: the vehicle, when (ms), the pointers.
+type RoadPtrs = (u64, u32, u64, [u64; WHEELS]);
+static ROAD_PTRS: Mutex<Option<RoadPtrs>> = Mutex::new(None);
+
+/// From the poller after each feel poll: the wheel pointers for the road feel (None: none for this vehicle now).
+pub(crate) fn publish_road(veh: u64, handle: u32, now: u64, ptrs: Option<[u64; WHEELS]>) {
+    let mut g = ROAD_PTRS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *g = ptrs.map(|p| (veh, handle, now, p));
+}
+
+/// The published pointers if they are for `veh`/`handle` and at most [`FEEL_STALE_MS`] old at `now`.
+pub(crate) fn fresh_ptrs(p: Option<RoadPtrs>, veh: u64, handle: u32, now: u64) -> Option<[u64; WHEELS]> {
+    let (v, h, at, ptrs) = p?;
+    (veh != 0 && (v, h) == (veh, handle) && now.saturating_sub(at) <= FEEL_STALE_MS).then_some(ptrs)
+}
+
+/// The four wheels for the road feel, one guarded read each (W+0x84..0x140 into a stack buffer: no allocation): the
+/// compression, the material, the off-road flag. A wheel with no pointer or an unreadable block is None.
+pub(crate) fn read_road(rd: crate::road::ReadInto, ptrs: &[u64; WHEELS]) -> wheel_core::road::RoadRead {
+    let mut out: wheel_core::road::RoadRead = [None; WHEELS];
+    for (slot, &w) in out.iter_mut().zip(ptrs) {
+        if !ptr_ok(w) {
+            continue;
+        }
+        let mut b = [0u8; ROAD_LEN];
+        if !rd(w + ROAD_FROM, &mut b) {
+            continue;
+        }
+        let at = |off: u64| (off - ROAD_FROM) as usize;
+        let f = |o: usize| [b[o], b[o + 1], b[o + 2], b[o + 3]];
+        *slot = Some(wheel_core::road::RoadWheel {
+            compression: f32::from_le_bytes(f(at(W_DEPTH))),
+            material: u16::from_le_bytes([b[at(W_MATERIAL)], b[at(W_MATERIAL) + 1]]),
+            offroad: u32::from_le_bytes(f(at(W_OFFROAD))) == 1,
+        });
+    }
+    out
+}
+
+/// The road feel's wheels of the vehicle the wheel drives, read now (about 4 guarded reads): None on foot, as a
+/// passenger, in a car the feel poll has no four wheels for, while paused or in the frontend, or while the time scale
+/// reads 0. From the runtime thread, every tick while `road_feel` > 0.
+pub fn road_read() -> Option<wheel_core::road::RoadRead> {
+    if !crate::player::game_in_play() || crate::slowmo::time_stopped() {
+        return None;
+    }
+    let (veh, handle) = crate::player::wheel_vehicle_and_handle();
+    let p = *ROAD_PTRS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ptrs = fresh_ptrs(p, veh, handle, crate::player::ms())?;
+    #[cfg(windows)]
+    {
+        let rd = |at: u64, out: &mut [u8]| usize::try_from(at).is_ok_and(|at| crate::image::read_into(at, out));
+        Some(read_road(&rd, &ptrs))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ptrs;
+        None
     }
 }
 
@@ -1327,6 +1409,74 @@ mod tests {
         st.wheels[3] = Some(WheelRead { on: true, integrity: 0.0, offroad: true, material: 0x15, ..WheelRead::default() });
         st.alpha_r_deg = None;
         assert_eq!(feel_text(Some(&st), Some(-0.05)), "sat=-0.050 alpha_f=+1.2 alpha_r=? offroad=1(0x15) flats=FL,RR");
+    }
+
+    #[test]
+    fn the_road_reads_each_wheels_compression_material_and_flag_in_one_block() {
+        let mut f = car();
+        f.put(W[0] + W_DEPTH, &0.14f32.to_le_bytes());
+        f.put(W[0] + W_MATERIAL, &173u16.to_le_bytes());
+        f.put(W[1] + W_DEPTH, &0.12f32.to_le_bytes());
+        f.put(W[1] + W_MATERIAL, &23u16.to_le_bytes());
+        f.put(W[1] + W_OFFROAD, &1u32.to_le_bytes());
+        let lens = std::cell::RefCell::new(Vec::new());
+        let rd = |at: u64, out: &mut [u8]| {
+            lens.borrow_mut().push(out.len());
+            match f.read(at, out.len()) {
+                Some(b) => {
+                    out.copy_from_slice(&b);
+                    true
+                }
+                None => false,
+            }
+        };
+        // FL, FR read; a null RL; RR's block unreadable (no bytes there).
+        let r = read_road(&rd, &[W[0], W[1], 0, 0x50_0000]);
+        assert_eq!(r[0], Some(wheel_core::road::RoadWheel { compression: 0.14, material: 173, offroad: false }));
+        assert_eq!(r[1], Some(wheel_core::road::RoadWheel { compression: 0.12, material: 23, offroad: true }));
+        assert_eq!((r[2], r[3]), (None, None));
+        assert_eq!(*lens.borrow(), [0xbc, 0xbc, 0xbc], "one read per wheel with a pointer, W+0x84..0x140");
+        assert_eq!(ROAD_LEN, 0xbc);
+        // A misaligned or kernel pointer is not read at all.
+        lens.borrow_mut().clear();
+        assert_eq!(read_road(&rd, &[0x30_0002, 1 << 50, 0, 0]), [None; WHEELS]);
+        assert!(lens.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_road_pointers_come_from_a_four_wheel_poll_and_are_used_while_fresh() {
+        let mut f = car();
+        for w in W {
+            f.put(w + W_VLONG, &10.0f32.to_le_bytes());
+            f.put(w + W_LOAD, &4000.0f32.to_le_bytes());
+        }
+        f.put(S + SIM_Y + Y_ON, &[1, 1]);
+        let read = |at, len| f.read(at, len);
+        let mut feel = Feel::default();
+        // Two wheels (a bike's map): no road pointers.
+        let (st, _) = feel.poll(&Mem(&read), 0x5000_0000, 0x0004_0007, O, S, 0);
+        assert!(st.is_some());
+        assert_eq!(feel.road_wheels(), None);
+        // Four wheels: the pointers, a missing one as 0.
+        let mut g = car();
+        g.put(O + O_WHEEL_COUNT, &4u32.to_le_bytes());
+        for w in W {
+            g.put(w + W_VLONG, &10.0f32.to_le_bytes());
+        }
+        g.put(S + SIM_Y + Y_ON, &[1, 1, 1, 1]);
+        let read = |at, len| g.read(at, len);
+        feel.poll(&Mem(&read), 0x5000_0000, 0x0004_0007, O, S, 50);
+        assert_eq!(feel.road_wheels(), Some([W[0], W[1], 0, 0]));
+        // None at all (no drivetrain): none.
+        feel.poll(&Mem(&read), 0x5000_0000, 0x0004_0007, O, 0, 100);
+        assert_eq!(feel.road_wheels(), None);
+        // Fresh: this vehicle, at most 200 ms old.
+        let p = Some((0x5000_0000, 0x0004_0007, 1000, [1, 2, 3, 4]));
+        assert_eq!(fresh_ptrs(p, 0x5000_0000, 0x0004_0007, 1000 + FEEL_STALE_MS), Some([1, 2, 3, 4]));
+        assert_eq!(fresh_ptrs(p, 0x5000_0000, 0x0004_0007, 1001 + FEEL_STALE_MS), None, "stale");
+        assert_eq!(fresh_ptrs(p, 0x5000_0000, 0x0004_0008, 1000), None, "another handle");
+        assert_eq!(fresh_ptrs(p, 0, 0x0004_0007, 1000), None, "on foot");
+        assert_eq!(fresh_ptrs(None, 0x5000_0000, 0x0004_0007, 1000), None);
     }
 
     #[test]
