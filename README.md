@@ -143,6 +143,12 @@ focus, the matrix speed is distrusted, the speed passes 40 km/h, or a step takes
 the step's gear is shown. A key that does not start it logs `autotest: refused:
 <why>` (moving, no gearbox, not a car…).
 
+## Support
+
+Enjoying the mod? A coffee helps keep it going:
+
+<a href="https://ko-fi.com/kipavy"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support on Ko-fi"></a>
+
 ## Credits
 
 - [Manual-6](https://github.com/jackonick/Manual-6) by jackonick: gearbox hook and game research (GPL-3.0).
@@ -185,3 +191,5 @@ confirmer : le retour de force sur un vrai volant. La v0.4.0 (menu en jeu, resse
 - Ensuite : confirmer le retour de force sur un vrai volant (PXN V99, mi-janvier) et l'ajuster, dont le ressenti de
   la route ([issue #1](https://github.com/kipavy/gta6-wheel/issues/1), encore ouverte) ; réglages prêts pour d'autres
   volants ; peut-être d'autres portages (LarpCity, ReVIctory) et la version PC officielle.
+
+Le mod vous plaît ? Un café aide à le faire avancer : [ko-fi.com/kipavy](https://ko-fi.com/kipavy)

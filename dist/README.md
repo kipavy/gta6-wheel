@@ -291,3 +291,7 @@ automatic until you press a gear key (after the test pilot: neutral, as it leave
   feedback); VODKA (seat detection); ikt's GTA V *Manual Transmission & Steering Wheel Support* mod as the design
   reference.
 - GPL-3.0-or-later.
+
+## Support
+
+Enjoying the mod? / Le mod vous plaît ? https://ko-fi.com/kipavy
