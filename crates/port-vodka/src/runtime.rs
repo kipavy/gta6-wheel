@@ -826,10 +826,12 @@ pub fn run(dir: &Path) {
                 steady: Some(steady),
             });
         // The road feel (issue #1): the suspension read every tick (a few guarded reads, only with road_feel > 0 and a
-        // live tyre state); None (road_feel = 0, nothing read): the tyre texture as before.
+        // live tyre state); None (road_feel = 0, nothing read): the tyre texture as before. The bump torque follows the
+        // direction of travel (turned round reversing, none creeping).
         let road = match state {
             Some(t) if s.road_feel > 0.0 => {
-                road_feel.tick(game::road_read().as_ref(), real_dt_s, t.speed_kmh(), game_clock_ms as u64, &s)
+                let read = game::road_read();
+                road_feel.tick(read.as_ref(), real_dt_s, t.speed_kmh(), t.direction(), game_clock_ms as u64, &s)
             }
             _ => {
                 road_feel.reset();
@@ -873,6 +875,12 @@ pub fn run(dir: &Path) {
                     jolt_seq = seq;
                     if impacts_on && age_ms <= JOLT_FRESH_MS {
                         jolt = Some((j, now.checked_sub(Duration::from_millis(age_ms)).unwrap_or(now), seq));
+                        // A kerb jolt kicks the wheel for this kerb already: the road feel's bump torque stands
+                        // aside meanwhile and a little after (felt once; its thud stays).
+                        if j.kerb {
+                            let left_ms = u64::from(j.ms).saturating_sub(age_ms);
+                            road_feel.mute_bumps(left_ms as f32 / 1000.0 + wheel_core::road::KERB_MUTE_AFTER_S);
+                        }
                     }
                 }
             }
@@ -904,7 +912,8 @@ pub fn run(dir: &Path) {
                 c.jolt = jolt_now;
                 // The tyres (the follow and riding leave them out).
                 c.tyres = feel;
-                c.road = road;
+                // (Muted by a kerb jolt found this tick: its torque already left out.)
+                c.road = road.map(|r| if road_feel.muted() { wheel_core::road::RoadOut { torque: 0.0, ..r } } else { r });
             }
             // The title's rumble request: from the SDL pads (any of them, VODKA routes it to the last pad used) on
             // the SDL path, else from the XInput virtual pad.
