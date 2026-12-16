@@ -22,6 +22,8 @@ static BASE: AtomicU64 = AtomicU64::new(0);
 /// The watched addresses (0: none yet), set once on the game thread.
 static ADDR: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static BONE: AtomicU32 = AtomicU32::new(u32::MAX);
+/// What the address computation last saw: skeleton, array, index, slot word (for the research line).
+static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static DONE: AtomicBool = AtomicBool::new(false);
 static HITS: AtomicU32 = AtomicU32::new(0);
 const SLOTS: usize = 32;
@@ -48,6 +50,7 @@ pub(crate) fn rim_rotated(base: usize, v: u64, bone: u32) {
     {
         // SAFETY: the game's own skeleton getter, given the live vehicle the game is rotating a bone of, on its thread.
         let skel = unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(u64) -> u64>(base + SKELETON_OF)(v) };
+        SEEN[0].store(skel, Relaxed);
         if skel == 0 {
             return;
         }
@@ -56,6 +59,8 @@ pub(crate) fn rim_rotated(base: usize, v: u64, bone: u32) {
             crate::image::read_into(a as usize, &mut b).then(|| u64::from_le_bytes(b))
         };
         let (Some(arr), Some(i)) = (q(skel), q(skel + 0x1d8)) else { return };
+        SEEN[1].store(arr, Relaxed);
+        SEEN[2].store(i, Relaxed);
         let i = i as u32 as i32 as i64;
         let mut n = 0;
         for i in [i, i ^ 1] {
@@ -63,6 +68,7 @@ pub(crate) fn rim_rotated(base: usize, v: u64, bone: u32) {
                 continue;
             }
             let Some(w) = q(arr.wrapping_add((i * 0x60) as u64 + u64::from(bone) * 2 + 0x30)) else { continue };
+            SEEN[3].store(w & 0xffff, Relaxed);
             let slot = w as u16 as i16 as i64;
             if slot < 0 {
                 continue;
@@ -109,8 +115,12 @@ pub(crate) fn tick() {
 pub(crate) fn text() -> String {
     let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = format!(
-        "watch: bone={} at={:#x}/{:#x} {} hits={}",
+        "watch: bone={} skel={:#x} arr={:#x} i={:#x} w={:#x} at={:#x}/{:#x} {} hits={}",
         BONE.load(Relaxed) as i32,
+        SEEN[0].load(Relaxed),
+        SEEN[1].load(Relaxed),
+        SEEN[2].load(Relaxed),
+        SEEN[3].load(Relaxed),
         ADDR[0].load(Relaxed),
         ADDR[1].load(Relaxed),
         st.note,
