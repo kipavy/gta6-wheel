@@ -61,24 +61,19 @@ pub(crate) fn rim_rotated(base: usize, v: u64, bone: u32) {
         let (Some(arr), Some(i)) = (q(skel), q(skel + 0x1d8)) else { return };
         SEEN[1].store(arr, Relaxed);
         SEEN[2].store(i, Relaxed);
-        let i = i as u32 as i32 as i64;
-        let mut n = 0;
-        for i in [i, i ^ 1] {
-            if !(0..8).contains(&i) {
-                continue;
-            }
-            let Some(w) = q(arr.wrapping_add((i * 0x60) as u64 + u64::from(bone) * 2 + 0x30)) else { continue };
-            SEEN[3].store(w & 0xffff, Relaxed);
-            let slot = w as u16 as i16 as i64;
-            if slot < 0 {
-                continue;
-            }
-            let a = arr.wrapping_add((i * 0x30 + slot * 0x30 + 0x30) as u64);
-            if a & 7 == 0 && (n == 0 || ADDR[0].load(Relaxed) != a) {
-                ADDR[n].store(a, Relaxed);
-                n += 1;
-            }
+        // [skel+0x1d8] is the bone count n: arr holds n local transforms, n object transforms, then the slot map.
+        let n = i as u32 as i32 as i64;
+        if !(1..4096).contains(&n) {
+            return;
         }
+        let Some(w) = q(arr.wrapping_add((n * 0x60) as u64 + u64::from(bone) * 2 + 0x30)) else { return };
+        SEEN[3].store(w & 0xffff, Relaxed);
+        let slot = w as u16 as i16 as i64;
+        if !(0..n).contains(&slot) {
+            return;
+        }
+        ADDR[1].store(arr.wrapping_add((slot * 0x30 + 0x30) as u64), Relaxed);
+        ADDR[0].store(arr.wrapping_add((n * 0x30 + slot * 0x30 + 0x30) as u64), Relaxed);
     }
 }
 
