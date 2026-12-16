@@ -416,6 +416,9 @@ pub fn run(dir: &Path) {
     // The road feel (`road_feel` > 0): the suspension's filters and each wheel's surface, fed every tick.
     let mut road_feel = wheel_core::road::RoadFeel::default();
     let mut next_tick = Instant::now();
+    // The clutch stall (`stall = 1`, H-pattern), and when it last ticked.
+    let mut stall = wheel_core::stall::Stall::default();
+    let mut stall_at = Instant::now();
 
     loop {
         if let Some(n) = watcher.poll() {
@@ -480,6 +483,7 @@ pub fn run(dir: &Path) {
             tyre_news.reset();
             tyre_ramp.reset();
             road_feel.reset();
+            stall.reset();
             handbrake_held = pedals::HoldState::default();
             after_pilot.clear();
             play.reset();
@@ -778,7 +782,41 @@ pub fn run(dir: &Path) {
                     log::line(l);
                 }
                 // R13 in a forward gear or neutral cuts the drive as the clutch does (the engaged gear kept).
-                let clutch = (out.clutch_disengaged || d.cut) && !ad_neutral;
+                // The clutch stall: from the driver's own pedals, not while the pilot or the auto-drive drives.
+                let stall_dt = stall_at.elapsed().as_secs_f32();
+                stall_at = Instant::now();
+                let may_stall = user.stall
+                    && in_car
+                    && !ad_neutral
+                    && pilot_controls.is_none()
+                    && out.mode == GearMode::HPattern;
+                let event = match command {
+                    GearCommand::Hold(gear) if may_stall => stall.update(&wheel_core::stall::StallIn {
+                        gear,
+                        clutch_in: out.clutch_disengaged,
+                        gas: input.gas,
+                        brake: input.brake,
+                        speed_kmh: matrix.map(|m| m.0),
+                        dt_s: stall_dt,
+                    }),
+                    _ => stall.off(),
+                };
+                match event {
+                    Some(wheel_core::stall::StallEvent::Stalled) => {
+                        log::line(format!(
+                            "stall: engine stalled ({command:?}, {:.1} km/h, throttle {:.2}, brake {:.2})",
+                            matrix.map_or(0.0, |m| m.0),
+                            input.gas,
+                            input.brake
+                        ));
+                        // The jolt in the wheel: the same shake as a refused gear.
+                        refused_until = Some(Instant::now() + REFUSED_SHAKE);
+                    }
+                    Some(wheel_core::stall::StallEvent::Restart) => log::line("stall: restarting the engine"),
+                    None => {}
+                }
+                game::set_stalled(user.stall, stall.stalled());
+                let clutch = (out.clutch_disengaged || d.cut || stall.stalled()) && !ad_neutral;
                 // After auto-drive: the held gear refused by the over-rev guard (the lever left too low), told once.
                 if !ad_neutral {
                     let refused = car.is_some_and(|c| c.refused);

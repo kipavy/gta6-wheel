@@ -265,6 +265,47 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
+/// gta6-wheel addition: a routine that may skip the hooked function (non-zero: skip).
+pub type Gate = unsafe extern "C" fn(*mut Regs) -> u64;
+
+/// gta6-wheel addition: as [`before_thunk`], but when `gate` returns non-zero the hooked function does not run at
+/// all: everything is restored and the thunk returns 0 to the function's caller.
+fn gate_thunk(gate: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
+    let pass = before_thunk(gate, replaced, resume);
+    // Up to and including `call rax`: 12 pushes, sub rsp, six saves, lea, mov rax, call.
+    let call_end = 12 + 7 + 36 + 8 + 10 + 2;
+    let restore = 36 + 7 + 12;
+    let (head, tail) = pass.split_at(call_end);
+    let mut c = head.to_vec();
+    c.extend([0x48, 0x85, 0xC0, 0x0F, 0x85]); // test rax, rax; jnz skip
+    c.extend((tail.len() as u32).to_le_bytes());
+    c.extend(tail);
+    c.extend(&tail[..restore]);
+    c.extend([0x31, 0xC0, 0xC3]); // xor eax, eax; ret
+    c
+}
+
+/// gta6-wheel addition: [`hook_entry`] with a [`Gate`].
+///
+/// # Safety
+/// As [`hook_entry`]; and returning 0 without running the function is valid for its callers.
+pub unsafe fn hook_gate(entry: usize, prologue: &[u8], gate: Gate) -> Result<()> {
+    if prologue.len() < 5 {
+        bail!("a prologue of {} bytes has no room for a jump", prologue.len());
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) };
+    if found != prologue {
+        bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
+    }
+    let thunk = place(entry, &gate_thunk(gate as usize, prologue, entry + prologue.len()))?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(entry + 5, thunk)?);
+    jump.resize(prologue.len(), 0x90);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(entry, &jump) }
+}
+
 /// Writes `new` over the code at `at` if the bytes there are `expected`
 /// (refuses, changing nothing, otherwise; the error names what is there).
 ///
@@ -317,6 +358,25 @@ mod tests {
         // SAFETY: the thunk's saved registers.
         let r = unsafe { *regs };
         SEEN.lock().unwrap().push(r);
+    }
+
+    unsafe extern "C" fn gate_on_seven(regs: *mut Regs) -> u64 {
+        // SAFETY: the thunk's saved registers.
+        u64::from(unsafe { (*regs).rcx } == 7)
+    }
+
+    #[test]
+    fn a_gate_skips_the_function_or_lets_it_run() {
+        // push rbx; push rsi; push rdi; push rbp; nop; mov rax, rcx; add rax, 100; pop rbp; pop rdi; pop rsi; pop rbx; ret
+        let code = [0x53, 0x56, 0x57, 0x55, 0x90, 0x48, 0x89, 0xC8, 0x48, 0x83, 0xC0, 100, 0x5D, 0x5F, 0x5E, 0x5B, 0xC3];
+        let entry = test_code_page(target as usize, &code);
+        // SAFETY: our page, run by this test only.
+        unsafe { hook_gate(entry, &code[..5], gate_on_seven) }.unwrap();
+        // SAFETY: the code above: one integer argument, an integer result.
+        let f: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(entry) };
+        assert_eq!(f(5), 105, "not gated: the function runs");
+        assert_eq!(f(7), 0, "gated: skipped, 0 to the caller");
+        assert_eq!(f(9), 109);
     }
 
     thread_local! {

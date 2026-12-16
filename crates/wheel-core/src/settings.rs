@@ -89,6 +89,8 @@ pub struct Settings {
     pub mode_combo: Vec<u8>,
     pub default_mode: GearMode,
     pub require_clutch: bool,
+    /// H-pattern: letting the clutch out without enough throttle, or braking to a stop in gear, stalls the engine.
+    pub stall: bool,
     /// Wheel button -> XInput bit.
     pub buttons: Vec<(u8, u16)>,
     pub ffb: bool,
@@ -184,6 +186,7 @@ fn builtin() -> Settings {
         mode_combo: Vec::new(),
         default_mode: GearMode::HPattern,
         require_clutch: false,
+        stall: true,
         buttons: Vec::new(),
         ffb: true,
         spring: 30,
@@ -400,6 +403,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "mode_combo" => s.mode_combo = parse_u8_list(v)?,
         "default_mode" => s.default_mode = parse_mode(v)?,
         "require_clutch" => s.require_clutch = parse_bool(v)?,
+        "stall" => s.stall = parse_bool(v)?,
         "buttons" => s.buttons = parse_buttons(v)?,
         "ffb" => s.ffb = parse_bool(v)?,
         "spring" => s.spring = parse_pct(v)?,
@@ -530,6 +534,9 @@ mode_combo =
 # automatic | sequential | hpattern
 default_mode = hpattern
 require_clutch = 0
+# stall = 1 (H-pattern only): the engine stalls if you let the clutch out without enough throttle or brake to a
+# stop in gear. To restart: clutch in (or neutral) and a touch of throttle.
+stall = 1
 
 [buttons]
 # Wheel button -> pad button, e.g. 1=A,2=B (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW)
@@ -1119,6 +1126,14 @@ mod tests {
         for key in ["\ntyre_feel = 60\n", "\nsurface_feel = 50\n", "\ndamage_feel = 60\n"] {
             assert!(Settings::DEFAULT_INI.contains(key), "documented in the default ini: {key:?}");
         }
+    }
+
+    #[test]
+    fn stall_is_on_by_default_and_parses() {
+        assert!(Settings::default().stall);
+        let (s, w) = Settings::parse("stall = 0");
+        assert!(!s.stall && w.is_empty(), "{w:?}");
+        assert!(Settings::DEFAULT_INI.contains("\nstall = 1\n"), "documented in the default ini");
     }
 
     #[test]
