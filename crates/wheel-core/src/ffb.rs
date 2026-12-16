@@ -13,10 +13,16 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
 
     // The tyres (phase 2): the aligning torque, the surface, flats and wheelspin; None: nothing (as before).
     // The steady forces as a ramp eased them (`steady`), else as the state gives them.
+    // The road feel (`road_feel` > 0, only with the tyres): its grain takes the tyre texture's place (one texture,
+    // never two) and its bump torque joins the steady forces; None or `road_feel = 0`: exactly as before.
+    let road = car.road.filter(|_| s.road_feel > 0.0 && car.tyres.is_some());
     let tyre = car.tyres.map(|t| {
         let mut out = crate::tyre::effects(&t.state, t.game_ms, s);
         if let Some(st) = t.steady {
             (out.blend, out.sat, out.pull) = (st.blend, st.sat, st.pull);
+        }
+        if let Some(r) = road {
+            out.texture = r.texture;
         }
         (out, t.time_factor)
     });
@@ -104,7 +110,10 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
         _ => 0,
     };
     // The tyres' steady forces (aligning torque, flat pull) in the device's direction, as the jolts.
-    let tyre_force = tyre.map_or(0, |(t, _)| device_force(t.sat + t.pull, s));
+    let tyre_force = tyre.map_or(0, |(t, _)| match road {
+        Some(r) => device_force(t.sat + t.pull + r.torque, s),
+        None => device_force(t.sat + t.pull, s),
+    });
     // Everything fits in what the spring leaves of the device's 10000 (the spring is never weakened: the end stop
     // stays). While a jolt plays the shakes are silenced (the kick is felt clean).
     let room = (10_000 - spring_coeff).max(0);
@@ -144,7 +153,7 @@ pub fn compute_riding(jolt: Option<(crate::impact::Jolt, u64)>, s: &Settings) ->
 /// damper and the game's rumble as when driving, and the jolt being played, if any, on top of the servo's force.
 pub fn compute_follow(car: Option<&CarState>, rumble: (u16, u16), follow: i32, s: &Settings) -> Effects {
     // No tyre effects while the game drives: the servo alone turns the wheel.
-    let car = car.map(|c| CarState { tyres: None, ..*c });
+    let car = car.map(|c| CarState { tyres: None, road: None, ..*c });
     let car = car.as_ref();
     let base = compute(car, rumble, s);
     if !s.ffb {
@@ -1291,6 +1300,45 @@ mod tests {
         for (speed, rumble) in [(1.0, (0, 0)), (0.5, (30_000, 0)), (0.0, (0, 65_535))] {
             assert_eq!(compute(Some(&tyred(speed, t)), rumble, &s), compute(Some(&car(speed)), rumble, &s), "{speed}");
         }
+    }
+
+    #[test]
+    fn the_road_feel_adds_its_torque_and_takes_the_textures_place() {
+        use crate::road::RoadOut;
+        let s = ts();
+        let road = |torque: f32, texture: Option<(f32, f32)>| Some(RoadOut { torque, texture });
+        let with = |c: CarState, r: Option<RoadOut>| CarState { road: r, ..c };
+        // The bump torque joins the aligning torque (a kick left: 17% - 5%), in the device's direction.
+        let base = tyred(1.0, test_state(80.0, PEAK));
+        let e = compute(Some(&with(base, road(-0.05, None))), (0, 0), &s);
+        assert_eq!((e.spring_coeff, e.constant), (2800, 1200));
+        let mut inv = s.clone();
+        inv.axis_steer.invert = true;
+        assert_eq!(compute(Some(&with(base, road(-0.05, None))), (0, 0), &inv).constant, -1200);
+        // Its grain replaces the off-road texture (one texture channel), on the road too; none: no shake.
+        let mut off = test_state(80.0, 0.0);
+        if let Some(w) = off.wheels[0].as_mut() {
+            w.offroad = true;
+            w.material = 0x15;
+        }
+        let e = compute(Some(&with(tyred(1.0, off), road(0.0, Some((0.02, 15.0))))), (0, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us, e.constant), (200, 66_667, 0));
+        let e = compute(Some(&with(tyred(1.0, off), road(0.0, None))), (0, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us), (0, 0));
+        let e = compute(Some(&with(tyred(1.0, test_state(80.0, 0.0)), road(0.0, Some((0.003, 14.0))))), (0, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us), (30, 71_429), "asphalt grain");
+        // road_feel = 0: the road is ignored, exactly as before; no tyres: nothing from the road either.
+        let zero = Settings { road_feel: 0.0, ..s.clone() };
+        for c in [with(base, road(-0.05, Some((0.02, 15.0)))), with(tyred(1.0, off), road(0.03, None))] {
+            assert_eq!(compute(Some(&c), (0, 0), &zero), compute(Some(&CarState { road: None, ..c }), (0, 0), &zero));
+        }
+        let plain = with(car(1.0), road(0.05, Some((0.02, 15.0))));
+        assert_eq!(compute(Some(&plain), (0, 0), &s), compute(Some(&car(1.0)), (0, 0), &s));
+        // The follow drops it with the tyres.
+        assert_eq!(
+            compute_follow(Some(&with(base, road(0.05, Some((0.02, 15.0))))), (0, 0), 1200, &s),
+            compute_follow(Some(&car(1.0)), (0, 0), 1200, &s)
+        );
     }
 
     #[test]

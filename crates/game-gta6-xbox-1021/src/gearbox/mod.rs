@@ -445,6 +445,7 @@ pub fn player_car() -> Option<CarState> {
         mass_kg: None,
         jolt: None,
         tyres: None,
+        road: None,
     })
 }
 

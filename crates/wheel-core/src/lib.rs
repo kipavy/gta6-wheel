@@ -6,6 +6,7 @@ pub mod impact;
 pub mod log;
 pub mod menu;
 pub mod pedals;
+pub mod road;
 pub mod settings;
 pub mod shaping;
 pub mod shifter;

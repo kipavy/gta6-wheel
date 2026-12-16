@@ -401,10 +401,18 @@ fn pct(v: u32) -> f32 {
 /// [`TEXTURE_MAX`] × `surface_feel` from [`TEXTURE_FULL_KMH`]; each material has its own strength (70-100%) and
 /// pitch (±2 Hz), and the strength jitters (85-100%) every [`JITTER_MS`] of game time.
 pub fn texture(kmh: f32, material: u16, game_ms: u64, surface_feel: u32) -> (f32, f32) {
-    let kmh = if kmh.is_finite() { kmh.max(0.0) } else { 0.0 };
     let h = mix(u32::from(material));
     let mat_amp = 0.7 + 0.3 * unit(h);
     let mat_hz = (unit(mix(h ^ 0x9e37_79b9)) - 0.5) * 4.0;
+    shaped_texture(kmh, material, mat_amp, mat_hz, game_ms, surface_feel)
+}
+
+/// The texture for `material` at `kmh` with its strength `mat_amp` (share of [`TEXTURE_MAX`]) and pitch offset
+/// `mat_hz` given: [`texture`] keys them on a hash of the material, the road feel (`crate::road`) on a table. The
+/// same speed curve, jitter and frequency range.
+pub fn shaped_texture(kmh: f32, material: u16, mat_amp: f32, mat_hz: f32, game_ms: u64, surface_feel: u32) -> (f32, f32) {
+    let kmh = if kmh.is_finite() { kmh.max(0.0) } else { 0.0 };
+    let h = mix(u32::from(material));
     let step = game_ms / JITTER_MS;
     let jitter = 0.85 + 0.15 * unit(mix(h ^ (step as u32).wrapping_mul(0x85eb_ca6b) ^ (step >> 32) as u32));
     let amp = pct(surface_feel) * TEXTURE_MAX * (kmh / TEXTURE_FULL_KMH).min(1.0) * mat_amp * jitter;

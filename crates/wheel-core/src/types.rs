@@ -92,6 +92,9 @@ pub struct CarState {
     /// The tyres, the surface and damage (phase 2, real wheel, while driving, not in auto-drive); None: no tyre
     /// effects (as before).
     pub tyres: Option<crate::tyre::TyreFeel>,
+    /// The road feel (`road_feel` > 0, with the tyres): the bump torque and the grain in place of the tyre texture;
+    /// None: as before.
+    pub road: Option<crate::road::RoadOut>,
 }
 
 /// Force-feedback effect parameters, DirectInput units (0..=10000).
