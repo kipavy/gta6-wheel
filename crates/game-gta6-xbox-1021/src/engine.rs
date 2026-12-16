@@ -132,7 +132,8 @@ mod imp {
     /// whether the engine can be stalled (hooks in place).
     pub fn set_stalled(enabled: bool, stalled: bool) -> bool {
         match STATE.load(SeqCst) {
-            0 if enabled => match install() {
+            // Not before the player drives: the mod starts before the title image is loaded.
+            0 if enabled && crate::player::wheel_vehicle_and_handle().0 != 0 => match install() {
                 Ok(base) => {
                     wheel_core::log::line(format!("stall: engine hooks installed (base {base:#x})"));
                     STATE.store(1, SeqCst);
