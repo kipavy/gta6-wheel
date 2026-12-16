@@ -87,7 +87,7 @@ pub(crate) struct DriveOut {
     pub gear: Option<i32>,
     /// The pedals routed by gear, with the speed from this source (None: stock).
     pub routing: Option<SpeedSource>,
-    /// R13: the brake holds the stopped car with the game's handbrake (pad RB pressed on the virtual pad).
+    /// R13: the brake holds the stopped car with the game's handbrake (pad A pressed on the virtual pad).
     pub handbrake: bool,
     /// R13's state, for the next tick.
     pub hold: pedals::HoldState,
@@ -96,8 +96,8 @@ pub(crate) struct DriveOut {
     pub cut: bool,
 }
 
-/// The pad's right shoulder: the game's handbrake in a car.
-pub(crate) const XI_RB: u16 = 0x0200;
+/// The pad's A: the game's handbrake in a car (GTA VI; RB held in a stopped car is a gesture, not the handbrake).
+pub(crate) const XI_HANDBRAKE: u16 = 0x1000;
 
 /// A value's changes for the log, at most one line per `every_ms`: a change back within that time is never told
 /// (run 5: the pedal source line flapped many times a second).
@@ -503,7 +503,7 @@ pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
             pad = fakewheel::pass_through(real, pad);
         }
     }
-    // R13: at a stop the brake holds the car with the handbrake (ORed with whatever already presses RB).
+    // R13: at a stop the brake holds the car with the handbrake (ORed with whatever already presses A).
     // Judged on the trusted matrix speed only, measured and predicted (never the gearbox estimate, nor the forward
     // estimate replacing a backward spike above).
     let measured = d.matrix.map(|(v, _)| v);
@@ -515,7 +515,7 @@ pub(crate) fn drive_pad(d: &Driving) -> DriveOut {
     };
     let handbrake = hold.held;
     if handbrake {
-        pad.buttons |= XI_RB;
+        pad.buttons |= XI_HANDBRAKE;
     }
     // In a forward gear or neutral the handbrake alone does not hold a car driven at idle: the drive is cut too.
     let cut = pedals::hold_cuts_drive(gear, hold);
@@ -595,6 +595,9 @@ mod tests {
 
     const XI_LB: u16 = 0x0100;
     const XI_A: u16 = 0x1000;
+    const XI_B: u16 = 0x2000;
+    /// RB: a gesture in a stopped car in GTA VI; the hold must never press it.
+    const XI_RB: u16 = 0x0200;
 
     fn input(gas: f32, brake: f32) -> WheelInput {
         WheelInput { steer: 0.0, gas, brake, clutch: 0.0, buttons: 0, pov: None }
@@ -743,7 +746,7 @@ mod tests {
         for (gear, matrix) in stops.into_iter().chain([(-1, (0.5, 0.0)), (-1, (-2.0, 0.0))]) {
             let d = tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(gear), car(gear), Some(matrix));
             assert!(d.handbrake, "gear {gear} {matrix:?}");
-            assert_eq!((d.pad.lt, d.pad.rt, d.pad.buttons & XI_RB), (0, 0, XI_RB), "gear {gear}");
+            assert_eq!((d.pad.lt, d.pad.rt, d.pad.buttons & (XI_HANDBRAKE | XI_RB)), (0, 0, XI_HANDBRAKE), "gear {gear}");
             // A forward gear or neutral: the drive is cut too (the handbrake alone does not hold a car at idle).
             assert_eq!(d.cut, gear >= 0, "gear {gear} {matrix:?}");
         }
@@ -753,7 +756,7 @@ mod tests {
         // (-100 km/h per s) neither. Nor in an impact (20 km/h, -2000 km/h per s).
         for matrix in [(5.0, -100.0), (3.6, -100.0), (20.0, -2000.0)] {
             let d = tick(0.0, 1.0, GearMode::HPattern, GearCommand::Hold(2), car(2), Some(matrix));
-            assert!(!d.handbrake && d.pad.buttons & XI_RB == 0, "{matrix:?}");
+            assert!(!d.handbrake && d.pad.buttons & XI_HANDBRAKE == 0, "{matrix:?}");
         }
         // The gearbox estimate (no trusted matrix; its creep reads 0): never.
         let d = tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(2), car(2), None);
@@ -791,7 +794,7 @@ mod tests {
             tick(0.0, 0.8, GearMode::HPattern, GearCommand::Hold(1), None, Some((0.0, 0.0))),
         ];
         for (i, d) in off.iter().enumerate() {
-            assert!(!d.handbrake && d.pad.buttons & XI_RB == 0, "case {i}: {d:?}");
+            assert!(!d.handbrake && d.pad.buttons & XI_HANDBRAKE == 0, "case {i}: {d:?}");
             assert!(!d.cut, "case {i}: no hold, no cut");
         }
         let s = Settings::default();
@@ -809,9 +812,9 @@ mod tests {
             steer: None,
             fake_real: None,
         });
-        assert!(!on_foot.handbrake && on_foot.pad.buttons & XI_RB == 0);
-        // Fake wheel: ORed with the passed-through pad (A kept, RB added).
-        let real = PadOut { buttons: XI_A, ..PadOut::default() };
+        assert!(!on_foot.handbrake && on_foot.pad.buttons & XI_HANDBRAKE == 0);
+        // Fake wheel: ORed with the passed-through pad (B kept, A added).
+        let real = PadOut { buttons: XI_B, ..PadOut::default() };
         let fake = drive_pad(&Driving {
             input: &i,
             s: &s,
@@ -824,8 +827,8 @@ mod tests {
             steer: None,
             fake_real: Some(real),
         });
-        assert_eq!(fake.pad.buttons, XI_A | XI_RB);
-        // A real RB pressed on the pad stays pressed without the brake.
+        assert_eq!(fake.pad.buttons, XI_B | XI_HANDBRAKE);
+        // A real A (the handbrake) pressed on the pad stays pressed without the brake.
         let i = input(0.0, 0.0);
         let fake = drive_pad(&Driving {
             input: &i,
@@ -837,9 +840,9 @@ mod tests {
             matrix: Some((0.0, 0.0)),
             handbrake_held: pedals::HoldState::default(),
             steer: None,
-            fake_real: Some(PadOut { buttons: XI_RB, ..PadOut::default() }),
+            fake_real: Some(PadOut { buttons: XI_HANDBRAKE, ..PadOut::default() }),
         });
-        assert_eq!((fake.handbrake, fake.pad.buttons), (false, XI_RB));
+        assert_eq!((fake.handbrake, fake.pad.buttons), (false, XI_HANDBRAKE));
     }
 
     #[test]

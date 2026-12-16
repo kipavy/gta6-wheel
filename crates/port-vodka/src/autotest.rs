@@ -843,7 +843,7 @@ pub(crate) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drive::{self, XI_RB};
+    use crate::drive::{self, XI_HANDBRAKE};
     use wheel_core::settings::Settings;
     use wheel_core::types::{CarState, GearMode, ShifterOut};
 
@@ -883,7 +883,7 @@ mod tests {
     /// A toy car behind the user's routing: the pilot's controls go through [`drive::drive_pad`] (pedals routed by
     /// gear, R13 handbrake) and the resulting pad drives a crude GTA: LT brakes a car rolling forward and drives
     /// backward otherwise (in any gear: the game's brake-to-reverse), RT drives in a forward gear and brakes in
-    /// reverse, RB (the handbrake) stops the car, drag slows it. The engaged gear follows the command after 100 ms
+    /// reverse, A (the handbrake) stops the car, drag slows it. The engaged gear follows the command after 100 ms
     /// (N and R after `nr_delay_ms`).
     #[derive(Debug)]
     struct Sim {
@@ -1017,7 +1017,7 @@ mod tests {
             });
             let lt = f32::from(d.pad.lt) / 255.0;
             let rt = f32::from(d.pad.rt) / 255.0;
-            let handbrake = d.pad.buttons & XI_RB != 0;
+            let handbrake = d.pad.buttons & XI_HANDBRAKE != 0;
             self.hb = d.hold;
             // The crude game. R13's drive cut: no torque in a forward gear (the gear kept).
             let driven = self.gear > 0 && !d.cut;
