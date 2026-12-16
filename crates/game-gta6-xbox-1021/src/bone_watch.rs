@@ -340,15 +340,18 @@ unsafe extern "C" fn copy_called(regs: *mut crate::gearbox::hook::Regs) {
     }
     COPY_BUF.with(|b| {
         let Ok(mut b) = b.try_borrow_mut() else { return };
-        b.resize(len as usize, 0);
-        if !crate::image::read_into(src as usize, &mut b) {
+        // The game's copy may use aligned loads: our data starts at the source's alignment (mod 64).
+        b.resize(len as usize + 128, 0);
+        let k = ((src as usize).wrapping_sub(b.as_ptr() as usize)) & 63;
+        let data = &mut b[k..k + len as usize];
+        if !crate::image::read_into(src as usize, data) {
             return;
         }
-        b[off..off + 8].copy_from_slice(&FROZEN[0].load(Relaxed).to_le_bytes());
-        b[off + 8..off + 16].copy_from_slice(&FROZEN[1].load(Relaxed).to_le_bytes());
+        data[off..off + 8].copy_from_slice(&FROZEN[0].load(Relaxed).to_le_bytes());
+        data[off + 8..off + 16].copy_from_slice(&FROZEN[1].load(Relaxed).to_le_bytes());
         // SAFETY: the thunk restores rdx from here: the copy is made from our buffer, alive until this thread's
         // next copy.
-        unsafe { (*regs).rdx = b.as_ptr() as u64 };
+        unsafe { (*regs).rdx = data.as_ptr() as u64 };
         PATCHED.fetch_add(1, Relaxed);
     });
 }
