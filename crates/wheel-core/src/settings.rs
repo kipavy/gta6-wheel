@@ -186,7 +186,7 @@ fn builtin() -> Settings {
         mode_combo: Vec::new(),
         default_mode: GearMode::HPattern,
         require_clutch: false,
-        stall: false,
+        stall: true,
         buttons: Vec::new(),
         ffb: true,
         spring: 30,
@@ -536,7 +536,7 @@ default_mode = hpattern
 require_clutch = 0
 # stall = 1 (H-pattern only): the engine stalls if you let the clutch out without enough throttle or brake to a
 # stop in gear. To restart: clutch in (or neutral) and a touch of throttle.
-stall = 0
+stall = 1
 
 [buttons]
 # Wheel button -> pad button, e.g. 1=A,2=B (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW)
@@ -1129,11 +1129,11 @@ mod tests {
     }
 
     #[test]
-    fn stall_is_off_by_default_and_parses() {
-        assert!(!Settings::default().stall);
-        let (s, w) = Settings::parse("stall = 1");
-        assert!(s.stall && w.is_empty(), "{w:?}");
-        assert!(Settings::DEFAULT_INI.contains("\nstall = 0\n"), "documented in the default ini");
+    fn stall_is_on_by_default_and_parses() {
+        assert!(Settings::default().stall);
+        let (s, w) = Settings::parse("stall = 0");
+        assert!(!s.stall && w.is_empty(), "{w:?}");
+        assert!(Settings::DEFAULT_INI.contains("\nstall = 1\n"), "documented in the default ini");
     }
 
     #[test]
