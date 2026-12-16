@@ -44,7 +44,7 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
   **throttle drives backward** and the brake brakes only while rolling back; in a forward gear or neutral the brake
   brakes while rolling forward (and, on a slope, while rolling back) but never at a standstill, so **braking to a
   stop never backs the car up** (the stock game reverses on the brake at a standstill); the brake lets go a tenth of
-  a second before the stop. **At a stop the brake holds the car with the handbrake** (as if pressing the pad's RB)
+  a second before the stop. **At a stop the brake holds the car with the handbrake** (as if pressing the pad's A, the handbrake in GTA VI)
   and, in a forward gear or neutral, also cuts the drive as the clutch would (the gear stays engaged; the handbrake
   alone does not hold every car at idle), until you release the brake or press the throttle: the car stays put on a
   slope or at a light, never creeps and is never backed up by the brake. It takes over where the brake lets go

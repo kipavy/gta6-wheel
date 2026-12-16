@@ -5,6 +5,15 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+**Français**
+- Corrigé : à l'arrêt, garder le frein enfoncé faisait faire un doigt d'honneur au personnage. Pour tenir la voiture,
+  la mod appuyait sur RB (le frein à main de GTA V) ; dans GTA VI le frein à main est A (X sur PlayStation) et RB, à
+  l'arrêt, est un geste. La mod appuie maintenant sur A.
+
+**English**
+- Fixed: holding the brake at a stop made the character flip the bird. To hold the car the mod pressed RB (GTA V's
+  handbrake); in GTA VI the handbrake is A (X on PlayStation) and RB in a stopped car is a gesture. The mod now presses
+  A.
 ## v0.5.0 — 2026-12-16
 
 **Français**
