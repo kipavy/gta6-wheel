@@ -5,6 +5,26 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+## v0.6.0 — 2026-12-17
+
+**Français**
+- Calage (levier en H) : lâcher l'embrayage sans assez de gaz, ou freiner jusqu'à l'arrêt en prise sans débrayer, fait
+  caler le moteur. Pour redémarrer : embrayage enfoncé (ou point mort) et un peu de gaz. Activé par défaut ; `stall = 0`
+  ou le menu en jeu pour l'enlever.
+- Météo dans le retour de force : volant plus léger sur route mouillée ; une roue avant dans une flaque ou dans l'eau
+  fait tirer de son côté, et ça vibre. Réglage `weather_feel` (60 par défaut, 0 = désactivé), aussi dans le menu.
+- Expérimental : roue arrachée (tire de son côté si elle est à l'avant, et ça secoue). Pas encore vu en jeu.
+- Les dosages n'ont pas encore été essayés sur un vrai volant : retours bienvenus.
+
+**English**
+- Engine stall (H-pattern): letting the clutch out without enough throttle, or braking to a stop in gear without
+  declutching, stalls the engine. Restart with the clutch in (or neutral) and a touch of throttle. On by default;
+  `stall = 0` or the in-game menu to turn it off.
+- Weather in the force feedback: a lighter wheel on a wet road; a front wheel in a puddle or in water tugs to its side,
+  with a shake. Setting `weather_feel` (60 by default, 0 = off), also in the menu.
+- Experimental: torn-off wheels (a pull to its side at the front, and a shake). Not seen in game yet.
+- The strengths have not been tried on a real wheel yet: feedback welcome.
+
 ## v0.5.1 — 2026-12-16
 
 **Français**
