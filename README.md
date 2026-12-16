@@ -58,7 +58,7 @@ input, three pedals, H-shifter with clutch, and force feedback. One file dropped
   from the game's own suspension. A bump or a kerb under one front wheel is a short kick toward that side (left
   front: to the left), under both front wheels a short thud; a light grain on asphalt and a grain of its own for
   each surface off the road (grass soft, dirt rougher, undergrowth strongest; their strength from `surface_feel`).
-  Stronger with speed, nothing when stopped. `road_feel = 0` gives exactly the force feedback of v0.3.0.
+  Stronger with speed, nothing when stopped. `road_feel = 0` leaves the force feedback as before.
 
 ### Settings and diagnostics
 - `gta6_wheel.ini`, created on first start and **re-read while you play** (save, applied within half a second).
@@ -175,8 +175,8 @@ confirmer : le retour de force sur un vrai volant. La v0.3.0 (menu en jeu, resse
 - Ressenti de la route (`road_feel`, 0 à 2, 1 par défaut ; dans le menu, rubrique Pneus et route) : d'après la
   suspension du jeu, une bosse ou une bordure sous une roue avant donne un bref coup de volant de ce côté (avant
   gauche : vers la gauche), sous les deux roues avant un bref choc sourd ; un grain léger sur l'asphalte et un grain
-  propre à chaque terrain hors route. Plus fort avec la vitesse, rien à l'arrêt ; `road_feel = 0` = exactement
-  comme la v0.3.0.
+  propre à chaque terrain hors route. Plus fort avec la vitesse, rien à l'arrêt ; `road_feel = 0` : le retour de
+  force comme avant.
 - Réglages dans un fichier `.ini` modifiable en jeu.
 - Limite actuelle : pendant que le mod tourne, les manettes PlayStation ne sont pas vues (manettes Xbox et volant OK).
 - Prévu ensuite, dans l'ordre : braquage adapté à chaque véhicule, volant plus lourd selon la masse, chocs
