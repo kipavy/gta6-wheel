@@ -272,6 +272,9 @@ impl News {
 /// The seat poller, every poll: PLAYER_V published, the news logged. `autodrive`: the game drives.
 pub(crate) fn poll(news: &mut News, wheel_vehicle: u64, autodrive: bool, now: u64) -> Vec<String> {
     PROBE_V.store(wheel_vehicle, Relaxed);
+    if crate::research::on() {
+        crate::bone_watch::tick();
+    }
     let want = ANGLE_AT.load(SeqCst) != 0;
     let v = player_v(want, wheel_vehicle, autodrive);
     PLAYER_V.store(v, SeqCst);
@@ -307,6 +310,10 @@ unsafe extern "C" fn bone_rotation_entered(regs: *mut crate::gearbox::hook::Regs
     // SAFETY: the thunk's save slot for xmm3.
     let angle = unsafe { crate::gearbox::hook::saved_xmm_f32(regs, 3) };
     let args = ((r.rdx as u32 & 0xffff) << 8) | (r.r8 as u32 & 0xff);
+    let base = BASE.load(Relaxed) as u64;
+    if r.ret.wrapping_sub(base) == crate::bone_watch::MAILBOX_RET as u64 {
+        crate::bone_watch::rim_rotated(base as usize, v, r.rdx as u32 & 0xffff);
+    }
     for i in 0..SLOTS {
         let cur = SLOT_RET[i].load(Relaxed);
         let mine = cur == r.ret
@@ -351,14 +358,15 @@ pub(crate) fn research_text() -> String {
         n => SITES.get(n as usize - 1).map_or("?", |s| s.name),
     };
     format!(
-        "cabin: calls={} v={:#x} last={:#x} site={site} game={:+.1} set={:+.1} scale={:.0} deg {}",
+        "cabin: calls={} v={:#x} last={:#x} site={site} game={:+.1} set={:+.1} scale={:.0} deg {} {}",
         CALLS.swap(0, Relaxed),
         PLAYER_V.load(Relaxed),
         LAST_RCX.load(Relaxed),
         d(&LAST_GAME),
         d(&LAST_SET),
         d(&LAST_SCALE),
-        probe_text()
+        probe_text(),
+        crate::bone_watch::text()
     )
 }
 

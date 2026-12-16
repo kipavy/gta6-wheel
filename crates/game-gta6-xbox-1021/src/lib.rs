@@ -6,6 +6,7 @@
 
 mod autodrive;
 mod autodrive_scan;
+mod bone_watch;
 pub mod gearbox;
 pub mod image;
 mod impacts;
