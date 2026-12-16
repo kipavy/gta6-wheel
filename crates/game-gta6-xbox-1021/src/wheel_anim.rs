@@ -108,6 +108,51 @@ pub(crate) const SITES: [Site; 3] = [
         scaled: false,
     },
 ];
+/// The hands stay on the game's own rim (experiment, run 9): the driver's animation update (0x14548b890) runs before
+/// the vehicle's update applies the mailbox. Its call at 0x14548bbdb (`ecx = [V+0x9c]`) is redirected: for the
+/// player's vehicle the rim is put back at the game's own angle there (`SetComponentRotation` 0x14528a820, bone 0x80,
+/// axis 4, as the mailbox call), so whatever places the hands in between sees the game's rim; the mailbox call then
+/// turns it to the real wheel's angle.
+const HANDS_ID_CALL: usize = 0x0548_bbdb;
+const HANDS_ID_TARGET: usize = 0x00bb_e510;
+const HANDS_ID_AT: usize = 0x0548_bbcc;
+const HANDS_ID_CONTEXT: [u8; 0x14] = [
+    0x8b, 0x8f, 0x9c, 0x00, 0x00, 0x00, // mov ecx, [rdi+0x9c]
+    0x8a, 0x97, 0xfa, 0x00, 0x00, 0x00, // mov dl, [rdi+0xfa]
+    0x41, 0x89, 0xe8, // mov r8d, ebp
+    0xe8, 0x30, 0x29, 0x73, 0xfb, // call 0x140bbe510
+];
+/// `SetComponentRotation(V, hierarchy id, axis, angle, 1, 0, 0)` (the mailbox call's arguments).
+type SetRotation = unsafe extern "win64" fn(u64, u32, u32, f32, u8, u64, u8);
+static SET_ROTATION: AtomicU64 = AtomicU64::new(0);
+/// The player's vehicle's `[V+0x9c]` (low 32 bits) with bit 32 set; 0: none.
+static PLAYER_ID: AtomicU64 = AtomicU64::new(0);
+static RESTORES: AtomicU32 = AtomicU32::new(0);
+
+/// Before the call at 0x14548bbdb (ecx = the vehicle's `[V+0x9c]`): for the player's vehicle, while the cabin wheel
+/// follows the wheel, the rim back at the game's own angle (the last one the mailbox brought).
+///
+/// # Safety
+/// Called by the call-site thunk with its saved registers, on the game thread updating that vehicle's driver.
+#[cfg(windows)]
+unsafe extern "C" fn hands_id_called(regs: *mut crate::gearbox::hook::Regs) {
+    // SAFETY: the thunk's saved registers.
+    let id = unsafe { (*regs).rcx } as u32;
+    let player = PLAYER_ID.load(Relaxed);
+    let v = PLAYER_V.load(Relaxed);
+    if player == 0 || player as u32 != id || v == 0 || APPLIED_V.load(Relaxed) != v {
+        return;
+    }
+    let f = SET_ROTATION.load(Relaxed);
+    let game = f32::from_bits(LAST_GAME.load(Relaxed));
+    if f == 0 || !game.is_finite() {
+        return;
+    }
+    // SAFETY: the game's own function, with the arguments the mailbox call gives it, for a live vehicle.
+    unsafe { std::mem::transmute::<u64, SetRotation>(f)(v, 0x80, 4, game, 1, 0, 0) };
+    RESTORES.fetch_add(1, Relaxed);
+}
+
 /// The image base the sites were hooked in (the routine tells them apart by their return address).
 static BASE: AtomicU64 = AtomicU64::new(0);
 /// Every call through a thunk (any vehicle), and the last `rcx` seen: for the research line.
@@ -275,6 +320,13 @@ pub(crate) fn poll(news: &mut News, wheel_vehicle: u64, autodrive: bool, now: u6
     let want = ANGLE_AT.load(SeqCst) != 0;
     let v = player_v(want, wheel_vehicle, autodrive);
     PLAYER_V.store(v, SeqCst);
+    let mut id = [0u8; 4];
+    let id = if v != 0 && crate::image::read_into(v as usize + 0x9c, &mut id) {
+        u64::from(u32::from_le_bytes(id)) | 1 << 32
+    } else {
+        0
+    };
+    PLAYER_ID.store(id, Relaxed);
     news.tick(v, APPLIED_V.load(Relaxed), f32::from_bits(LAST_SCALE.load(Relaxed)), now, &COUNTS)
 }
 
@@ -351,13 +403,14 @@ pub(crate) fn research_text() -> String {
         n => SITES.get(n as usize - 1).map_or("?", |s| s.name),
     };
     format!(
-        "cabin: calls={} v={:#x} last={:#x} site={site} game={:+.1} set={:+.1} scale={:.0} deg {}",
+        "cabin: calls={} v={:#x} last={:#x} site={site} game={:+.1} set={:+.1} scale={:.0} deg restores={} {}",
         CALLS.swap(0, Relaxed),
         PLAYER_V.load(Relaxed),
         LAST_RCX.load(Relaxed),
         d(&LAST_GAME),
         d(&LAST_SET),
         d(&LAST_SCALE),
+        RESTORES.swap(0, Relaxed),
         probe_text()
     )
 }
@@ -451,6 +504,24 @@ pub(crate) unsafe fn install(base: usize, wheel_anim: bool) {
             }
             Err(e) => log::line(format!("wheel anim: {} call unavailable (not hooked: {e})", s.name)),
         }
+    }
+    // The hands on the game's own rim: only with the mailbox call hooked (the one that turns the rim back after).
+    if !INSTALLED.load(Relaxed) {
+        return;
+    }
+    let mut found = [0u8; HANDS_ID_CONTEXT.len()];
+    if !crate::image::read_into(base + HANDS_ID_AT, &mut found) || found != HANDS_ID_CONTEXT {
+        log::line(format!(
+            "wheel anim: hands unavailable (the code at base+{HANDS_ID_AT:#x} is not the expected driver animation: \
+             another build?)"
+        ));
+        return;
+    }
+    SET_ROTATION.store((base + SITES[2].target) as u64, Relaxed);
+    // SAFETY: the image's code, the call just checked (`redirect_call` checks it again).
+    match unsafe { crate::gearbox::hook::redirect_call(base + HANDS_ID_CALL, base + HANDS_ID_TARGET, hands_id_called) } {
+        Ok(()) => log::line(format!("wheel anim: hands (the game's rim for them) hooked at base+{HANDS_ID_CALL:#x}")),
+        Err(e) => log::line(format!("wheel anim: hands unavailable (not hooked: {e})")),
     }
 }
 
