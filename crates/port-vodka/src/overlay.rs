@@ -516,7 +516,7 @@ impl Painter {
         let pad = s(28.0);
         let header_h = s(26.0) + s(40.0) + s(14.0);
         let line_h = s(3.0);
-        // Six groups and 19 rows fit a 1080p client area (about 1000 px tall).
+        // Six groups and 20 rows fit a 1080p client area (about 1030 px tall).
         let group_h = s(30.0);
         let row_h = s(34.0);
         let hint_h = s(22.0);

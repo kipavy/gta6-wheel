@@ -48,6 +48,8 @@ pub const WHEEL_RANGE_DEG: (f32, f32) = (90.0, 2520.0);
 pub const STEER_RATIO: (f32, f32) = (0.0, 40.0);
 pub const IMPACT_STRENGTH: (f32, f32) = (-1.0, 1.0);
 pub const AUTODRIVE_FOLLOW_STRENGTH: (f32, f32) = (0.0, 1.0);
+/// `road_feel`: 0 (off, exactly as before) to 2 (twice the default).
+pub const ROAD_FEEL: (f32, f32) = (0.0, 2.0);
 /// The force-feedback percentages (`spring`, `damper`, `rumble`, ...): 0..=PCT_MAX.
 pub const PCT_MAX: u32 = 100;
 
@@ -117,6 +119,9 @@ pub struct Settings {
     pub surface_feel: u32,
     /// Damage feel (0..100): a flat tyre's pull and vibration.
     pub damage_feel: u32,
+    /// Road feel (0..2, 1 = 100%): bumps and kerbs from the game's suspension, and the per-surface grain (issue #1);
+    /// 0 = exactly as before.
+    pub road_feel: f32,
     pub probe: bool,
     pub probe_env: bool,
     pub fake_wheel: bool,
@@ -194,6 +199,7 @@ fn builtin() -> Settings {
         tyre_feel: 60,
         surface_feel: 50,
         damage_feel: 60,
+        road_feel: 1.0,
         probe: false,
         probe_env: false,
         fake_wheel: false,
@@ -410,6 +416,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "tyre_feel" => s.tyre_feel = parse_pct(v)?,
         "surface_feel" => s.surface_feel = parse_pct(v)?,
         "damage_feel" => s.damage_feel = parse_pct(v)?,
+        "road_feel" => s.road_feel = parse_f32(v, ROAD_FEEL.0, ROAD_FEEL.1)?,
         "probe" => s.probe = parse_bool(v)?,
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
@@ -573,6 +580,11 @@ autodrive_follow_strength = 0.3
 tyre_feel = 60
 surface_feel = 50
 damage_feel = 60
+# road_feel 0..2 (1 = 100%): the road through the steering, from the game's suspension: a bump or a kerb under one
+# front wheel is a short kick toward that side (left front: to the left), both fronts together a short thud; a light
+# grain on asphalt and a grain per surface off the road (its strength from surface_feel). Nothing when stopped.
+# 0 = exactly as before (the off-road texture only).
+road_feel = 1
 
 [debug]
 probe = 0
@@ -1088,6 +1100,23 @@ mod tests {
         for key in ["\ntyre_feel = 60\n", "\nsurface_feel = 50\n", "\ndamage_feel = 60\n"] {
             assert!(Settings::DEFAULT_INI.contains(key), "documented in the default ini: {key:?}");
         }
+    }
+
+    #[test]
+    fn road_feel_parses_from_0_to_2_default_1() {
+        let d = Settings::default();
+        assert_eq!(d.road_feel, 1.0);
+        let (s, w) = Settings::parse("road_feel = 0");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.road_feel, 0.0);
+        let (s, w) = Settings::parse("road_feel = 1.5");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.road_feel, 1.5);
+        assert_eq!(Settings::parse("road_feel = 2").0.road_feel, 2.0);
+        let (s, w) = Settings::parse("road_feel = 2.1\nroad_feel = -0.1\nroad_feel = x");
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert_eq!(s, Settings::default());
+        assert!(Settings::DEFAULT_INI.contains("\nroad_feel = 1\n"), "documented in the default ini");
     }
 
     #[test]

@@ -114,7 +114,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 19] = [
+pub const ITEMS: [Item; 20] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -194,6 +194,16 @@ pub const ITEMS: [Item; 19] = [
         kind: PCT,
         label: ("Ressenti des crevaisons", "Damage feel"),
         hint: ("Un pneu crevé tire et fait vibrer le volant", "A flat tyre pulls and shakes the wheel"),
+    },
+    Item {
+        key: "road_feel",
+        group: Group::Tyres,
+        kind: Kind::Number { range: settings::ROAD_FEEL, step: 0.1, unit: Unit::None },
+        label: ("Ressenti de la route", "Road feel"),
+        hint: (
+            "Bosses et bordures du côté de la roue, grain du revêtement (0 = désactivé)",
+            "Bumps and kerbs on the wheel's side, the surface's grain (0 = off)",
+        ),
     },
     Item {
         key: "steer_direct",
@@ -284,6 +294,7 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "tyre_feel" => Num(s.tyre_feel as f32),
         "surface_feel" => Num(s.surface_feel as f32),
         "damage_feel" => Num(s.damage_feel as f32),
+        "road_feel" => Num(s.road_feel),
         "steer_direct" => Bool(s.steer_direct),
         "steer_ratio" => Num(s.steer_ratio),
         "wheel_range_deg" => Num(s.wheel_range_deg),
@@ -878,6 +889,7 @@ mod tests {
                 "tyre_feel",
                 "surface_feel",
                 "damage_feel",
+                "road_feel",
                 "steer_direct",
                 "steer_ratio",
                 "wheel_range_deg",
@@ -1008,11 +1020,23 @@ mod tests {
     }
 
     #[test]
-    fn the_tyres_and_road_section_has_the_three_feel_settings() {
+    fn the_tyres_and_road_section_has_the_four_feel_settings() {
         assert_eq!(Group::Tyres.title(Lang::Fr), "Pneus et route");
         assert_eq!(Group::Tyres.title(Lang::En), "Tyres & road");
         let keys: Vec<&str> = ITEMS.iter().filter(|i| i.group == Group::Tyres).map(|i| i.key).collect();
-        assert_eq!(keys, ["tyre_feel", "surface_feel", "damage_feel"]);
+        assert_eq!(keys, ["tyre_feel", "surface_feel", "damage_feel", "road_feel"]);
+        // road_feel: 0..2 by 0.1, shown as a plain number (1 = 100%), in French with a comma.
+        let it = ITEMS[idx("road_feel")];
+        assert_eq!(it.label, ("Ressenti de la route", "Road feel"));
+        assert_eq!(rows(&Settings::default(), Lang::En, true)[idx("road_feel")].value, "1");
+        assert_eq!(display(it.kind, Value::Num(1.5), Lang::Fr), "1,5");
+        assert_eq!(step_value(it.kind, Value::Num(1.0), 1), Value::Num(1.1));
+        assert_eq!(step_value(it.kind, Value::Num(2.0), 1), Value::Num(2.0), "at most 2");
+        assert_eq!(step_value(it.kind, Value::Num(0.1), -1), Value::Num(0.0));
+        assert_eq!(step_value(it.kind, Value::Num(0.0), -1), Value::Num(0.0), "at least 0");
+        let mut t = Settings::default();
+        t.set("road_feel", &ini_value(it.kind, Value::Num(0.0))).unwrap();
+        assert_eq!(t.road_feel, 0.0);
         let s = Settings::default();
         let r = rows(&s, Lang::En, true);
         assert_eq!(r[idx("tyre_feel")].value, "60%");
