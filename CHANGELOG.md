@@ -1,0 +1,71 @@
+# Changelog
+
+The single source of the release notes: each `v*` tag publishes the section of the same name below as its GitHub
+release notes (the release fails if the section is missing). French first, then English.
+
+## Unreleased
+
+## v0.4.1 — 2026-12-16
+
+**Français**
+- Corrigé : la fenêtre du jeu n'était pas trouvée quand elle ne s'appelle pas `larp` (vu sous VODKA 0.7.1, fenêtre
+  `sgaWindowClass`). Le volant ne répondait pas et le menu (Origine) ne s'ouvrait pas. La mod prend maintenant la plus
+  grande fenêtre visible du jeu.
+- Lien Ko-fi dans le README.
+
+**English**
+- Fixed: the game window was not found when it is not named `larp` (seen on VODKA 0.7.1, window `sgaWindowClass`):
+  no wheel input and no menu (Home). The mod now falls back to the game's largest visible window.
+- Ko-fi link in the README.
+
+## v0.4.0 — 2026-12-16
+
+**Français**
+- Ressenti de la route (`road_feel`, 0 à 2, 1 par défaut ; menu, rubrique Pneus et route) : bosses et bordures d'après
+  la suspension du jeu (coup de volant du côté de la roue), grain de l'asphalte et de chaque terrain hors route.
+- Faux volant au clavier : U accélérer, N freiner, Y / O tourner.
+
+**English**
+- Road feel (`road_feel`, 0 to 2, default 1; menu, Tyres & road): bumps and kerbs from the game's suspension (a kick on
+  the wheel's side), the grain of asphalt and of each surface off the road.
+- Fake wheel on the keyboard: U gas, N brake, Y / O steer.
+
+## v0.3.0 — 2026-12-14
+
+**Français**
+- Retour de force des pneus : couple d'auto-alignement (volant plus léger quand l'avant glisse), texture hors route,
+  crevaisons (le volant tire et vibre), patinage. Nouvelle rubrique « Pneus et route » dans le menu.
+
+**English**
+- Tyre force feedback: self-aligning torque (lighter when the front slides), off-road texture, flat tyres (the wheel
+  pulls and shakes), wheelspin. New "Tyres & road" menu section.
+
+## v0.2.1 — 2026-12-14
+
+**Français**
+- Menu de réglages en jeu (touche Origine, ou Select + Start), en français et en anglais ; il écrit le `.ini`.
+- Corrigé : dans une voiture volée, le stick restait bloqué (détection de la conduite automatique du jeu).
+
+**English**
+- In-game settings menu (Home key, or View + Menu), in French and English; it writes the `.ini`.
+- Fixed: a dead stick in stolen cars (the game's auto-drive detection).
+
+## v0.2.0 — 2026-12-14
+
+**Français**
+- Direction 1:1 par défaut (`steer_direct = 1`) : les roues suivent exactement le volant, sans lissage du jeu.
+- Braquage par véhicule, volant plus lourd selon la masse, chocs directionnels (aussi en passager), ralentis du jeu
+  gérés, conduite automatique du jeu gérée, manettes via SDL3.
+
+**English**
+- Direct 1:1 steering by default (`steer_direct = 1`): the road wheels follow the wheel exactly, no game smoothing.
+- Per-vehicle steering lock, a heavier wheel for heavier vehicles, directional impacts (also as a passenger), the
+  game's slow motion and auto-drive handled, pads through SDL3.
+
+## v0.1.0-probe — 2026-12-14
+
+**Français**
+- Version sonde : identifie le volant (axes et boutons dans le journal) ; la voiture reste au point mort.
+
+**English**
+- Probe build: identifies the wheel (axes and buttons in the log); the car stays in neutral.
