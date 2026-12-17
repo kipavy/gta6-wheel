@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use game_gta6_xbox_1021 as game;
 use wheel_core::devices;
-use wheel_core::dinput::{Aux, Wheel, HWND as DiHwnd};
+use wheel_core::dinput::{Aux, Scanner, Wheel, HWND as DiHwnd};
 use wheel_core::pedals::{self, MatrixTrust};
 use wheel_core::settings::{InputPath, Settings, Watcher};
 use wheel_core::shaping;
@@ -356,6 +356,8 @@ pub fn run(dir: &Path) {
     let mut wheel = Wheel::new();
     // Pedals, shifter and handbrake on devices of their own (nothing without the device settings).
     let mut aux = Aux::new();
+    // Every controller, read only while the menu waits for a control to assign.
+    let mut scanner = Scanner::new();
     let mut handbrake_pulled = false;
     let mut fake = FakeWheel::new();
     let mut win = GameWindow::new();
@@ -553,7 +555,9 @@ pub fn run(dir: &Path) {
         } else {
             aux.poll(&user, hwnd.map(DiHwnd), focused, &wheel, raw.as_ref())
         };
-        handbrake_pulled = raw.as_ref().is_some_and(|r| devices::handbrake(r, &extra, &s, handbrake_pulled));
+        let binding = menu.capturing();
+        let sources = scanner.poll(binding && focused && !user.fake_wheel, &user, hwnd.map(DiHwnd), &wheel, raw.as_ref());
+        handbrake_pulled = !binding && raw.as_ref().is_some_and(|r| devices::handbrake(r, &extra, &s, handbrake_pulled));
         if raw.is_some() != had_input {
             had_input = raw.is_some();
             log::line(if had_input { "wheel input: on" } else { "wheel input: off (no wheel or not focused)" });
@@ -624,6 +628,7 @@ pub fn run(dir: &Path) {
             xinput_hooked: hooked,
             now_ms: started.elapsed().as_millis() as u64,
             direct_installed: game::direct_installed(),
+            sources: &sources,
         });
         // The research build's step marker (mark_key, or View + Up held on a pad): `mark: <n>` in both logs.
         if menu.take_mark() {
@@ -632,6 +637,10 @@ pub fn run(dir: &Path) {
         let user_input = raw.map(|r| {
             let mut i = devices::input(&r, &extra, &s);
             mask.input(&mut i);
+            if binding {
+                // The control being assigned drives nothing.
+                (i.steer, i.gas, i.brake, i.clutch, i.buttons) = (0.0, 0.0, 0.0, 0.0, 0);
+            }
             i
         });
         // The vehicle's steering lock (real wheel only; read by the game crate's poller): None keeps the phase-1

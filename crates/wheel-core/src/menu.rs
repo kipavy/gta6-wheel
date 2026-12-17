@@ -4,6 +4,7 @@
 //! reload applies it.
 
 use crate::preset::{self, FeelPreset};
+use crate::bind::{Target, TARGETS};
 use crate::settings::{self, Language, Settings};
 use crate::shaping::dpad;
 use crate::types::{GearMode, WheelInput};
@@ -63,6 +64,7 @@ pub enum Group {
     Steering,
     Autodrive,
     Gearbox,
+    Controls,
 }
 
 impl Group {
@@ -76,6 +78,7 @@ impl Group {
                 Group::Steering => ("Direction", "Steering"),
                 Group::Autodrive => ("Conduite auto du jeu", "Game's auto-drive"),
                 Group::Gearbox => ("Boîte", "Gearbox"),
+                Group::Controls => ("Commandes", "Controls"),
             },
         )
     }
@@ -556,6 +559,17 @@ pub struct Row {
     pub tone: Tone,
 }
 
+/// The row after the items, which opens the page where the controls are assigned.
+fn bind_row(lang: Lang) -> Row {
+    Row {
+        group: Group::Controls,
+        label: tr(lang, ("Assigner les commandes", "Assign controls")),
+        value: "›".to_owned(),
+        hint: tr(lang, ("Volant, pédales, levier, frein à main, palettes", "Wheel, pedals, shifter, handbrake, paddles")),
+        tone: Tone::Plain,
+    }
+}
+
 /// The rows for `s` (the menu's own copy of the settings). `direct_installed`: the direct steering hook was
 /// installed at start (else turning `steer_direct` on needs a restart, and its hint says so).
 pub fn rows(s: &Settings, lang: Lang, direct_installed: bool) -> Vec<Row> {
@@ -576,6 +590,7 @@ pub fn rows(s: &Settings, lang: Lang, direct_installed: bool) -> Vec<Row> {
                 },
             }
         })
+        .chain([bind_row(lang)])
         .collect()
 }
 
@@ -604,6 +619,17 @@ pub fn visible_rows(groups: &[Group], selected: usize, budget: i32, group_h: i32
         if (a, b) == before {
             return (a, b);
         }
+    }
+}
+
+/// The footer of the page where the controls are assigned.
+pub fn bind_footer(lang: Lang, waiting: bool, menu_key: u8) -> String {
+    let key = key_name(menu_key, lang);
+    match (lang, waiting) {
+        (Lang::Fr, false) => "A : assigner · ← : effacer · B : retour".to_owned(),
+        (Lang::En, false) => "A: assign · ←: clear · B: back".to_owned(),
+        (Lang::Fr, true) => format!("{key} ou B sur une manette : annuler"),
+        (Lang::En, true) => format!("{key} or B on a pad: cancel"),
     }
 }
 
@@ -896,6 +922,12 @@ pub enum Event {
     Closed,
     /// The item at this index changed (in the settings given to [`Menu::update`]).
     Changed(usize),
+    /// An assignment was asked for: the caller watches the devices and calls [`Menu::bound`] when it has one.
+    Bind(Target),
+    /// The assignment under way was given up.
+    BindCancelled,
+    /// A control's assignment is to be cleared.
+    Clear(Target),
 }
 
 /// The menu: open or not, the selected item, and the input trackers.
@@ -903,6 +935,10 @@ pub enum Event {
 pub struct Menu {
     open: bool,
     selected: usize,
+    /// On the page where the controls are assigned, with its own selection; and the assignment under way.
+    binding: bool,
+    bind_selected: usize,
+    waiting: Option<Target>,
     up: Repeat,
     down: Repeat,
     left: Repeat,
@@ -919,12 +955,33 @@ impl Menu {
         self.open
     }
 
+    /// The selected row of the page shown.
     pub fn selected(&self) -> usize {
-        self.selected
+        if self.binding {
+            self.bind_selected
+        } else {
+            self.selected
+        }
+    }
+
+    /// The page where the controls are assigned is shown.
+    pub fn binding(&self) -> bool {
+        self.open && self.binding
+    }
+
+    /// The control an assignment is under way for.
+    pub fn waiting(&self) -> Option<Target> {
+        self.waiting.filter(|_| self.open)
+    }
+
+    /// The assignment under way is over (made, timed out or refused).
+    pub fn bound(&mut self) {
+        self.waiting = None;
     }
 
     /// Closes it (the overlay failed); whether it was open.
     pub fn close(&mut self) -> bool {
+        (self.binding, self.waiting) = (false, None);
         std::mem::replace(&mut self.open, false)
     }
 
@@ -950,15 +1007,48 @@ impl Menu {
         let down = self.down.update(nav.down, now_ms);
         let left = self.left.update(nav.left, now_ms);
         let right = self.right.update(nav.right, now_ms);
+        if self.waiting.is_some() {
+            // Waiting for a control: the menu key or B gives up, nothing else does anything.
+            if key || back {
+                self.waiting = None;
+                return vec![Event::BindCancelled];
+            }
+            return Vec::new();
+        }
+        if self.binding && back {
+            self.binding = false;
+            return Vec::new();
+        }
         if key || combo || pad || back {
-            self.open = false;
+            (self.open, self.binding) = (false, false);
             return vec![Event::Closed];
         }
-        let n = ITEMS.len();
+        let (n, sel) = if self.binding {
+            (TARGETS.len(), &mut self.bind_selected)
+        } else {
+            (ITEMS.len() + 1, &mut self.selected)
+        };
         if up && !down {
-            self.selected = (self.selected + n - 1) % n;
+            *sel = (*sel + n - 1) % n;
         } else if down && !up {
-            self.selected = (self.selected + 1) % n;
+            *sel = (*sel + 1) % n;
+        }
+        if self.binding {
+            let Some(&t) = TARGETS.get(self.bind_selected) else { return Vec::new() };
+            if accept {
+                self.waiting = Some(t);
+                return vec![Event::Bind(t)];
+            }
+            if left && !right {
+                return vec![Event::Clear(t)];
+            }
+            return Vec::new();
+        }
+        if self.selected == ITEMS.len() {
+            if accept || (right && !left) {
+                (self.binding, self.bind_selected) = (true, 0);
+            }
+            return Vec::new();
         }
         let Some(it) = ITEMS.get(self.selected) else { return Vec::new() };
         let Some(v) = value(s, it.key) else { return Vec::new() };
@@ -1231,7 +1321,8 @@ mod tests {
     fn rows_show_labels_values_tones_and_the_restart_hint() {
         let s = Settings::default();
         let r = rows(&s, Lang::En, true);
-        assert_eq!(r.len(), ITEMS.len());
+        assert_eq!(r.len(), ITEMS.len() + 1);
+        assert_eq!(r[ITEMS.len()].label, "Assign controls");
         assert_eq!((r[0].label, r[0].value.as_str(), r[0].tone), ("Force feedback", "On", Tone::On));
         assert_eq!((r[1].value.as_str(), r[1].tone), ("30%", Tone::Plain));
         let d = idx("steer_direct");
@@ -1477,6 +1568,9 @@ mod tests {
         tick(&mut m, none, 612, &mut s);
         tick(&mut m, Nav { up: true, ..none }, 616, &mut s);
         tick(&mut m, none, 620, &mut s);
+        assert_eq!(m.selected(), ITEMS.len(), "the last row assigns the controls");
+        tick(&mut m, Nav { up: true, ..none }, 621, &mut s);
+        tick(&mut m, none, 622, &mut s);
         assert_eq!(m.selected(), ITEMS.len() - 1);
         assert_eq!(tick(&mut m, Nav { accept: true, ..none }, 624, &mut s), [Event::Changed(ITEMS.len() - 1)]);
         assert!(s.require_clutch);
@@ -1495,6 +1589,47 @@ mod tests {
         assert_eq!(m.selected(), ITEMS.len() - 1);
         tick(&mut m, none, 644, &mut s);
         assert_eq!(tick(&mut m, key, 648, &mut s), [Event::Closed], "the same key closes");
+    }
+
+    #[test]
+    fn the_bind_page_asks_clears_cancels_and_goes_back() {
+        let mut s = Settings::default();
+        let mut m = Menu::default();
+        let none = Nav::default();
+        let mut t = 0;
+        let mut press = |m: &mut Menu, nav: Nav, s: &mut Settings| {
+            t += 1000;
+            let e = m.update(&nav, t, s);
+            m.update(&none, t + 4, s);
+            e
+        };
+        press(&mut m, Nav { key: true, ..none }, &mut s);
+        press(&mut m, Nav { up: true, ..none }, &mut s);
+        assert_eq!(m.selected(), ITEMS.len());
+        assert_eq!(press(&mut m, Nav { accept: true, ..none }, &mut s), []);
+        assert!(m.binding());
+        assert_eq!(m.selected(), 0);
+        press(&mut m, Nav { down: true, ..none }, &mut s);
+        assert_eq!(press(&mut m, Nav { accept: true, ..none }, &mut s), [Event::Bind(Target::Gas)]);
+        assert_eq!(m.waiting(), Some(Target::Gas));
+        // While waiting: navigation does nothing, B gives up and the page stays.
+        assert_eq!(press(&mut m, Nav { down: true, ..none }, &mut s), []);
+        assert_eq!(m.selected(), 1);
+        assert_eq!(press(&mut m, Nav { back: true, ..none }, &mut s), [Event::BindCancelled]);
+        assert!(m.binding() && m.waiting().is_none());
+        // The menu key gives up too, without closing.
+        press(&mut m, Nav { accept: true, ..none }, &mut s);
+        assert_eq!(press(&mut m, Nav { key: true, ..none }, &mut s), [Event::BindCancelled]);
+        assert!(m.is_open());
+        assert_eq!(press(&mut m, Nav { left: true, ..none }, &mut s), [Event::Clear(Target::Gas)]);
+        press(&mut m, Nav { accept: true, ..none }, &mut s);
+        m.bound();
+        assert!(m.waiting().is_none());
+        // B goes back to the settings, then closes.
+        assert_eq!(press(&mut m, Nav { back: true, ..none }, &mut s), []);
+        assert!(m.is_open() && !m.binding());
+        assert_eq!(press(&mut m, Nav { back: true, ..none }, &mut s), [Event::Closed]);
+        assert_eq!(s, Settings::default(), "the page itself changes no setting");
     }
 
     #[test]
