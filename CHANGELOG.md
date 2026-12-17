@@ -5,6 +5,23 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+## v0.7.0 — 2026-12-17
+
+**Français**
+- Bateaux : le volant barre les bateaux (accélérateur = en avant, frein = en arrière). `boats = 0` pour revenir à la
+  manette / au clavier seulement.
+- Retour de force en bateau : la houle dans la barre, une claque quand la coque retombe, la barre qui devient légère en
+  l'air, un grondement quand la coque racle le fond, et les chocs comme en voiture. Réglage `boat_feel` (60 par défaut,
+  0 = désactivé), aussi dans le menu en jeu.
+- Mesuré et essayé en jeu sur un Como ; les dosages n'ont pas encore été essayés sur un vrai volant.
+
+**English**
+- Boats: the wheel steers them (throttle = ahead, brake = astern). `boats = 0` for pad / keyboard only.
+- Force feedback in a boat: the swell in the helm, a slam when the hull lands, a light helm in the air, a rumble when
+  the hull scrapes the bottom, and impacts as in a car. Setting `boat_feel` (60 by default, 0 = off), also in the
+  in-game menu.
+- Measured and tried in game on a Como; the strengths have not been tried on a real wheel yet.
+
 ## v0.6.0 — 2026-12-17
 
 **Français**

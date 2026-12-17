@@ -11,5 +11,6 @@ pub mod settings;
 pub mod shaping;
 pub mod shifter;
 pub mod stall;
+pub mod boat;
 pub mod tyre;
 pub mod types;

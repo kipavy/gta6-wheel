@@ -129,6 +129,10 @@ pub struct Settings {
     pub road_feel: f32,
     /// Rain, puddles and water through the wheel, 0..100.
     pub weather_feel: u32,
+    /// The wheel steers boats.
+    pub boats: bool,
+    /// Waves, slams and scraping through the wheel in a boat, 0..100.
+    pub boat_feel: u32,
     pub probe: bool,
     pub probe_env: bool,
     pub fake_wheel: bool,
@@ -210,6 +214,8 @@ fn builtin() -> Settings {
         damage_feel: 60,
         road_feel: 1.0,
         weather_feel: 60,
+        boats: true,
+        boat_feel: 60,
         probe: false,
         probe_env: false,
         fake_wheel: false,
@@ -429,6 +435,8 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "surface_feel" => s.surface_feel = parse_pct(v)?,
         "damage_feel" => s.damage_feel = parse_pct(v)?,
         "road_feel" => s.road_feel = parse_f32(v, ROAD_FEEL.0, ROAD_FEEL.1)?,
+        "boats" => s.boats = parse_bool(v)?,
+        "boat_feel" => s.boat_feel = parse_f32(v, 0.0, PCT_MAX as f32)?.round() as u32,
         "weather_feel" => {
             let p = parse_f32(v, 0.0, PCT_MAX as f32)?;
             s.weather_feel = p.round() as u32;
@@ -609,6 +617,10 @@ damage_feel = 60
 road_feel = 1
 # weather_feel 0..100: a lighter wheel on a wet road, a tug and a shake through puddles and water (0 = off).
 weather_feel = 60
+# boats = 1: the wheel steers boats (throttle = ahead, brake = astern). 0: pad and keyboard only, as before.
+boats = 1
+# boat_feel 0..100: waves in the helm, a slam when the hull lands, a rumble when it scrapes the bottom (0 = off).
+boat_feel = 60
 
 [debug]
 probe = 0

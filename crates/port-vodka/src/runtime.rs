@@ -416,6 +416,9 @@ pub fn run(dir: &Path) {
     // The road feel (`road_feel` > 0): the suspension's filters and each wheel's surface, fed every tick.
     let mut road_feel = wheel_core::road::RoadFeel::default();
     let mut next_tick = Instant::now();
+    let mut boat_feel = wheel_core::boat::BoatFeel::default();
+    let mut boat_at = Instant::now();
+    let mut boat_told = None;
     // The clutch stall (`stall = 1`, H-pattern), and when it last ticked.
     let mut stall = wheel_core::stall::Stall::default();
     let mut stall_at = Instant::now();
@@ -500,6 +503,9 @@ pub fn run(dir: &Path) {
         // `passenger_impacts = 1`), or idle.
         let state = drive::seat_state(seat, &s);
         let in_car = state == drive::SeatState::Driving;
+        // A boat takes the wheel's steering and pedals (stock: throttle RT, brake / astern LT), nothing of the car's.
+        let in_boat = state == drive::SeatState::Boat;
+        let at_helm = in_car || in_boat;
         let riding = state == drive::SeatState::Riding;
         if in_car != was_in_car {
             was_in_car = in_car;
@@ -509,7 +515,7 @@ pub fn run(dir: &Path) {
             riding_told = true;
             log::line("wheel riding (passenger): impacts only");
         }
-        fake.set_in_car(in_car);
+        fake.set_in_car(at_helm);
 
         if sdl_on {
             let xi = if hooked { xinput_hook::get_calls() } else { 0 };
@@ -745,12 +751,15 @@ pub fn run(dir: &Path) {
                     }
                 }
                 let matrix = motion.filter(|_| trust.trusted());
+                if in_boat {
+                    (out.mode, out.consumed) = (GearMode::Automatic, 0);
+                }
                 let d = drive::drive_pad(&drive::Driving {
                     input: &input,
                     s: &s,
                     out: &out,
-                    command,
-                    in_car,
+                    command: if in_boat { GearCommand::Automatic } else { command },
+                    in_car: at_helm,
                     car,
                     matrix,
                     // The pilot passes no real pad through (it is untouched anyway, or the test stops).
@@ -844,14 +853,14 @@ pub fn run(dir: &Path) {
         // The LX and triggers sent to the game this tick, for the research line (one relaxed store).
         game::set_commanded(user_input.map(|_| (pad.lx, pad.lt, pad.rt)));
         if hooked {
-            xinput_hook::hide_slot((user.fake_wheel && in_car).then_some(FAKE_SLOT));
+            xinput_hook::hide_slot((user.fake_wheel && at_helm).then_some(FAKE_SLOT));
             xinput_hook::set_virtual(Some(pad));
         }
         if sdl_on {
             // The SDL gamepad exists only while the wheel (or the fake wheel) drives a car; the real pads' LX and
             // triggers (LB too in fake mode, its clutch; LY too with a real wheel, as VODKA takes the whole stick
             // pushed furthest) are muted only then, and only once VODKA has our pad open. Otherwise untouched.
-            let presented = in_car && user_input.is_some();
+            let presented = at_helm && user_input.is_some();
             sdl_hook::set_virtual(presented.then_some(pad));
             sdl_hook::set_mask(presented, presented && user.fake_wheel, presented && !user.fake_wheel);
             if presented != was_presented {
@@ -879,11 +888,35 @@ pub fn run(dir: &Path) {
                 }
             }
         }
-        if in_car && user_input.is_some() && !sony_noted {
+        if at_helm && user_input.is_some() && !sony_noted {
             sony_noted = true;
             note_sony_pad();
         }
 
+        // The boat's force feedback, from its motion (the fake wheel only logs it).
+        let boat_dt = boat_at.elapsed().as_secs_f32();
+        boat_at = Instant::now();
+        let boat_out = if in_boat {
+            boat_feel.tick(game::boat_frame(), motion.map_or(0.0, |m| m.0), boat_dt)
+        } else {
+            boat_feel.reset();
+            None
+        };
+        if user.fake_wheel {
+            let key = boat_out.map(|b| (b.aground, b.airborne));
+            if key != boat_told {
+                boat_told = key;
+                if let Some(b) = boat_out {
+                    log::line(format!(
+                        "boat: fake wheel (not applied): {:.0} km/h aground={} airborne={} vib={:?}",
+                        motion.map_or(0.0, |m| m.0),
+                        u8::from(b.aground),
+                        u8::from(b.airborne),
+                        b.vib
+                    ));
+                }
+            }
+        }
         // Directional impacts: the speed thread polls the matrix finely while driving, felt with a real wheel and
         // force feedback on; in fake-wheel mode only detected and logged ("impact:" lines), to check false positives
         // with a pad. impacts = 0 leaves it exactly as before.
@@ -997,6 +1030,13 @@ pub fn run(dir: &Path) {
             // Driving with no gearbox state (electric car, gearbox not acquired yet): the spring and damper as at
             // a standstill, so the wheel is not dead.
             let mut car_ffb = if in_car { Some(car.unwrap_or_default()) } else { None };
+            if in_boat {
+                car_ffb = Some(wheel_core::types::CarState {
+                    speed_fraction: boat_out.map_or(0.0, |b| b.speed_fraction),
+                    jolt: jolt_now,
+                    ..Default::default()
+                });
+            }
             if let Some(c) = car_ffb.as_mut() {
                 if c.refused {
                     refused_until = Some(now + REFUSED_SHAKE);
@@ -1033,7 +1073,7 @@ pub fn run(dir: &Path) {
             if !matches!(mode, drive::FollowMode::Servo { .. }) {
                 follow.clear_windows();
             }
-            let effects = match (riding, mode) {
+            let mut effects = match (riding, mode) {
                 (true, _) => ffb::compute_riding(jolt_now, &s),
                 (false, drive::FollowMode::Servo { target, pos }) => {
                     let out = follow.tick(target, pos, now_ms, &s);
@@ -1063,6 +1103,9 @@ pub fn run(dir: &Path) {
                 (false, drive::FollowMode::Hold) => ffb::compute_follow(car_ffb.as_ref(), rumble, 0, &s),
                 (false, drive::FollowMode::Normal) => ffb::compute(car_ffb.as_ref(), rumble, &s),
             };
+            if let Some(b) = boat_out {
+                effects = wheel_core::boat::apply(effects, &b, &s);
+            }
             wheel.apply(&effects);
         }
 

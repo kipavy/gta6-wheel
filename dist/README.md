@@ -17,7 +17,7 @@ trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul f
   ressenti des pneus (le volant s'allège quand l'avant glisse), texture hors de la route, crevaisons (section « Pneus
   et route » du menu).
 - Le volant n'est actif que lorsque vous êtes assis **au volant** d'une voiture, camionnette, camion, bus ou quad. À
-  pied, en passager, en moto, en bateau ou en avion, il n'envoie rien et la manette / le clavier fonctionnent comme
+  pied, en passager, en moto ou en avion, il n'envoie rien et la manette / le clavier fonctionnent comme
   d'habitude (en passager, seuls les chocs se ressentent : `passenger_impacts`).
 - Les voitures électriques sont gérées (direction, pédales, retour de force) mais n'ont pas de boîte.
 
@@ -113,6 +113,8 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `damage_feel` | 60 | 0 à 100 : un pneu avant crevé tire le volant de son côté et tout pneu crevé fait vibrer le volant au rythme de la roue ; règle aussi le grondement du patinage (0 le coupe) (vrai volant ; faux volant : journalisé seulement) |
 | `road_feel` | 1 | 0 à 2 (1 = 100 %) : ressenti de la route, d'après la suspension du jeu. Une bosse ou une bordure sous une seule roue avant donne un bref coup de volant de ce côté (roue avant gauche : vers la gauche) ; sous les deux roues avant, un bref choc sourd en vibration. Ajoute un grain léger sur l'asphalte et un grain propre à chaque terrain hors route (herbe douce, terre plus rugueuse, sous-bois le plus fort ; leur force suit `surface_feel`). Plus fort avec la vitesse, rien à l'arrêt. 0 = exactement comme avant (seule la texture hors route) (vrai volant ; faux volant : journalisé seulement) |
 | `weather_feel` | 60 | Pluie, flaques, eau dans le volant : plus léger sur route mouillée, ça tire du côté de la roue dans l'eau et ça vibre (0 = désactivé) |
+| `boats` | 1 | Le volant barre les bateaux : accélérateur = en avant, frein = en arrière (0 = manette / clavier seulement) |
+| `boat_feel` | 60 | En bateau : vagues dans la barre, claque à la retombée, barre légère en l'air, grondement quand la coque racle le fond (0 = désactivé) |
 | `probe` | 0 | 1 : journalise chaque axe et bouton (mode sonde) |
 | `probe_env` | 0 | 1 : sonde d'environnement (développement) |
 | `fake_wheel` | 0 | 1 : faux volant pour tester sans volant (manette + clavier). Conduite au clavier (en voiture) : U accélère, N freine, Y / O braquent à gauche / à droite (40 %) ; sans manette, relâcher les touches rend la direction au chemin d'origine du jeu (retour au centre à la vitesse du jeu, sans à-coup). Les chocs (`impacts`) y sont détectés et journalisés (lignes « impact: »), jamais ressentis |
@@ -169,7 +171,7 @@ with clutch, paddles, force feedback. One file to copy.
 - Force feedback: centring spring that grows with speed, damping, shakes on impacts and kerbs; tyre feel (the wheel
   goes light when the front slides), a texture off the road, flat tyres (the menu's "Tyres & road" section).
 - The wheel is active only while you are the **seated driver** of a car, van, truck, bus or quad. On foot, as a
-  passenger, on a bike, boat or aircraft it sends nothing and your pad / keyboard work as usual (as a passenger only
+  passenger, on a bike or aircraft it sends nothing and your pad / keyboard work as usual (as a passenger only
   the jolts are felt: `passenger_impacts`).
 - Electric cars are supported (steering, pedals, force feedback) but have no gearbox.
 
@@ -263,6 +265,8 @@ To start, only touch `probe`; everything else has defaults.
 | `damage_feel` | 60 | 0 to 100: a flat front tyre pulls the wheel toward its side and any flat tyre shakes the wheel at the wheel's rotation rate; also sets the wheelspin rumble (0 silences it) (real wheel; fake wheel: logged only) |
 | `road_feel` | 1 | 0 to 2 (1 = 100%): the road through the steering, from the game's suspension. A bump or a kerb under one front wheel gives a short kick toward that side (left front: to the left); under both front wheels, a short thud in the vibration. Adds a light grain on asphalt and a grain of its own to each off-road surface (grass soft, dirt rougher, undergrowth strongest; their strength follows `surface_feel`). Stronger with speed, nothing when stopped. 0 = exactly as before (the off-road texture only) (real wheel; fake wheel: logged only) |
 | `weather_feel` | 60 | Rain, puddles, water in the wheel: lighter on a wet road, a tug toward the wheel in the water and a shake (0 = off) |
+| `boats` | 1 | The wheel steers boats: throttle = ahead, brake = astern (0 = pad / keyboard only) |
+| `boat_feel` | 60 | In a boat: waves in the helm, a slam when the hull lands, a light helm in the air, a rumble when the hull scrapes the bottom (0 = off) |
 | `probe` | 0 | 1: log every axis and button (probe mode) |
 | `probe_env` | 0 | 1: environment probe (development) |
 | `fake_wheel` | 0 | 1: fake wheel to test without a wheel (pad + keyboard). Keyboard driving (in the car): U gas, N brake, Y / O steer left / right (40%); with no pad, releasing the keys hands the steering back to the game's own path (back to centre at the game's pace, no jolt). Impacts (`impacts`) are detected and logged ("impact:" lines), never felt |

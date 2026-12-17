@@ -553,7 +553,7 @@ pub(crate) fn impact_vehicle() -> u64 {
 
 /// [`impact_vehicle`] from the packed word and the runtime's riding flag.
 fn impact_ptr(a: u64, riding: bool) -> u64 {
-    let wheel = wheel_ptr(a);
+    let wheel = helm_ptr(a);
     if wheel != 0 || !riding {
         return wheel;
     }
@@ -575,7 +575,7 @@ pub(crate) struct SpeedPlan {
 }
 
 pub(crate) fn speed_plan(a: u64, in_play: bool, riding: bool, impacts_on: bool) -> SpeedPlan {
-    let driving = in_play && wheel_ptr(a) != 0;
+    let driving = in_play && helm_ptr(a) != 0;
     SpeedPlan { driving, impacts: in_play && impacts_on && impact_ptr(a, riding) != 0 }
 }
 
@@ -587,6 +587,22 @@ fn wheel_ptr(a: u64) -> u64 {
     } else {
         0
     }
+}
+
+/// The vehicle whose motion is sampled (speed, impacts) and that the wheel steers: [`wheel_ptr`], or the boat the
+/// player drives. The car-only paths (gearbox, tyres, direct steering...) keep [`wheel_ptr`].
+fn helm_ptr(a: u64) -> u64 {
+    let kind = VehicleKind::from_code((a >> 48) as u8, 0);
+    if a & PRESENT != 0 && a & DRIVER != 0 && kind == VehicleKind::Boat {
+        a & PTR_MASK
+    } else {
+        wheel_ptr(a)
+    }
+}
+
+/// [`helm_ptr`] of the published seat. One atomic load.
+pub(crate) fn helm_vehicle() -> u64 {
+    helm_ptr(PUBLISHED.load(Acquire))
 }
 
 /// Reads `len` bytes at `at` if they are committed and readable.
@@ -1596,7 +1612,7 @@ pub(crate) fn ms() -> u64 {
 /// acceleration is that speed's rate of change per real second. `None` when not driving, the matrix is not
 /// plausible, or the sample is stale. Cheap: from any thread.
 pub fn vehicle_motion() -> Option<(f32, f32)> {
-    let veh = wheel_vehicle();
+    let veh = helm_vehicle();
     if veh == 0 || SPEED_VEH.load(Acquire) != veh || ms().saturating_sub(SPEED_AT.load(Acquire)) > SPEED_STALE_MS {
         return None;
     }
@@ -1621,7 +1637,7 @@ struct SpeedNews {
 /// From the poller: samples the wheel vehicle's matrix, publishes its forward speed, logs what it finds.
 #[cfg(windows)]
 fn sample_speed(track: &mut SpeedTrack, news: &mut SpeedNews, factor: f32) {
-    let veh = wheel_vehicle();
+    let veh = helm_vehicle();
     let m = if veh == 0 {
         None
     } else {
@@ -1895,6 +1911,11 @@ mod tests {
         }
         assert!(Car.drivable() && Quad.drivable());
         assert!(!Bike.drivable() && !Boat.drivable() && !Other(0).drivable());
+        let word = |kind, driver| pack(Some(PlayerVehicle { ptr: 0x1234_5670, handle: 7, driver, kind })).0;
+        assert_eq!(helm_ptr(word(Boat, true)), 0x1234_5670);
+        assert_eq!(wheel_ptr(word(Boat, true)), 0, "no car path in a boat");
+        assert_eq!(helm_ptr(word(Boat, false)), 0, "a boat passenger");
+        assert_eq!(helm_ptr(word(Bike, true)), 0);
     }
 
     #[test]
