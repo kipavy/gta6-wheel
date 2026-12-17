@@ -72,7 +72,8 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
         }
     }
 
-    // The tyres' periodic effects ride the shake channel with the game's rumble: summed, at the loudest one's period.
+    let (mut road_magnitude, mut road_period_us) = (0, 0);
+    // The tyres' periodic effects (but the road texture on a device with a channel for it) ride the shake channel with the game's rumble: summed, at the loudest one's period.
     // Their frequencies run in game time (slowed in slow motion, as the jolts are).
     if let Some((t, factor)) = tyre {
         let factor = if factor.is_finite() { factor.clamp(TIME_FACTOR_MIN, 1.0) } else { 1.0 };
@@ -91,7 +92,14 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
             let hz = (hz * factor).round().max(1.0);
             (mag, if hz.is_finite() && hz > 0.0 { (1e6 / hz).round().min(u32::MAX as f32) as u32 } else { 0 })
         };
-        for (share, hz) in [t.texture, t.flat_vib].into_iter().flatten() {
+        let own = road.is_some() && car.road_channel;
+        if let Some((share, hz)) = t.texture.filter(|_| own) {
+            let (m, p) = periodic(share, hz);
+            if m > 0 && p > 0 {
+                (road_magnitude, road_period_us) = (m.min(10_000), p);
+            }
+        }
+        for (share, hz) in [t.texture.filter(|_| !own), t.flat_vib].into_iter().flatten() {
             let (m, p) = periodic(share, hz);
             add(m, p);
         }
@@ -118,7 +126,7 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
     // stays). While a jolt plays the shakes are silenced (the kick is felt clean).
     let room = (10_000 - spring_coeff).max(0);
     if jolt.clamp(-room, room) != 0 {
-        shake_magnitude = 0;
+        (shake_magnitude, road_magnitude) = (0, 0);
     }
     let sum = jolt.saturating_add(tyre_force);
     let constant = if s.soft_clip { soft_clip(sum, room) } else { sum.clamp(-room, room) };
@@ -129,6 +137,8 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
         damper_coeff,
         shake_magnitude: shake_magnitude.min(10_000),
         shake_period_us,
+        road_magnitude,
+        road_period_us,
         constant,
     }
 }
@@ -1386,6 +1396,55 @@ mod tests {
             compute_follow(Some(&with(base, road(0.05, Some((0.02, 15.0))))), (0, 0), 1200, &s),
             compute_follow(Some(&car(1.0)), (0, 0), 1200, &s)
         );
+    }
+
+    #[test]
+    fn the_road_texture_has_its_own_channel_where_the_device_has_one() {
+        use crate::road::RoadOut;
+        let s = ts();
+        let car_with = |channel: bool, t: TyreState| CarState {
+            road: Some(RoadOut { torque: 0.0, texture: Some((0.02, 15.0)) }),
+            road_channel: channel,
+            ..tyred(1.0, t)
+        };
+        let plain = test_state(80.0, 0.0);
+        // Alone: on its channel, nothing on the shake.
+        let e = compute(Some(&car_with(true, plain)), (0, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us, e.road_magnitude, e.road_period_us), (0, 0, 200, 66_667));
+        // With the game's rumble: no longer masked, each at its own period.
+        let e = compute(Some(&car_with(true, plain)), (65_535, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us, e.road_magnitude, e.road_period_us), (5000, 60_000, 200, 66_667));
+        // No second effect: merged exactly as before.
+        let e = compute(Some(&car_with(false, plain)), (65_535, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us, e.road_magnitude, e.road_period_us), (5200, 60_000, 0, 0));
+        // The other tyre vibrations stay on the shake.
+        let burnout = TyreState { burnout: true, ..plain };
+        let e = compute(Some(&car_with(true, burnout)), (0, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us, e.road_magnitude), (1000, SPIN_PERIOD_US, 200));
+        // Game time, as the shake.
+        let mut slow = car_with(true, plain);
+        if let Some(t) = slow.tyres.as_mut() {
+            t.time_factor = 0.2;
+        }
+        assert_eq!(compute(Some(&slow), (0, 0), &s).road_period_us, 333_333);
+        // A jolt silences it too.
+        let hit = CarState { jolt: Some((jolt(1.0, 1.0, 100, false), 10)), ..car_with(true, plain) };
+        assert_eq!(compute(Some(&hit), (0, 0), &s).road_magnitude, 0);
+        // road_feel = 0: the channel changes nothing, the tyre texture stays on the shake.
+        let zero = Settings { road_feel: 0.0, ..s.clone() };
+        let mut off = plain;
+        if let Some(w) = off.wheels[0].as_mut() {
+            w.offroad = true;
+            w.material = 0x15;
+        }
+        let e = compute(Some(&car_with(true, off)), (0, 0), &zero);
+        assert_eq!(e, compute(Some(&car_with(false, off)), (0, 0), &zero));
+        assert!(e.shake_magnitude > 0 && e.road_magnitude == 0);
+        // Force feedback off, the follow, riding: nothing on it.
+        let none = Settings { ffb: false, ..s.clone() };
+        assert_eq!(compute(Some(&car_with(true, plain)), (0, 0), &none), Effects::default());
+        assert_eq!(compute_follow(Some(&car_with(true, plain)), (0, 0), 0, &s).road_magnitude, 0);
+        assert_eq!(compute_riding(None, &s).road_magnitude, 0);
     }
 
     #[test]

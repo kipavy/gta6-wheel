@@ -409,6 +409,16 @@ mod win {
     /// The constant-force "created" line is logged once per session, not on every device reopen.
     static CONSTANT_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+    /// "Second periodic effect created / refused" is logged once per session.
+    static ROAD_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ROAD_REFUSED_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    fn road_refused(what: &str, e: &Error) {
+        if !ROAD_REFUSED_TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::line(format!("ffb: second sine effect {what} ({e}): the road texture shares the vibration effect"));
+        }
+    }
+
     /// The force-feedback effects (each one optional: a device may refuse one).
     struct Fx {
         spring: Option<IDirectInputEffect>,
@@ -426,6 +436,12 @@ mod win {
         constant: Option<IDirectInputEffect>,
         constant_tried: bool,
         constant_sent: Paced<i32>,
+        /// The road texture's own sine: created the first time it is wanted (never with `road_feel = 0`), tried once
+        /// per opened device; None with `road_tried`: the device refused it, the texture shares `shake`.
+        road: Option<IDirectInputEffect>,
+        road_tried: bool,
+        road_sent: Paced<(u32, u32)>,
+        road_period: u32,
         /// The steering axis the effects are on (an offset in our data format).
         axis_ofs: u32,
         /// Time origin of the pacing.
@@ -434,7 +450,38 @@ mod win {
 
     impl Fx {
         fn all(&self) -> impl Iterator<Item = &IDirectInputEffect> {
-            self.spring.iter().chain(self.damper.iter()).chain(self.shake.iter()).chain(self.constant.iter())
+            self.spring.iter().chain(self.damper.iter()).chain(self.shake.iter()).chain(self.constant.iter()).chain(self.road.iter())
+        }
+
+        /// Whether the road texture has its own effect, creating it (at zero) and starting it the first time it is
+        /// `wanted`. The constant force is created first: on a device short of effect slots it matters more.
+        fn road(&mut self, device: &IDirectInputDevice8W, wanted: bool) -> bool {
+            if wanted && !self.road_tried && self.shake.is_some() {
+                self.constant(device);
+                let mut p = periodic(0, DEFAULT_SHAKE_PERIOD_US);
+                let size = size_of::<DIPERIODIC>() as u32;
+                let made = create_effect(device, &GUID_Sine, self.axis_ofs, (&mut p as *mut DIPERIODIC).cast(), size)
+                    // SAFETY: an effect of our device, which is acquired (checked by the caller). A device out of
+                    // slots may only say so here.
+                    .and_then(|e| unsafe { e.Start(1, 0) }.map(|()| e));
+                match made {
+                    Ok(e) => {
+                        self.road_tried = true;
+                        self.road_sent.reset();
+                        self.road = Some(e);
+                        if !ROAD_TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            log::line("ffb: second sine effect created: the road texture has its own vibration effect");
+                        }
+                    }
+                    // Focus lost this instant: tried again once reacquired.
+                    Err(e) if is_lost(e.code()) => {}
+                    Err(e) => {
+                        self.road_tried = true;
+                        road_refused("refused", &e);
+                    }
+                }
+            }
+            self.road.is_some()
         }
 
         /// The constant-force effect, created (at zero) and started the first time it is needed.
@@ -463,10 +510,18 @@ mod win {
         }
 
         fn start(&mut self) {
+            // SAFETY: an effect of our device, which has just been acquired.
+            if let Some(Err(e)) = self.road.as_ref().map(|x| unsafe { x.Start(1, 0) }) {
+                if !is_lost(e.code()) {
+                    self.road = None;
+                    road_refused("not restarted", &e);
+                }
+            }
             for e in self.all() {
                 // SAFETY: an effect of our device, which has just been acquired.
                 let _ = unsafe { e.Start(1, 0) };
             }
+            self.road_sent.reset();
             self.spring_sent.reset();
             self.damper_sent.reset();
             self.shake_sent.reset();
@@ -509,6 +564,10 @@ mod win {
             constant: None,
             constant_tried: false,
             constant_sent: Paced::default(),
+            road: None,
+            road_tried: false,
+            road_sent: Paced::default(),
+            road_period: DEFAULT_SHAKE_PERIOD_US,
             axis_ofs,
             epoch: Instant::now(),
         }
@@ -978,6 +1037,16 @@ mod win {
                 fx.shake_sent.record(shake, r.is_ok(), now);
                 errors.extend(r.err());
             }
+            let mut period = fx.road_period;
+            let road = (e.road_magnitude, shake_period(e.road_magnitude, e.road_period_us, &mut period));
+            if let Some(x) = fx.road.as_ref().filter(|_| fx.road_sent.due(road, now)) {
+                let r = set_params(x, &mut periodic(road.0, road.1));
+                if r.is_ok() {
+                    fx.road_period = period;
+                }
+                fx.road_sent.record(road, r.is_ok(), now);
+                errors.extend(r.err());
+            }
             // The constant force (impacts): untouched (not even created) until a jolt asks for a force, then paced
             // like the others (a jolt's start, flip and end are each at least 20 ms apart). A positive magnitude on
             // the steering axis is taken to push the wheel toward the axis's higher values (right); a wheel that
@@ -996,6 +1065,15 @@ mod win {
                 let msg = format!("ffb: SetParameters failed ({x})");
                 self.note(msg);
             }
+        }
+
+        /// Whether the road texture plays on a periodic effect of its own, to be asked before computing the effects.
+        /// `wanted`: the road feel is on (the effect is only created then). False without an acquired device, or when
+        /// the device refused a second periodic effect.
+        pub fn road_channel(&mut self, wanted: bool) -> bool {
+            let Some(o) = self.open.as_mut().filter(|o| o.acquired) else { return false };
+            let Open { fx, device, .. } = o;
+            fx.as_mut().is_some_and(|fx| fx.road(device, wanted))
         }
 
         /// Stop the effects and unacquire. Safe to call repeatedly.
