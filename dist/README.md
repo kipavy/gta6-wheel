@@ -14,8 +14,8 @@ trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul f
   jusqu'à l'arrêt n'enclenche jamais la marche arrière du jeu ; à l'arrêt, le frein tient la voiture avec le frein à
   main (pente, feu rouge) jusqu'à ce que vous relâchiez le frein ou accélériez.
 - Retour de force : rappel au centre selon la vitesse, amortissement, vibrations sur les chocs et les bordures ;
-  ressenti des pneus (le volant s'allège quand l'avant glisse), texture hors de la route, crevaisons (section « Pneus
-  et route » du menu).
+  ressenti des pneus (le volant s'allège quand l'avant glisse), texture hors de la route, crevaisons (catégorie « Route
+  et pneus » du menu).
 - Le volant n'est actif que lorsque vous êtes assis **au volant** d'une voiture, camionnette, camion, bus ou quad. À
   pied, en passager, en moto ou en avion, il n'envoie rien et la manette / le clavier fonctionnent comme
   d'habitude (en passager, seuls les chocs se ressentent : `passenger_impacts`).
@@ -26,16 +26,26 @@ trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul f
 ![Menu](https://raw.githubusercontent.com/kipavy/gta6-wheel/main/docs/menu.png)
 
 Appuyez sur **Origine** (`menu_key`, touche Home), maintenez **Affichage + Menu** une demi-seconde sur une manette
-Xbox, ou appuyez sur les boutons du volant de `menu_combo` pour ouvrir le menu en jeu ; la même chose ou **B** le ferme.
-Haut/bas (flèches, croix ou chapeau du volant) choisissent un réglage, gauche/droite le changent (maintenir pour
-répéter), **A** ou **Entrée** bascule. Chaque changement est écrit dans `gta6_wheel.ini` et appliqué en moins d'une
+Xbox, ou appuyez sur les boutons du volant de `menu_combo` pour ouvrir le menu en jeu ; la même chose le ferme.
+Les réglages sont rangés par catégorie (retour de force, route et pneus, chocs, direction, boîte et embrayage, aides à
+la conduite, affichage et LED, commandes et périphériques). Haut/bas (flèches, croix ou chapeau du volant) choisissent,
+**A** ou **Entrée** ouvre une catégorie, **B**, **Échap** ou **Retour arrière** revient (et ferme depuis la première
+page). Dans une catégorie, gauche/droite changent le réglage (maintenir pour répéter), **A** ou **Entrée** bascule. Le
+menu se rouvre sur la dernière catégorie utilisée.
+
+**Recherche** : menu ouvert, tapez au clavier (« frein », « grass »...) pour filtrer tous les réglages par nom et
+description, en français ou en anglais, sans tenir compte des accents ni des majuscules. Retour arrière efface, Échap
+quitte la recherche. À la manette ou au volant seuls, passez par les catégories.
+
+Chaque changement est écrit dans `gta6_wheel.ini` et appliqué en moins d'une
 seconde, comme si vous aviez modifié le fichier. Menu ouvert, la croix, A, B, Affichage et Menu (et le chapeau du
-volant et ses boutons associés à ceux-ci) n'arrivent pas au jeu ; direction et pédales continuent de marcher. Les
-touches du clavier arrivent quand même au jeu.
+volant et ses boutons associés à ceux-ci) n'arrivent pas au jeu ; direction et pédales continuent de marcher. Les touches
+du clavier non plus (sauf Maj, Ctrl, Alt et F1 à F12). Si le mod n'arrive pas à les cacher au jeu (voir le journal), la
+recherche, Échap et Retour arrière sont désactivés.
 
 ### Assigner les commandes
 
-Dernière ligne du menu, « Assigner les commandes » (**A**) : choisissez une commande, **A**, puis bougez-la (volant vers
+Dans « Commandes et périphériques », dernière ligne « Assigner les commandes » (**A**) : choisissez une commande, **A**, puis bougez-la (volant vers
 la droite, pédale à fond, frein à main tiré, vitesse engagée, palette pressée). Le périphérique et l'axe ou le bouton
 sont écrits dans `gta6_wheel.ini`. **Gauche** efface l'assignation, **B** revient aux réglages ; pendant l'attente, la
 touche du menu ou B sur une manette annule. Les trois pédales partagent un périphérique, les vitesses aussi. Faites-le
@@ -211,7 +221,7 @@ with clutch, paddles, force feedback. One file to copy.
   engages the game's reverse; at a stop the brake holds the car with the handbrake (slopes, lights) until you
   release the brake or press the throttle.
 - Force feedback: centring spring that grows with speed, damping, shakes on impacts and kerbs; tyre feel (the wheel
-  goes light when the front slides), a texture off the road, flat tyres (the menu's "Tyres & road" section).
+  goes light when the front slides), a texture off the road, flat tyres (the menu's "Road & tyres" category).
 - The wheel is active only while you are the **seated driver** of a car, van, truck, bus or quad. On foot, as a
   passenger, on a bike or aircraft it sends nothing and your pad / keyboard work as usual (as a passenger only
   the jolts are felt: `passenger_impacts`).
@@ -222,15 +232,25 @@ with clutch, paddles, force feedback. One file to copy.
 ![Menu](https://raw.githubusercontent.com/kipavy/gta6-wheel/main/docs/menu.png)
 
 Press **Home** (`menu_key`), hold **View + Menu** for half a second on an Xbox pad, or press the wheel buttons of
-`menu_combo` to open the in-game menu; the same again or **B** closes it. Up/down (arrows, D-pad or the
-wheel's hat) choose a setting, left/right change it (hold to repeat), **A** or **Enter** toggles. Each change is
+`menu_combo` to open the in-game menu; the same again closes it.
+The settings are in categories (force feedback, road & tyres, impacts, steering, gearbox & clutch, driving assists,
+HUD & LEDs, controls & devices). Up/down (arrows, D-pad or the wheel's hat) choose, **A** or **Enter** opens a category,
+**B**, **Esc** or **Backspace** goes back (and closes from the first page). Inside a category, left/right change the
+setting (hold to repeat), **A** or **Enter** toggles. The menu reopens on the category last used.
+
+**Search**: with the menu open, type on the keyboard ("brake", "herbe"...) to filter every setting by name and
+description, in French or English, ignoring accents and case. Backspace deletes, Esc leaves the search. With only a
+pad or a wheel, use the categories.
+
+Each change is
 written to `gta6_wheel.ini` and applied within a second, as if you had edited the file. While the menu is open the
 D-pad, A, B, View and Menu (and the wheel's hat and its buttons mapped to them) do not reach the game; steering and
-pedals keep working. The keyboard keys still reach the game.
+pedals keep working. Neither do the keyboard keys (except Shift, Ctrl, Alt and F1 to F12). If the mod cannot hide them
+from the game (see the log), the search, Esc and Backspace are off.
 
 ### Assigning controls
 
-Last row of the menu, "Assign controls" (**A**): pick a control, press **A**, then move it (wheel to the right, pedal
+In "Controls & devices", last row "Assign controls" (**A**): pick a control, press **A**, then move it (wheel to the right, pedal
 fully down, handbrake pulled, gear selected, paddle pressed). The device and the axis or button are written to
 `gta6_wheel.ini`. **Left** clears the assignment, **B** goes back to the settings; while it waits, the menu key or B on
 a pad cancels. The three pedals share one device, and so do the gears. Do it with the car stopped.

@@ -3,7 +3,7 @@
 
 use crate::devices::pick_aux;
 use crate::dinput::Dev;
-use crate::menu::{Group, Lang, Row, Tone};
+use crate::menu::{Lang, Row, Tone};
 use crate::settings::{Axis, AxisMap, Settings};
 use crate::types::RawWheel;
 
@@ -337,7 +337,7 @@ pub fn rows(s: &Settings, lang: Lang, waiting: Option<Target>) -> Vec<Row> {
             let (idle, busy) = t.hints();
             let on = waiting == Some(t);
             Row {
-                group: Group::Controls,
+                sub: None,
                 label: tr(t.label()),
                 value: if on { "...".to_owned() } else { value_text(t, s, lang) },
                 hint: tr(if on { busy } else { idle }),

@@ -15,9 +15,11 @@ use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 use crate::overlay::{self, Frame};
-use crate::{sdl_hook, xinput_hook};
+use crate::{keys, sdl_hook, xinput_hook};
 
+const VK_BACK: i32 = 0x08;
 const VK_RETURN: i32 = 0x0D;
+const VK_ESCAPE: i32 = 0x1B;
 const VK_LEFT: i32 = 0x25;
 const VK_UP: i32 = 0x26;
 const VK_RIGHT: i32 = 0x27;
@@ -30,9 +32,12 @@ fn key_down(vk: i32) -> bool {
     (unsafe { GetAsyncKeyState(vk) }) as u16 & 0x8000 != 0
 }
 
-/// The keyboard: arrows, Enter and the menu key. Not Escape: the game gets it too and opens its pause menu.
-fn keyboard(menu_key: u8) -> Nav {
+/// The keyboard: arrows, Enter and the menu key; Escape and Backspace only when keys are hidden from the game
+/// (`hidden`: else the game would get them too, Escape opening its pause menu).
+fn keyboard(menu_key: u8, hidden: bool) -> Nav {
     Nav {
+        esc: hidden && key_down(VK_ESCAPE),
+        erase: hidden && key_down(VK_BACK),
         up: key_down(VK_UP),
         down: key_down(VK_DOWN),
         left: key_down(VK_LEFT),
@@ -71,6 +76,7 @@ pub struct MenuRt {
     /// The last write failed (told once until a write succeeds).
     write_failing: bool,
     masker: Masker,
+    keys: keys::Keyboard,
     path: PathBuf,
     ui_langid: u16,
     lang: Lang,
@@ -95,6 +101,7 @@ impl MenuRt {
             pending: Pending::default(),
             write_failing: false,
             masker: Masker::default(),
+            keys: keys::Keyboard::default(),
             path,
             ui_langid,
             lang: menu::resolve_language(user.language, ui_langid),
@@ -207,6 +214,7 @@ impl MenuRt {
             if self.menu.close() {
                 log::line("menu: closed");
             }
+            self.keys.tick(false);
             self.flush(t.now_ms);
             // The overlay told closed too: it never redraws a frozen menu.
             let game = t.game.map_or(0, |h| h as usize);
@@ -228,14 +236,18 @@ impl MenuRt {
         let pads = self.pads(t.sdl_on, t.xinput_hooked);
         self.mark_tick(t, pads);
         let mut nav = Nav::default();
+        let typed = self.keys.typed(t.focused && self.menu.is_open(), t.game);
         if t.focused {
-            nav = keyboard(t.user.menu_key).or(menu::pad_nav(pads));
+            nav = keyboard(t.user.menu_key, self.keys.hiding()).or(menu::pad_nav(pads));
             // Not while a control is being assigned: a wheel button mapped to B would give it up.
             if let Some(w) = t.wheel.filter(|_| !self.capturing()) {
                 nav = nav.or(menu::wheel_nav(w.buttons, w.pov, t.user));
             }
         }
-        for e in self.menu.update(&nav, t.now_ms, &mut self.working) {
+        let events = self.menu.update_typed(&nav, &typed, t.now_ms, &mut self.working);
+        // After the update: a key that closed the menu stays hidden until released.
+        self.keys.tick(t.focused && self.menu.is_open());
+        for e in events {
             match e {
                 Event::Opened => {
                     overlay::start();
@@ -268,15 +280,12 @@ impl MenuRt {
         let frame = self.menu.is_open().then(|| Frame {
             lang: self.lang,
             selected: self.menu.selected(),
-            footer: if self.menu.binding() {
-                menu::bind_footer(self.lang, self.capturing(), t.user.menu_key)
-            } else {
-                menu::footer(self.lang, t.user.menu_key)
-            },
+            heading: self.menu.heading(self.lang),
+            footer: self.menu.footer(self.lang, t.user.menu_key),
             rows: if self.menu.binding() {
                 bind::rows(&self.working, self.lang, self.menu.waiting())
             } else {
-                menu::rows(&self.working, self.lang, t.direct_installed)
+                self.menu.rows(&self.working, self.lang, t.direct_installed)
             },
         });
         let game = t.game.map_or(0, |h| h as usize);

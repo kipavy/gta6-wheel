@@ -6,6 +6,9 @@ release notes (the release fails if the section is missing). French first, then 
 ## Unreleased
 
 **Français**
+- Menu en jeu rangé par catégories, avec une recherche : tapez au clavier, menu ouvert, pour trouver un réglage par son
+  nom ou sa description (français ou anglais, sans accents). Le menu se rouvre sur la dernière catégorie utilisée, et
+  menu ouvert les touches du clavier n'arrivent plus au jeu. Pas encore essayé en jeu.
 - Ressentis de conduite (`feel_preset`, aussi dans le menu en jeu) : sport, drift, citadine, muscle car, supercar, rallye,
   SUV. Ils modulent vos propres réglages sans les modifier.
 - Retour de force : le volant tremble quand le moteur broute avant de caler et pulse avec le démarreur (`stall_feel`) ;
@@ -27,7 +30,7 @@ release notes (the release fails if the section is missing). French first, then 
   pédales, ni forces) ; tourner le volant, appuyer sur une pédale ou un bouton du volant le reprend. `pad_takeover = 0`
   ou le menu pour l'enlever. Une manette PlayStation lue par VODKA lui-même n'est pas détectée. Pas encore essayé avec
   un vrai volant.
-- Aides à la conduite (menu en jeu, section « Aides à la conduite ») : régulateur de vitesse, limiteur de vitesse et
+- Aides à la conduite (menu en jeu, catégorie « Aides à la conduite ») : régulateur de vitesse, limiteur de vitesse et
   départ lancé, sans effet tant qu'aucun bouton ne leur est donné dans l'ini (`cruise_button`, `limiter_button`,
   `launch_button`) ; coup de gaz au rétrogradage, coupure des gaz en montant un rapport et aide au contre-braquage,
   désactivés par défaut.
@@ -39,6 +42,9 @@ release notes (the release fails if the section is missing). French first, then 
   bases MOZA (Pit House fermé). Pas encore essayé sur du matériel.
 
 **English**
+- The in-game menu is in categories, with a search: type on the keyboard while it is open to find a setting by its name
+  or description (French or English, accents ignored). It reopens on the category last used, and while it is open the
+  keyboard keys no longer reach the game. Not tried in game yet.
 - Driving-feel presets (`feel_preset`, also in the in-game menu): sport, drift, city, muscle, supercar, rally, SUV. They
   scale your own settings without changing them.
 - Force feedback: a shudder as the engine lugs before a stall and a pulse with the starter (`stall_feel`); a light wheel

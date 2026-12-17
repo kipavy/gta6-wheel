@@ -563,8 +563,8 @@ pub fn run(dir: &Path) {
             // On the SDL path the real pad is the first SDL pad (raw, before masking); else XInput slot 0.
             let sdl_pad = if sdl_live { sdl_hook::real_pad() } else { None };
             Some(match sdl_pad {
-                Some(p) => fake.read_pad(p, focused, user.fake_mode_key),
-                None => fake.read(FAKE_SLOT, focused, user.fake_mode_key),
+                Some(p) => fake.read_pad(p, focused && !menu.is_open(), user.fake_mode_key),
+                None => fake.read(FAKE_SLOT, focused && !menu.is_open(), user.fake_mode_key),
             })
         } else {
             wheel.poll(&user, hwnd.map(DiHwnd), focused)
