@@ -1886,10 +1886,10 @@ mod tests {
         m.waiting = Some(Target::IndicatorLeft);
         m.bound();
         let held = Nav { left: true, ..Nav::default() };
-        assert!(m.update(held, "", 1000, s).is_empty());
-        assert!(m.update(held, "", 3000, s).is_empty());
-        assert!(m.update(Nav::default(), "", 3100, s).is_empty());
-        assert!(matches!(m.update(held, "", 3200, s).as_slice(), [Event::Clear(_)]));
+        assert!(m.update(&held, 1000, s).is_empty());
+        assert!(m.update(&held, 3000, s).is_empty());
+        assert!(m.update(&Nav::default(), 3100, s).is_empty());
+        assert!(matches!(m.update(&held, 3200, s).as_slice(), [Event::Clear(_)]));
     }
 
     #[test]
