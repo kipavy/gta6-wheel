@@ -152,7 +152,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 47] = [
+pub const ITEMS: [Item; 49] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -482,6 +482,20 @@ pub const ITEMS: [Item; 47] = [
         ),
     },
     Item {
+        key: "freewheel",
+        group: Group::Gearbox,
+        kind: Kind::Toggle,
+        label: ("Roue libre", "Freewheel"),
+        hint: ("Au point mort ou embrayé, la voiture roule librement, même en pente", "In neutral or with the clutch in, the car rolls freely, on a slope too"),
+    },
+    Item {
+        key: "creep",
+        group: Group::Gearbox,
+        kind: Kind::Toggle,
+        label: ("Ralenti en 1re", "Idle creep"),
+        hint: ("Embrayage lâché doucement en 1re ou marche arrière : la voiture avance seule", "Clutch let out slowly in 1st or reverse: the car creeps on its own"),
+    },
+    Item {
         key: "clutch_bite",
         group: Group::Gearbox,
         kind: Kind::Toggle,
@@ -570,6 +584,8 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "default_mode" => Mode(s.default_mode),
         "require_clutch" => Bool(s.require_clutch),
         "stall" => Bool(s.stall),
+        "freewheel" => Bool(s.freewheel),
+        "creep" => Bool(s.creep),
         "clutch_bite" => Bool(s.clutch_bite),
         "clutch_bite_point" => Num(s.clutch_bite_point as f32),
         "gear_grind" => Bool(s.gear_grind),
@@ -1617,6 +1633,8 @@ mod tests {
                 "default_mode",
                 "shift_leds",
                 "stall",
+                "freewheel",
+                "creep",
                 "clutch_bite",
                 "clutch_bite_point",
                 "gear_grind",

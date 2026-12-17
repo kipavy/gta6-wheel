@@ -181,6 +181,7 @@ mod tests {
             let mut stalled = false;
             for _ in 0..100 {
                 let i = crate::stall::StallIn {
+                    creeping: false,
                     gear: 1,
                     clutch_in: d.stall_free,
                     gas: 0.0,

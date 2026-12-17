@@ -432,6 +432,8 @@ pub fn run(dir: &Path) {
     // The clutch stall (`stall = 1`, H-pattern), and when it last ticked.
     let mut stall = wheel_core::stall::Stall::default();
     let mut stall_at = Instant::now();
+    let mut creep = wheel_core::creep::Creep::default();
+    let mut creep_at = Instant::now();
     // The driving assists, when they last ticked, and the drift counter-steer they asked for last tick.
     let mut assists = wheel_core::assists::Assists::default();
     let mut assists_at = Instant::now();
@@ -921,8 +923,35 @@ pub fn run(dir: &Path) {
                     steer,
                     &s,
                 );
+                // The idle creep, from the driver's pedals, added to the throttle the game gets.
+                let creep_dt = creep_at.elapsed().as_secs_f32();
+                creep_at = Instant::now();
+                match command {
+                    GearCommand::Hold(gear)
+                        if user.creep
+                            && in_car
+                            && !in_boat
+                            && !ad_neutral
+                            && pilot_controls.is_none()
+                            && !stall.stalled()
+                            && out.mode == GearMode::HPattern =>
+                    {
+                        creep.update(&wheel_core::creep::CreepIn {
+                            gear,
+                            clutch: input.clutch,
+                            brake: input.brake,
+                            speed_kmh: matrix.map_or(0.0, |m| m.0),
+                            dt_s: creep_dt,
+                        });
+                    }
+                    _ => creep.reset(),
+                }
+                let idle_gas = match matrix {
+                    Some(m) if !out.clutch_disengaged && !handbrake_pulled => creep.throttle(m.0),
+                    _ => 0.0,
+                };
                 let d = drive::drive_pad(&drive::Driving {
-                    input: &input,
+                    input: &wheel_core::types::WheelInput { gas: input.gas.max(idle_gas), ..input },
                     s: &s,
                     out: &out,
                     command: if in_boat { GearCommand::Automatic } else { command },
@@ -981,6 +1010,7 @@ pub fn run(dir: &Path) {
                         gas: driver_gas,
                         brake: input.brake,
                         speed_kmh: matrix.map(|m| m.0),
+                        creeping: creep.active(),
                         dt_s: stall_dt,
                     }),
                     _ => stall.off(),
@@ -1013,9 +1043,36 @@ pub fn run(dir: &Path) {
                     }
                 }
                 game::set_driver(d.game_lt, d.finder_rt, command, clutch, matrix.map(|m| m.0));
-                d.pad
+                let mut pad = d.pad;
+                // Freewheel: with the drive cut and nobody braking, the trigger that keeps the game from braking.
+                // Creeping too: over the idle speed there is no idle throttle left, and the game would brake.
+                let free = command == GearCommand::Hold(0)
+                    || (clutch_drive.cut && !stall.stalled())
+                    || creep.gear().is_some();
+                if let Some(m) = matrix {
+                    if user.freewheel
+                        && free
+                        && in_car
+                        && !in_boat
+                        && !ad_neutral
+                        && pilot_controls.is_none()
+                        && command != GearCommand::Automatic
+                        && !handbrake_pulled
+                        && !d.handbrake
+                        && input.brake < 0.05
+                    {
+                        let (lt, rt) = wheel_core::creep::coast_triggers(match creep.gear() {
+                            // Stopped in reverse gear, backward is the way to go.
+                            Some(-1) if m.0 < 0.5 => -1.0,
+                            _ => m.0,
+                        });
+                        (pad.lt, pad.rt) = (pad.lt.max(lt), pad.rt.max(rt));
+                    }
+                }
+                pad
             }
             None => {
+                creep.reset();
                 for l in assists.reset("no wheel input") {
                     log::line(l);
                 }
