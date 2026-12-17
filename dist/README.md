@@ -17,7 +17,7 @@ trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul f
   ressenti des pneus (le volant s'allège quand l'avant glisse), texture hors de la route, crevaisons (section « Pneus
   et route » du menu).
 - Le volant n'est actif que lorsque vous êtes assis **au volant** d'une voiture, camionnette, camion, bus ou quad. À
-  pied, en passager, en moto, en bateau ou en avion, il n'envoie rien et la manette / le clavier fonctionnent comme
+  pied, en passager, en moto ou en avion, il n'envoie rien et la manette / le clavier fonctionnent comme
   d'habitude (en passager, seuls les chocs se ressentent : `passenger_impacts`).
 - Les voitures électriques sont gérées (direction, pédales, retour de force) mais n'ont pas de boîte.
 
@@ -171,7 +171,7 @@ with clutch, paddles, force feedback. One file to copy.
 - Force feedback: centring spring that grows with speed, damping, shakes on impacts and kerbs; tyre feel (the wheel
   goes light when the front slides), a texture off the road, flat tyres (the menu's "Tyres & road" section).
 - The wheel is active only while you are the **seated driver** of a car, van, truck, bus or quad. On foot, as a
-  passenger, on a bike, boat or aircraft it sends nothing and your pad / keyboard work as usual (as a passenger only
+  passenger, on a bike or aircraft it sends nothing and your pad / keyboard work as usual (as a passenger only
   the jolts are felt: `passenger_impacts`).
 - Electric cars are supported (steering, pedals, force feedback) but have no gearbox.
 

@@ -108,7 +108,7 @@ impl BoatFeel {
 
         let full = self.hist.front().is_some_and(|&(t, _, _)| self.t - t >= WINDOW_S * 0.8);
         let still = full
-            && range(self.hist.iter().map(|h| h.2)) < GROUND_PITCH
+            && range(self.hist.iter().map(|h| h.2)) < GROUND_PITCH + kmh.min(FULL_KMH) * 0.0001
             && range(self.hist.iter().map(|h| h.1)) < GROUND_Z_M + kmh * 0.0008;
         self.still_s = if still { self.still_s + dt } else { 0.0 };
         let aground = self.still_s >= GROUND_HOLD_S;
