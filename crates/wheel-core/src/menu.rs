@@ -3,6 +3,7 @@
 //! the debounced ini writes. The ini stays the single source of truth: a change is written to it and the settings
 //! reload applies it.
 
+use crate::preset::{self, FeelPreset};
 use crate::settings::{self, Language, Settings};
 use crate::shaping::dpad;
 use crate::types::{GearMode, WheelInput};
@@ -96,6 +97,8 @@ pub enum Kind {
     Number { range: (f32, f32), step: f32, unit: Unit },
     /// `default_mode`: left/right (and A) cycle automatic, sequential, hpattern.
     Mode,
+    /// `feel_preset`: left/right (and A) cycle the presets.
+    Preset,
 }
 
 /// One menu item: an ini key, its group, how it changes, its label and one-line hint (French, English).
@@ -114,7 +117,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 33] = [
+pub const ITEMS: [Item; 34] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -149,6 +152,13 @@ pub const ITEMS: [Item; 33] = [
         kind: Kind::Toggle,
         label: ("Poids selon la masse", "Weight by mass"),
         hint: ("Volant plus lourd dans les véhicules lourds", "A heavier wheel in heavier vehicles"),
+    },
+    Item {
+        key: "feel_preset",
+        group: Group::Ffb,
+        kind: Kind::Preset,
+        label: ("Ressenti de conduite", "Driving feel"),
+        hint: ("Module vos réglages sans les modifier (Aucun : tels quels)", "Scales your settings without changing them (Off: as they are)"),
     },
     Item {
         key: "ffb_fade_in",
@@ -377,6 +387,7 @@ pub enum Value {
     Bool(bool),
     Num(f32),
     Mode(GearMode),
+    Preset(FeelPreset),
 }
 
 /// The current value of a menu key in `s`.
@@ -397,6 +408,7 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "engine_feel" => Num(s.engine_feel as f32),
         "stall_feel" => Num(s.stall_feel as f32),
         "air_feel" => Num(s.air_feel as f32),
+        "feel_preset" => Value::Preset(s.feel_preset),
         "weight_by_mass" => Bool(s.weight_by_mass),
         "impacts" => Bool(s.impacts),
         "impact_strength" => Num(s.impact_strength),
@@ -457,6 +469,7 @@ pub fn ini_value(kind: Kind, v: Value) -> String {
         Value::Bool(b) => if b { "1" } else { "0" }.to_owned(),
         Value::Num(x) => number(x, decimals(kind)),
         Value::Mode(m) => mode_name(m).to_owned(),
+        Value::Preset(p) => p.key().to_owned(),
     }
 }
 
@@ -477,6 +490,13 @@ pub fn step_value(kind: Kind, v: Value, dir: i32) -> Value {
             let j = if dir > 0 { (i + 1) % n } else { (i + n - 1) % n };
             Value::Mode(MODES.get(j).copied().unwrap_or(m))
         }
+        (_, Value::Preset(p)) => {
+            let all = preset::ALL;
+            let i = all.iter().position(|&x| x == p).unwrap_or(0);
+            let n = all.len();
+            let j = if dir > 0 { (i + 1) % n } else { (i + n - 1) % n };
+            Value::Preset(all.get(j).copied().unwrap_or(p))
+        }
         (_, v) => v,
     }
 }
@@ -484,7 +504,7 @@ pub fn step_value(kind: Kind, v: Value, dir: i32) -> Value {
 /// A or Enter: a toggle flips, a mode cycles; a number does not change.
 pub fn accept_value(kind: Kind, v: Value) -> Option<Value> {
     match v {
-        Value::Bool(_) | Value::Mode(_) => Some(step_value(kind, v, 1)),
+        Value::Bool(_) | Value::Mode(_) | Value::Preset(_) => Some(step_value(kind, v, 1)),
         Value::Num(_) => None,
     }
 }
@@ -514,6 +534,7 @@ pub fn display(kind: Kind, v: Value, lang: Lang) -> String {
             },
         )
         .to_owned(),
+        Value::Preset(p) => tr(lang, p.label()).to_owned(),
     }
 }
 
@@ -1024,6 +1045,7 @@ mod tests {
                 "damper",
                 "rumble",
                 "weight_by_mass",
+                "feel_preset",
                 "ffb_fade_in",
                 "ffb_guard",
                 "ffb_invert",

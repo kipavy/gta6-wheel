@@ -6,6 +6,8 @@ release notes (the release fails if the section is missing). French first, then 
 ## Unreleased
 
 **Français**
+- Ressentis de conduite (`feel_preset`, aussi dans le menu en jeu) : sport, drift, citadine, muscle car, supercar, rallye,
+  SUV. Ils modulent vos propres réglages sans les modifier.
 - Retour de force : le volant tremble quand le moteur broute avant de caler et pulse avec le démarreur (`stall_feel`) ;
   volant léger quand la voiture est en l'air et choc sourd à la retombée (`air_feel`).
 - Retour de force : pulsation de l'ABS au freinage appuyé (`abs_feel`), coup bref au passage d'une vitesse (`shift_feel`),
@@ -17,6 +19,8 @@ release notes (the release fails if the section is missing). French first, then 
   à l'écran.
 
 **English**
+- Driving-feel presets (`feel_preset`, also in the in-game menu): sport, drift, city, muscle, supercar, rally, SUV. They
+  scale your own settings without changing them.
 - Force feedback: a shudder as the engine lugs before a stall and a pulse with the starter (`stall_feel`); a light wheel
   while the car is in the air and a thump when it lands (`air_feel`).
 - Force feedback: an ABS pulse under hard braking (`abs_feel`), a kick on gear changes (`shift_feel`), and the engine's

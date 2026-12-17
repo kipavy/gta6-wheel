@@ -110,11 +110,9 @@ impl GameWindow {
 
 /// The settings the wheel code runs with: the user's, or the fake wheel's overlay on them.
 fn active(s: &Settings) -> Settings {
-    if s.fake_wheel {
-        fakewheel::settings(s)
-    } else {
-        s.clone()
-    }
+    let mut out = if s.fake_wheel { fakewheel::settings(s) } else { s.clone() };
+    wheel_core::preset::apply(&mut out);
+    out
 }
 
 fn log_mode(s: &Settings) {
@@ -455,6 +453,13 @@ pub fn run(dir: &Path) {
                 } else {
                     log_speed_reduction(&n);
                 }
+            }
+            if n.feel_preset != user.feel_preset {
+                log::line(format!(
+                    "ffb: driving feel preset {}{}",
+                    n.feel_preset.key(),
+                    if n.fake_wheel { " (fake wheel: forces not applied)" } else { "" }
+                ));
             }
             if n.steer_direct != user.steer_direct {
                 log::line(direct_change_line(n.steer_direct, game::direct_installed()));

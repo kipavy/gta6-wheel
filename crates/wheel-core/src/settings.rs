@@ -118,6 +118,8 @@ pub struct Settings {
     pub stall_feel: u32,
     /// A light wheel while a car is in the air and a thump when it lands, 0..100.
     pub air_feel: u32,
+    /// Driving-feel preset: scales the force feedback and the steering ratio above and below, at run time only.
+    pub feel_preset: crate::preset::FeelPreset,
     /// The spring and damper grow with the vehicle's mass (real wheel, once the mass is read); 0 = off (as before).
     pub weight_by_mass: bool,
     /// The largest mass weight factor (1..4).
@@ -229,6 +231,7 @@ fn builtin() -> Settings {
         engine_feel: 0,
         stall_feel: 50,
         air_feel: 60,
+        feel_preset: crate::preset::FeelPreset::Off,
         weight_by_mass: true,
         weight_max: 2.0,
         impacts: true,
@@ -459,6 +462,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "engine_feel" => s.engine_feel = parse_pct(v)?,
         "stall_feel" => s.stall_feel = parse_pct(v)?,
         "air_feel" => s.air_feel = parse_pct(v)?,
+        "feel_preset" => s.feel_preset = crate::preset::FeelPreset::parse(v)?,
         "weight_by_mass" => s.weight_by_mass = parse_bool(v)?,
         "weight_max" => s.weight_max = parse_f32(v, 1.0, 4.0)?,
         "impacts" => s.impacts = parse_bool(v)?,
@@ -633,6 +637,9 @@ engine_feel = 0
 # air_feel 0..100: a car in the air makes the wheel light (any value over 0), and landing gives a thump. 0 = off.
 stall_feel = 50
 air_feel = 60
+# Driving feel: off | sport | drift | city | muscle | supercar | rally | suv. Scales your own spring, damper, tyre,
+# road and vibration values and the steering ratio while selected; the values in this file are not changed.
+feel_preset = off
 # Heavier wheel by vehicle mass (real wheel): spring and damper x (mass / 1400 kg)^0.5, at least 0.6 and at most
 # weight_max (1..4), still stronger when parked as above. Until the mass is read: x1. 0 = off.
 weight_by_mass = 1
