@@ -174,11 +174,12 @@ impl Probe {
 }
 
 #[cfg(windows)]
-pub use win::{Aux, Wheel, HWND};
+pub use win::{Aux, Scanner, Wheel, HWND};
 
 #[cfg(windows)]
 mod win {
-    use super::{choose, pick, Choice, Dev, Probe};
+    use super::{choose, is_xbox_pad, pick, Choice, Dev, Probe};
+    use crate::bind::Source;
     use crate::devices::{pick_aux, Extra};
     use crate::ffb::{shake_period, Paced, DEFAULT_SHAKE_PERIOD_US};
     use crate::log;
@@ -725,6 +726,16 @@ mod win {
             self.open.as_ref().filter(|o| !o.probe_only).map(|o| o.guid)
         }
 
+        /// The opened wheel as discovery listed it.
+        fn listed(&self) -> Option<Dev> {
+            let o = self.open.as_ref().filter(|o| !o.probe_only)?;
+            Some(self.seen.iter().find(|d| d.name == o.name).cloned().unwrap_or(Dev {
+                name: o.name.clone(),
+                ffb: true,
+                vidpid: (0, 0),
+            }))
+        }
+
         /// One tick: discovery while no device, else read it. `None` while there is no
         /// wheel, no window, or the game window is not focused (forces then released).
         pub fn poll(&mut self, s: &Settings, hwnd: Option<HWND>, focused: bool) -> Option<RawWheel> {
@@ -1147,6 +1158,70 @@ mod win {
     impl Drop for Aux {
         fn drop(&mut self) {
             self.close();
+        }
+    }
+
+    /// Every connected controller read at once, for press-to-bind: opened shared and input only while an assignment
+    /// is under way, closed otherwise. Xbox pads are left out. Same thread as [`Wheel`].
+    #[derive(Default)]
+    pub struct Scanner {
+        di: Option<IDirectInput8W>,
+        slots: Vec<(Dev, Slot)>,
+        scanned: bool,
+    }
+
+    impl Scanner {
+        pub fn new() -> Scanner {
+            Scanner::default()
+        }
+
+        /// One tick after `wheel.poll`. `on = false` closes everything and returns nothing.
+        pub fn poll(&mut self, on: bool, s: &Settings, hwnd: Option<HWND>, wheel: &Wheel, wheel_raw: Option<&RawWheel>) -> Vec<Source> {
+            let (Some(hwnd), true) = (hwnd, on) else {
+                self.close();
+                return Vec::new();
+            };
+            if !self.scanned {
+                self.scanned = true;
+                if self.di.is_none() {
+                    self.di = create_di().ok();
+                }
+                if let Some(di) = self.di.clone() {
+                    for f in enumerate(&di).unwrap_or_default() {
+                        if Some(f.guid) == wheel.instance() || is_xbox_pad(&f.dev.name) {
+                            continue;
+                        }
+                        match open(&di, &f, hwnd, s, true) {
+                            Ok(o) => {
+                                let slot = Slot { wanted: String::new(), open: Some(o), is_wheel: false, raw: None, told: false };
+                                self.slots.push((f.dev.clone(), slot));
+                            }
+                            Err(e) => log::line(format!("bind: cannot read {} ({e})", f.dev.name)),
+                        }
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            if let (Some(dev), Some(raw)) = (wheel.listed(), wheel_raw) {
+                out.push(Source { dev, wheel: true, raw: *raw });
+            }
+            for (dev, slot) in &mut self.slots {
+                if let Some(raw) = read_slot(slot, s) {
+                    out.push(Source { dev: dev.clone(), wheel: false, raw });
+                }
+            }
+            out
+        }
+
+        fn close(&mut self) {
+            for (_, slot) in &mut self.slots {
+                if let Some(o) = slot.open.take().filter(|o| o.acquired) {
+                    // SAFETY: our device; unacquiring is always allowed.
+                    let _ = unsafe { o.device.Unacquire() };
+                }
+            }
+            self.slots.clear();
+            self.scanned = false;
         }
     }
 

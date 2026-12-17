@@ -33,6 +33,14 @@ seconde, comme si vous aviez modifié le fichier. Menu ouvert, la croix, A, B, A
 volant et ses boutons associés à ceux-ci) n'arrivent pas au jeu ; direction et pédales continuent de marcher. Les
 touches du clavier arrivent quand même au jeu.
 
+### Assigner les commandes
+
+Dernière ligne du menu, « Assigner les commandes » (**A**) : choisissez une commande, **A**, puis bougez-la (volant vers
+la droite, pédale à fond, frein à main tiré, vitesse engagée, palette pressée). Le périphérique et l'axe ou le bouton
+sont écrits dans `gta6_wheel.ini`. **Gauche** efface l'assignation, **B** revient aux réglages ; pendant l'attente, la
+touche du menu ou B sur une manette annule. Les trois pédales partagent un périphérique, les vitesses aussi. Faites-le
+voiture à l'arrêt.
+
 ## Installation
 
 1. Copiez `gta6_wheel.dll` dans le dossier `VODKA\mods`.
@@ -191,6 +199,13 @@ wheel's hat) choose a setting, left/right change it (hold to repeat), **A** or *
 written to `gta6_wheel.ini` and applied within a second, as if you had edited the file. While the menu is open the
 D-pad, A, B, View and Menu (and the wheel's hat and its buttons mapped to them) do not reach the game; steering and
 pedals keep working. The keyboard keys still reach the game.
+
+### Assigning controls
+
+Last row of the menu, "Assign controls" (**A**): pick a control, press **A**, then move it (wheel to the right, pedal
+fully down, handbrake pulled, gear selected, paddle pressed). The device and the axis or button are written to
+`gta6_wheel.ini`. **Left** clears the assignment, **B** goes back to the settings; while it waits, the menu key or B on
+a pad cancels. The three pedals share one device, and so do the gears. Do it with the car stopped.
 
 ## Install
 

@@ -35,8 +35,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub struct Frame {
     pub lang: Lang,
     pub selected: usize,
-    /// `menu_key` (named in the footer: it closes the menu).
-    pub menu_key: u8,
+    /// The footer line (the keys of the page shown).
+    pub footer: String,
     pub rows: Vec<Row>,
 }
 
@@ -509,7 +509,10 @@ impl Painter {
     /// Draws the frame into a panel-sized surface and puts it on screen at the panel's place in the client rect.
     fn paint(&mut self, hwnd: HWND, (x, y, w, h): (i32, i32, i32, i32), f: &Frame) -> bool {
         // Layout, scaled by the client height (1080p = 1).
-        let k = (h as f32 / 1080.0).clamp(0.5, 4.0);
+        // Smaller when the rows would not fit the client height otherwise.
+        let groups = 1 + f.rows.windows(2).filter(|p| p.first().map(|a| a.group) != p.get(1).map(|b| b.group)).count() as i32;
+        let natural = 80.0 + 11.0 + groups as f32 * 30.0 + f.rows.len() as f32 * 34.0 + 22.0 + 56.0;
+        let k = (h as f32 / natural.max(1080.0)).clamp(0.5, 4.0);
         let s = |v: f32| (v * k).round() as i32;
         let margin = s(56.0);
         let panel_w = s(500.0).min(w - 2 * margin).max(s(200.0)).min(w).max(1);
@@ -521,7 +524,6 @@ impl Painter {
         let row_h = s(34.0);
         let hint_h = s(22.0);
         let footer_h = s(16.0) + s(40.0);
-        let groups = 1 + f.rows.windows(2).filter(|p| p.first().map(|a| a.group) != p.get(1).map(|b| b.group)).count() as i32;
         let panel_h = (header_h + line_h + s(8.0) + groups * group_h + f.rows.len() as i32 * row_h + hint_h + footer_h)
             .min(h)
             .max(1);
@@ -622,7 +624,7 @@ impl Painter {
             c.round_rect(cx0, yy, content_w, s(1.0).max(1), 0.0, 0xFFFFFF, 30);
         }
         yy += s(4.0);
-        self.text(&menu::footer(f.lang, f.menu_key), f_small, GREY, (cx0, yy, content_w, s(40.0)));
+        self.text(&f.footer, f_small, GREY, (cx0, yy, content_w, s(40.0)));
 
         // On screen.
         let Some(sf) = self.surface.as_ref() else { return false };

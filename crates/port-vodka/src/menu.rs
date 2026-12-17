@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use wheel_core::bind::{self, Capture, Source};
 use wheel_core::log;
 use wheel_core::menu::{self, Event, Held, Lang, MarkTrigger, Mask, Masker, Menu, Nav, Pending, ITEMS, XI_MARK};
 use wheel_core::settings::{self, Settings};
@@ -58,6 +59,8 @@ pub struct Tick<'a> {
     pub xinput_hooked: bool,
     pub now_ms: u64,
     pub direct_installed: bool,
+    /// Every controller's read, while an assignment is under way (else empty).
+    pub sources: &'a [Source],
 }
 
 pub struct MenuRt {
@@ -78,6 +81,8 @@ pub struct MenuRt {
     /// The research build's step marker (`mark_key`, View + Up held on a pad), and one fired not yet taken.
     mark: MarkTrigger,
     marked: bool,
+    /// The assignment under way (press-to-bind).
+    capture: Option<Capture>,
 }
 
 impl MenuRt {
@@ -98,7 +103,50 @@ impl MenuRt {
             sent: None,
             mark: MarkTrigger::default(),
             marked: false,
+            capture: None,
         }
+    }
+
+    /// An assignment is under way: the devices are to be read, and nothing driven.
+    pub fn capturing(&self) -> bool {
+        self.menu.waiting().is_some()
+    }
+
+    /// Writes an assignment (or a clearing) to the ini at once, and shows it.
+    fn write_binding(&mut self, edits: &[(&'static str, String)]) {
+        if edits.is_empty() {
+            return;
+        }
+        match settings::write_keys(&self.path, edits) {
+            Ok(()) => {
+                for (k, v) in edits {
+                    let _ = self.working.set(k, v);
+                    log::line(format!("menu: {k} = {v}"));
+                }
+            }
+            Err(e) => log::line(format!("menu: cannot write {}: {e}", self.path.display())),
+        }
+    }
+
+    fn capture_tick(&mut self, t: &Tick) {
+        let Some(target) = self.menu.waiting() else {
+            self.capture = None;
+            return;
+        };
+        let Some(c) = self.capture.as_mut() else { return };
+        if !t.focused || c.timed_out(t.now_ms) {
+            log::line("menu: assignment given up (no control moved, or the game lost focus)");
+            self.capture = None;
+            self.menu.bound();
+            return;
+        }
+        let Some(found) = c.update(t.sources, &self.working, t.now_ms) else { return };
+        log::line(format!("menu: {target:?} <- {:?} on {:?}", found.control, found.dev.name));
+        let device = bind::device_text(&found, t.sources);
+        let edits = bind::assign(target, &found, &device, &self.working);
+        self.write_binding(&edits);
+        self.capture = None;
+        self.menu.bound();
     }
 
     /// Whether a step marker fired since the last call (`research = 1` only).
@@ -178,7 +226,8 @@ impl MenuRt {
         let mut nav = Nav::default();
         if t.focused {
             nav = keyboard(t.user.menu_key).or(menu::pad_nav(pads));
-            if let Some(w) = t.wheel {
+            // Not while a control is being assigned: a wheel button mapped to B would give it up.
+            if let Some(w) = t.wheel.filter(|_| !self.capturing()) {
                 nav = nav.or(menu::wheel_nav(w.buttons, w.pov, t.user));
             }
         }
@@ -194,15 +243,37 @@ impl MenuRt {
                         self.pending.touch(it.key, t.now_ms);
                     }
                 }
+                Event::Bind(target) => {
+                    if t.user.fake_wheel {
+                        log::line("menu: controls cannot be assigned in fake-wheel mode");
+                        self.menu.bound();
+                    } else {
+                        self.capture = Some(Capture::new(target, t.now_ms));
+                    }
+                }
+                Event::BindCancelled => self.capture = None,
+                Event::Clear(target) => {
+                    let edits = bind::clear(target, &self.working);
+                    self.write_binding(&edits);
+                }
             }
         }
+        self.capture_tick(t);
         self.flush(t.now_ms);
 
         let frame = self.menu.is_open().then(|| Frame {
             lang: self.lang,
             selected: self.menu.selected(),
-            menu_key: t.user.menu_key,
-            rows: menu::rows(&self.working, self.lang, t.direct_installed),
+            footer: if self.menu.binding() {
+                menu::bind_footer(self.lang, self.capturing(), t.user.menu_key)
+            } else {
+                menu::footer(self.lang, t.user.menu_key)
+            },
+            rows: if self.menu.binding() {
+                bind::rows(&self.working, self.lang, self.menu.waiting())
+            } else {
+                menu::rows(&self.working, self.lang, t.direct_installed)
+            },
         });
         let game = t.game.map_or(0, |h| h as usize);
         let now = (game, frame);
