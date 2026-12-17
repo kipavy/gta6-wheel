@@ -440,6 +440,45 @@ impl Assists {
 }
 
 #[cfg(test)]
+mod unbound {
+    use super::*;
+
+    #[test]
+    fn the_default_assists_do_nothing_without_a_bound_button() {
+        let s = Settings::default();
+        let mut a = Assists::default();
+        for n in 0..400 {
+            let input = WheelInput {
+                steer: 0.2,
+                gas: 0.7,
+                brake: 0.0,
+                clutch: 0.0,
+                buttons: if n % 40 < 20 { u128::MAX } else { 0 },
+                pov: None,
+            };
+            let out = a.tick(
+                &AssistIn {
+                    input: &input,
+                    safe: true,
+                    gear: Some(if n < 200 { 3 } else { 2 }),
+                    manual: true,
+                    clutch_in: false,
+                    gearbox: true,
+                    revs: Some(0.8),
+                    motion: Some((if n < 100 { 0.0 } else { 80.0 }, 0.0)),
+                    lock_deg: Some(35.0),
+                    tyres: None,
+                    dt_s: 0.02,
+                },
+                &s,
+            );
+            assert_eq!(out, AssistOut { gas: 0.7, ..AssistOut::default() }, "tick {n}");
+        }
+        assert_eq!(consumed(&s), 0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

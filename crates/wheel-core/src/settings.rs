@@ -102,7 +102,7 @@ pub struct Settings {
     pub stall: bool,
     /// Picking up a gamepad pauses the wheel; touching the wheel takes over again.
     pub pad_takeover: bool,
-    /// Driving assists (all off by default), and the wheel buttons of those that need one (0 = none).
+    /// Driving assists (cruise, limiter and launch on but inert until a button is bound; the rest off), and the wheel buttons of those that need one (0 = none).
     pub cruise_control: bool,
     pub cruise_button: u8,
     pub speed_limiter: bool,
@@ -256,11 +256,11 @@ fn builtin() -> Settings {
         require_clutch: false,
         stall: true,
         pad_takeover: true,
-        cruise_control: false,
+        cruise_control: true,
         cruise_button: 0,
-        speed_limiter: false,
+        speed_limiter: true,
         limiter_button: 0,
-        launch_control: false,
+        launch_control: true,
         launch_button: 0,
         auto_blip: false,
         ignition_cut: false,
@@ -279,10 +279,10 @@ fn builtin() -> Settings {
         ffb_guard: true,
         ffb_invert: false,
         min_force: 0,
-        soft_clip: false,
+        soft_clip: true,
         abs_feel: 40,
         shift_feel: 40,
-        engine_feel: 0,
+        engine_feel: 15,
         stall_feel: 50,
         air_feel: 60,
         feel_preset: crate::preset::FeelPreset::Off,
@@ -701,17 +701,18 @@ clutch_bite_width = 25
 gear_grind = 0
 
 [assists]
-# Driving assists, all off by default. They let go at once when you leave the seat, pause, leave the game window or
+# Driving assists. Cruise control, the speed limiter and launch control are on but do nothing until you give them a
+# wheel button (*_button); auto_blip, ignition_cut and drift_assist are off. They let go at once when you leave the seat, pause, leave the game window or
 # the game's auto-drive takes over; the brake cancels cruise control, the speed limiter and launch control.
 # cruise_control: press cruise_button from 20 km/h to hold the current speed; press again, brake or clutch to cancel.
-cruise_control = 0
+cruise_control = 1
 cruise_button = 0
 # speed_limiter: press limiter_button to cap the throttle at the current speed (at least 30 km/h); again or brake: off.
-speed_limiter = 0
+speed_limiter = 1
 limiter_button = 0
 # launch_control: stopped in a forward gear, hold launch_button and the throttle: the drive is cut and the revs held;
 # let go of the button with the throttle down to launch.
-launch_control = 0
+launch_control = 1
 launch_button = 0
 # auto_blip: a short throttle blip (drive cut meanwhile) on a downshift. ignition_cut: a short throttle cut on an
 # upshift under power. Manual modes only.
@@ -754,12 +755,12 @@ ffb_guard = 1
 # swallow them. soft_clip = 1: the strongest forces are compressed instead of clipped flat.
 ffb_invert = 0
 min_force = 0
-soft_clip = 0
+soft_clip = 1
 # Vibrations of the car itself, 0..100 each (0 = off). abs_feel: a pulse under hard braking above 30 km/h.
 # shift_feel: a short kick when a gear engages. engine_feel: the engine, faster with the revs.
 abs_feel = 40
 shift_feel = 40
-engine_feel = 0
+engine_feel = 15
 # stall_feel 0..100: the wheel shudders as the engine lugs before a stall, and pulses with the starter on the restart.
 # air_feel 0..100: a car in the air makes the wheel light (any value over 0), and landing gives a thump. 0 = off.
 stall_feel = 50
@@ -1396,6 +1397,23 @@ mod tests {
     }
 
     #[test]
+    fn integration_defaults_match_the_default_ini() {
+        let (s, w) = Settings::parse(Settings::DEFAULT_INI);
+        assert!(w.is_empty(), "{w:?}");
+        let d = Settings::default();
+        for x in [&s, &d] {
+            assert!(x.ffb_fade_in && x.ffb_guard && x.soft_clip && x.pad_takeover && x.stall);
+            assert_eq!((x.abs_feel, x.shift_feel, x.engine_feel, x.stall_feel, x.air_feel), (40, 40, 15, 50, 60));
+            assert!(x.cruise_control && x.speed_limiter && x.launch_control);
+            assert_eq!((x.cruise_button, x.limiter_button, x.launch_button), (0, 0, 0));
+            assert!(!x.auto_blip && !x.ignition_cut && !x.clutch_bite && !x.gear_grind);
+            assert!(!x.hud && !x.ffb_invert && !x.shift_leds);
+            assert_eq!((x.drift_assist, x.min_force), (0, 0));
+            assert_eq!(x.feel_preset, crate::preset::FeelPreset::Off);
+        }
+    }
+
+    #[test]
     fn stall_is_on_by_default_and_parses() {
         assert!(Settings::default().stall);
         let (s, w) = Settings::parse("stall = 0");
@@ -1404,9 +1422,11 @@ mod tests {
     }
 
     #[test]
-    fn assists_are_off_by_default_and_parse() {
+    fn assist_defaults_and_parse() {
         let d = Settings::default();
-        assert!(!crate::assists::any_enabled(&d));
+        assert!(d.cruise_control && d.speed_limiter && d.launch_control);
+        assert!(!d.auto_blip && !d.ignition_cut && d.drift_assist == 0);
+        assert_eq!(crate::assists::consumed(&d), 0);
         assert_eq!((d.cruise_button, d.limiter_button, d.launch_button), (0, 0, 0));
         let (s, w) = Settings::parse(
             "cruise_control = 1\ncruise_button = 7\nspeed_limiter = 1\nlimiter_button = 8\nlaunch_control = 1\nlaunch_button = 9\nauto_blip = 1\nignition_cut = 1\ndrift_assist = 40",

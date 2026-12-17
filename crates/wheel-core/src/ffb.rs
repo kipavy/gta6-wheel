@@ -149,7 +149,20 @@ pub fn soft_clip(force: i32, room: i32) -> i32 {
 /// `min_force` and `ffb_invert`, on the effects about to be sent (after everything else). `servo`: the constant force
 /// is the auto-drive's position servo, which gets no minimum (it would hunt around its target). Both settings off:
 /// unchanged.
-pub fn device_options(mut e: Effects, servo: bool, s: &Settings) -> Effects {
+pub fn device_options(e: Effects, servo: bool, s: &Settings) -> Effects {
+    invert(min_force(e, servo, s), s)
+}
+
+/// `ffb_invert`: the very last step, after the safety pass (which reasons about the intended direction).
+pub fn invert(mut e: Effects, s: &Settings) -> Effects {
+    if s.ffb_invert {
+        e.constant = -e.constant;
+    }
+    e
+}
+
+/// `min_force`: applied before the safety pass, so that the fade-in also covers the lifted force.
+pub fn min_force(mut e: Effects, servo: bool, s: &Settings) -> Effects {
     let min = s.min_force.min(40) as f32 / 100.0;
     if min > 0.0 && !servo && e.constant != 0 {
         let x = (e.constant.unsigned_abs() as f32 / 10_000.0).min(1.0);
@@ -157,9 +170,6 @@ pub fn device_options(mut e: Effects, servo: bool, s: &Settings) -> Effects {
         let t = (x / 0.03).min(1.0);
         let y = x + min * (1.0 - x) * t * t * (3.0 - 2.0 * t);
         e.constant = (y * 100.0).round() as i32 * 100 * e.constant.signum();
-    }
-    if s.ffb_invert {
-        e.constant = -e.constant;
     }
     e
 }

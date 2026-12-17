@@ -104,11 +104,11 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `default_mode` | hpattern | Mode au démarrage : `automatic`, `sequential` ou `hpattern` |
 | `require_clutch` | 0 | 1 : pas d'embrayage, pas de vitesse |
 | `stall` | 1 | 1 : grille en H, le moteur cale si tu lâches l'embrayage sans assez de gaz ou si tu freines jusqu'à l'arrêt en prise. Pour redémarrer : embrayage (ou point mort) + un coup de gaz |
-| `cruise_control` | 0 | 1 : régulateur de vitesse. `cruise_button` à partir de 20 km/h tient la vitesse du moment ; le même bouton, le frein, l'embrayage, le point mort, quitter le siège, la pause ou la conduite auto du jeu l'annulent. Faux volant : touche J |
+| `cruise_control` | 1 | 1 : régulateur de vitesse, sans effet tant que `cruise_button` vaut 0. `cruise_button` à partir de 20 km/h tient la vitesse du moment ; le même bouton, le frein, l'embrayage, le point mort, quitter le siège, la pause ou la conduite auto du jeu l'annulent. Faux volant : touche J |
 | `cruise_button` | 0 | Bouton du volant du régulateur (0 = aucun) |
-| `speed_limiter` | 0 | 1 : limiteur de vitesse. `limiter_button` plafonne les gaz à la vitesse du moment (30 km/h au moins) ; le même bouton ou le frein l'enlève (les gaz reviennent en douceur). Faux volant : touche K |
+| `speed_limiter` | 1 | 1 : limiteur de vitesse, sans effet tant que `limiter_button` vaut 0. `limiter_button` plafonne les gaz à la vitesse du moment (30 km/h au moins) ; le même bouton ou le frein l'enlève (les gaz reviennent en douceur). Faux volant : touche K |
 | `limiter_button` | 0 | Bouton du volant du limiteur (0 = aucun) |
-| `launch_control` | 0 | 1 : départ lancé. À l'arrêt, en marche avant, tenir `launch_button` et les gaz : le moteur tient ses tours sans entraîner les roues ; lâcher le bouton gaz enfoncés pour partir. Le frein annule. Faux volant : touche L |
+| `launch_control` | 1 | 1 : départ lancé, sans effet tant que `launch_button` vaut 0. À l'arrêt, en marche avant, tenir `launch_button` et les gaz : le moteur tient ses tours sans entraîner les roues ; lâcher le bouton gaz enfoncés pour partir. Le frein annule. Faux volant : touche L |
 | `launch_button` | 0 | Bouton du volant du départ lancé, à maintenir (0 = aucun) |
 | `auto_blip` | 0 | 1 : coup de gaz automatique au rétrogradage (levier en H ou séquentiel, au-dessus de 15 km/h), roues débrayées 0,2 s |
 | `ignition_cut` | 0 | 1 : gaz coupés 0,12 s en montant un rapport pied au plancher (levier en H ou séquentiel) |
@@ -130,10 +130,10 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `ffb_guard` | 1 | Garde anti-emballement : si une force forte fait filer le volant loin du centre, elle est coupée 2 s (0 = désactivé) |
 | `ffb_invert` | 0 | 1 : inverse les forces constantes (chocs, pneus, route, suivi de la conduite auto), pour un volant qui les joue à l'envers |
 | `min_force` | 0 | 0 à 40 : remonte les petites forces à environ ce pourcentage au moins, pour les volants à courroie ou à engrenages (0 = désactivé) |
-| `soft_clip` | 0 | 1 : compresse les forces les plus fortes au lieu de les écrêter |
+| `soft_clip` | 1 | 1 : compresse les forces les plus fortes au lieu de les écrêter |
 | `abs_feel` | 40 | 0 à 100 : pulsation de l'ABS au freinage appuyé, au-dessus de 30 km/h (0 = désactivé) |
 | `shift_feel` | 40 | 0 à 100 : coup bref dans le volant quand une vitesse passe (0 = désactivé) |
-| `engine_feel` | 0 | 0 à 100 : vibration du moteur dans le volant, selon le régime et l'accélérateur (0 = désactivé) |
+| `engine_feel` | 15 | 0 à 100 : vibration du moteur dans le volant, selon le régime et l'accélérateur (0 = désactivé) |
 | `stall_feel` | 50 | 0 à 100 : le volant tremble quand le moteur broute avant de caler, et pulse avec le démarreur au redémarrage (0 = désactivé) |
 | `air_feel` | 60 | 0 à 100 : volant léger quand la voiture est en l'air, choc sourd à la retombée, dont la force suit ce réglage (0 = désactivé) |
 | `feel_preset` | off | Ressenti de conduite : `off`, `sport`, `drift`, `city`, `muscle`, `supercar`, `rally`, `suv`. Module vos propres réglages (rappel, amortissement, pneus, route, vibrations, démultiplication) sans les modifier |
@@ -297,11 +297,11 @@ To start, only touch `probe`; everything else has defaults.
 | `default_mode` | hpattern | Mode at start: `automatic`, `sequential` or `hpattern` |
 | `require_clutch` | 0 | 1: no clutch, no gear |
 | `stall` | 1 | 1: H-pattern, the engine stalls if you let the clutch out without enough throttle or brake to a stop in gear. To restart: clutch (or neutral) and a touch of throttle |
-| `cruise_control` | 0 | 1: cruise control. `cruise_button` from 20 km/h holds the current speed; the same button, the brake, the clutch, neutral, leaving the seat, pause or the game's auto-drive cancel it. Fake wheel: key J |
+| `cruise_control` | 1 | 1: cruise control, does nothing while `cruise_button` is 0. `cruise_button` from 20 km/h holds the current speed; the same button, the brake, the clutch, neutral, leaving the seat, pause or the game's auto-drive cancel it. Fake wheel: key J |
 | `cruise_button` | 0 | Cruise control's wheel button (0 = none) |
-| `speed_limiter` | 0 | 1: speed limiter. `limiter_button` caps the throttle at the current speed (30 km/h at least); the same button or the brake turns it off (the throttle comes back gradually). Fake wheel: key K |
+| `speed_limiter` | 1 | 1: speed limiter, does nothing while `limiter_button` is 0. `limiter_button` caps the throttle at the current speed (30 km/h at least); the same button or the brake turns it off (the throttle comes back gradually). Fake wheel: key K |
 | `limiter_button` | 0 | The speed limiter's wheel button (0 = none) |
-| `launch_control` | 0 | 1: launch control. Stopped, in a forward gear, hold `launch_button` and the throttle: the engine holds its revs without driving the wheels; let go of the button with the throttle down to launch. The brake cancels. Fake wheel: key L |
+| `launch_control` | 1 | 1: launch control, does nothing while `launch_button` is 0. Stopped, in a forward gear, hold `launch_button` and the throttle: the engine holds its revs without driving the wheels; let go of the button with the throttle down to launch. The brake cancels. Fake wheel: key L |
 | `launch_button` | 0 | Launch control's wheel button, held (0 = none) |
 | `auto_blip` | 0 | 1: automatic throttle blip on a downshift (H-pattern or sequential, over 15 km/h), drive cut for 0.2 s |
 | `ignition_cut` | 0 | 1: throttle cut for 0.12 s on an upshift with the pedal down (H-pattern or sequential) |
@@ -323,10 +323,10 @@ To start, only touch `probe`; everything else has defaults.
 | `ffb_guard` | 1 | Runaway guard: if a strong force spins the wheel away from the centre, that force is cut for 2 s (0 = off) |
 | `ffb_invert` | 0 | 1: turns the constant forces round (impacts, tyres, road, auto-drive follow), for a wheel that plays them backwards |
 | `min_force` | 0 | 0 to 40: lifts small forces to at least about this percentage, for belt and gear wheels (0 = off) |
-| `soft_clip` | 0 | 1: compresses the strongest forces instead of clipping them |
+| `soft_clip` | 1 | 1: compresses the strongest forces instead of clipping them |
 | `abs_feel` | 40 | 0 to 100: the ABS pulse under hard braking, above 30 km/h (0 = off) |
 | `shift_feel` | 40 | 0 to 100: a short kick in the wheel when a gear engages (0 = off) |
-| `engine_feel` | 0 | 0 to 100: the engine's vibration in the wheel, with the revs and the throttle (0 = off) |
+| `engine_feel` | 15 | 0 to 100: the engine's vibration in the wheel, with the revs and the throttle (0 = off) |
 | `stall_feel` | 50 | 0 to 100: the wheel shudders as the engine lugs before a stall, and pulses with the starter on the restart (0 = off) |
 | `air_feel` | 60 | 0 to 100: a light wheel while the car is in the air, a thump when it lands, as strong as this setting (0 = off) |
 | `feel_preset` | off | Driving feel: `off`, `sport`, `drift`, `city`, `muscle`, `supercar`, `rally`, `suv`. Scales your own settings (spring, damper, tyres, road, vibrations, steering ratio) without changing them |

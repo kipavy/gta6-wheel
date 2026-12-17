@@ -1314,6 +1314,7 @@ pub fn run(dir: &Path) {
             if paused {
                 effects = wheel_core::types::Effects::default();
             }
+            effects = ffb::min_force(effects, servo, &s);
             let (effects, event) = safety.apply(
                 effects,
                 &wheel_core::safety::SafetyIn {
@@ -1328,7 +1329,7 @@ pub fn run(dir: &Path) {
             if let Some(ev) = event {
                 log::line(drive::safety_line(ev, false));
             }
-            let sent = ffb::device_options(effects, servo, &s);
+            let sent = ffb::invert(effects, &s);
             ffb_out = raw.map(|_| sent);
             wheel.apply(&sent);
         } else {

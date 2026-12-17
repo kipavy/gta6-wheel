@@ -11,12 +11,32 @@ release notes (the release fails if the section is missing). French first, then 
 - Retour de force : le volant tremble quand le moteur broute avant de caler et pulse avec le démarreur (`stall_feel`) ;
   volant léger quand la voiture est en l'air et choc sourd à la retombée (`air_feel`).
 - Retour de force : pulsation de l'ABS au freinage appuyé (`abs_feel`), coup bref au passage d'une vitesse (`shift_feel`),
-  et vibration du moteur selon le régime (`engine_feel`, désactivée par défaut).
-- Options de retour de force, désactivées par défaut : `ffb_invert` (volant qui joue les forces à l'envers), `min_force`
-  (volants à courroie ou engrenages), `soft_clip` (forces les plus fortes compressées au lieu d'être écrêtées).
+  et vibration du moteur selon le régime (`engine_feel`, légère par défaut : 15).
+- Options de retour de force : les forces les plus fortes sont compressées au lieu d'être écrêtées (`soft_clip`, activé
+  par défaut) ; `ffb_invert` (volant qui joue les forces à l'envers) et `min_force` (volants à courroie ou engrenages)
+  sont désactivés par défaut.
 - Sécurité du retour de force : les forces montent en une seconde quand on prend le volant (`ffb_fade_in`), et une garde
   coupe 2 s une force qui fait filer le volant loin du centre (`ffb_guard`). Le menu en jeu défile quand il ne tient pas
   à l'écran.
+- Périphériques séparés : pédalier, levier en H et frein à main peuvent être branchés chacun sur son propre port USB
+  (`pedals_device`, `shifter_device`, `handbrake_device`), avec un frein à main analogique (`handbrake`,
+  `handbrake_threshold`, `handbrake_button`). Rien ne change sans ces clés. Pas encore essayé avec du vrai matériel.
+- Assignation en jeu : « Assigner les commandes », en bas du menu. Choisir une commande, A, puis bouger l'axe ou appuyer
+  sur le bouton : le périphérique et l'axe (ou le bouton) sont écrits dans le `.ini`.
+- Relais manette : prendre une manette en conduisant (gâchette ou stick gauche) met le volant en pause (ni direction, ni
+  pédales, ni forces) ; tourner le volant, appuyer sur une pédale ou un bouton du volant le reprend. `pad_takeover = 0`
+  ou le menu pour l'enlever. Une manette PlayStation lue par VODKA lui-même n'est pas détectée. Pas encore essayé avec
+  un vrai volant.
+- Aides à la conduite (menu en jeu, section « Aides à la conduite ») : régulateur de vitesse, limiteur de vitesse et
+  départ lancé, sans effet tant qu'aucun bouton ne leur est donné dans l'ini (`cruise_button`, `limiter_button`,
+  `launch_button`) ; coup de gaz au rétrogradage, coupure des gaz en montant un rapport et aide au contre-braquage,
+  désactivés par défaut.
+- Embrayage : point de patinage progressif, réglable (`clutch_bite`, expérimental), et craquement des vitesses passées
+  sans débrayer en grille en H (`gear_grind`). Les deux sont désactivés par défaut et dans le menu en jeu.
+- Affichage de conduite, désactivé par défaut (`hud = 1` ou le menu en jeu) : rapport, vitesse (km/h ou mph), compte-tours
+  avec témoin de passage, pédales, force envoyée au volant avec saturation, G-mètre. Pas encore essayé en jeu.
+- LED de régime sur le volant, désactivées par défaut (`shift_leds = 1` ou le menu en jeu) : Logitech G27, G29, G923 et
+  bases MOZA (Pit House fermé). Pas encore essayé sur du matériel.
 
 **English**
 - Driving-feel presets (`feel_preset`, also in the in-game menu): sport, drift, city, muscle, supercar, rally, SUV. They
@@ -24,68 +44,26 @@ release notes (the release fails if the section is missing). French first, then 
 - Force feedback: a shudder as the engine lugs before a stall and a pulse with the starter (`stall_feel`); a light wheel
   while the car is in the air and a thump when it lands (`air_feel`).
 - Force feedback: an ABS pulse under hard braking (`abs_feel`), a kick on gear changes (`shift_feel`), and the engine's
-  vibration with the revs (`engine_feel`, off by default).
-- Force-feedback options, off by default: `ffb_invert` (a wheel that plays the forces backwards), `min_force` (belt and
-  gear wheels), `soft_clip` (the strongest forces compressed instead of clipped).
+  vibration with the revs (`engine_feel`, light by default: 15).
+- Force-feedback options: the strongest forces are compressed instead of clipped (`soft_clip`, on by default);
+  `ffb_invert` (a wheel that plays the forces backwards) and `min_force` (belt and gear wheels) are off by default.
 - Force-feedback safety: the forces come in over a second when you take the wheel (`ffb_fade_in`), and a guard cuts for
   2 s a force that spins the wheel away from the centre (`ffb_guard`). The in-game menu scrolls when it does not fit.
-
-**Français**
-- Périphériques séparés : pédalier, levier en H et frein à main peuvent être branchés chacun sur son propre port USB
-  (`pedals_device`, `shifter_device`, `handbrake_device`), avec un frein à main analogique (`handbrake`,
-  `handbrake_threshold`, `handbrake_button`). Rien ne change sans ces clés. Pas encore essayé avec du vrai matériel.
-- Assignation en jeu : « Assigner les commandes », en bas du menu. Choisir une commande, A, puis bouger l'axe ou appuyer
-  sur le bouton : le périphérique et l'axe (ou le bouton) sont écrits dans le `.ini`.
-
-**English**
 - Separate devices: pedals, an H-shifter and a handbrake can each be on their own USB port (`pedals_device`,
   `shifter_device`, `handbrake_device`), with an analog handbrake (`handbrake`, `handbrake_threshold`,
   `handbrake_button`). Nothing changes without these keys. Not tried on real hardware yet.
 - Press-to-bind: "Assign controls", at the bottom of the in-game menu. Pick a control, press A, then move the axis or
   press the button: the device and the axis (or button) are written to the `.ini`.
-
-**Français**
-- Relais manette : prendre une manette en conduisant (gâchette ou stick gauche) met le volant en pause (ni direction, ni
-  pédales, ni forces) ; tourner le volant, appuyer sur une pédale ou un bouton du volant le reprend. `pad_takeover = 0`
-  ou le menu pour l'enlever. Une manette PlayStation lue par VODKA lui-même n'est pas détectée. Pas encore essayé avec
-  un vrai volant.
-
-**English**
 - Gamepad takeover: picking up a gamepad while driving (a trigger or the left stick) pauses the wheel (no steering,
   pedals or forces); turning the wheel, pressing a pedal or a wheel button takes over again. `pad_takeover = 0` or the
   menu to turn it off. A PlayStation pad read by VODKA itself is not detected. Not tried on a real wheel yet.
-
-**Français**
-- Aides à la conduite, toutes désactivées par défaut (menu en jeu, section « Aides à la conduite ») : régulateur de
-  vitesse, limiteur de vitesse, départ lancé, coup de gaz au rétrogradage, coupure des gaz en montant un rapport, aide
-  au contre-braquage. Boutons à assigner dans l'ini (`cruise_button`, `limiter_button`, `launch_button`).
-
-**English**
-- Driving assists, all off by default (in-game menu, "Driving assists"): cruise control, speed limiter, launch control,
-  auto-blip on a downshift, throttle cut on an upshift, drift counter-steer. Bind their buttons in the ini
-  (`cruise_button`, `limiter_button`, `launch_button`).
-
-**Français**
-- Embrayage : point de patinage progressif, réglable (`clutch_bite`, expérimental), et craquement des vitesses passées
-  sans débrayer en grille en H (`gear_grind`). Les deux sont désactivés par défaut et dans le menu en jeu.
-
-**English**
+- Driving assists (in-game menu, "Driving assists"): cruise control, speed limiter and launch control, which do nothing
+  until you bind their buttons in the ini (`cruise_button`, `limiter_button`, `launch_button`); auto-blip on a
+  downshift, throttle cut on an upshift and drift counter-steer, off by default.
 - Clutch: an adjustable progressive bite point (`clutch_bite`, experimental), and gear grinding when the H-shifter goes
   into gear without the clutch (`gear_grind`). Both off by default, both in the in-game menu.
-
-**Français**
-- Affichage de conduite, désactivé par défaut (`hud = 1` ou le menu en jeu) : rapport, vitesse (km/h ou mph), compte-tours
-  avec témoin de passage, pédales, force envoyée au volant avec saturation, G-mètre. Pas encore essayé en jeu.
-
-**English**
 - Driving HUD, off by default (`hud = 1` or the in-game menu): gear, speed (km/h or mph), revs with a shift light,
   pedals, the force sent to the wheel with clipping, a G-meter. Not tried in game yet.
-
-**Français**
-- LED de régime sur le volant, désactivées par défaut (`shift_leds = 1` ou le menu en jeu) : Logitech G27, G29, G923 et
-  bases MOZA (Pit House fermé). Pas encore essayé sur du matériel.
-
-**English**
 - Rev shift LEDs on the wheel, off by default (`shift_leds = 1` or the in-game menu): Logitech G27, G29, G923 and MOZA
   bases (Pit House closed). Not tested on hardware yet.
 
