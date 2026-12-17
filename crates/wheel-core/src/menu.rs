@@ -55,19 +55,22 @@ fn tr(lang: Lang, (fr, en): (&'static str, &'static str)) -> &'static str {
     }
 }
 
-/// The groups, in menu order.
+/// The categories of the root page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
     Ffb,
-    Impacts,
     Tyres,
+    Impacts,
     Steering,
-    Autodrive,
-    Assists,
     Gearbox,
-    Controls,
+    Assists,
     Hud,
+    Controls,
 }
+
+/// The categories, in the root page's order. Every item is in exactly one (its `group`).
+pub const GROUPS: [Group; 8] =
+    [Group::Ffb, Group::Tyres, Group::Impacts, Group::Steering, Group::Gearbox, Group::Assists, Group::Hud, Group::Controls];
 
 impl Group {
     pub fn title(self, lang: Lang) -> &'static str {
@@ -75,17 +78,42 @@ impl Group {
             lang,
             match self {
                 Group::Ffb => ("Retour de force", "Force feedback"),
+                Group::Tyres => ("Route et pneus", "Road & tyres"),
                 Group::Impacts => ("Chocs", "Impacts"),
-                Group::Tyres => ("Pneus et route", "Tyres & road"),
                 Group::Steering => ("Direction", "Steering"),
-                Group::Autodrive => ("Conduite auto du jeu", "Game's auto-drive"),
+                Group::Gearbox => ("Boîte et embrayage", "Gearbox & clutch"),
                 Group::Assists => ("Aides à la conduite", "Driving assists"),
-                Group::Gearbox => ("Boîte", "Gearbox"),
-                Group::Controls => ("Commandes", "Controls"),
-                Group::Hud => ("Affichage", "Display"),
+                Group::Hud => ("Affichage et LED", "HUD & LEDs"),
+                Group::Controls => ("Commandes et périphériques", "Controls & devices"),
             },
         )
     }
+
+    fn hint(self, lang: Lang) -> &'static str {
+        tr(
+            lang,
+            match self {
+                Group::Ffb => ("Forces, rappel, amortissement, ressenti", "Forces, spring, damper, feel"),
+                Group::Tyres => ("Pneus, terrain, météo, ABS, bateaux", "Tyres, surface, weather, ABS, boats"),
+                Group::Impacts => ("Chocs, sauts", "Hits, jumps"),
+                Group::Steering => ("Direction directe, démultiplication, rotation", "Direct steering, ratio, rotation"),
+                Group::Gearbox => ("Mode de boîte, calage, embrayage", "Gearbox mode, stall, clutch"),
+                Group::Assists => ("Régulateur, launch control, conduite auto", "Cruise, launch control, auto-drive"),
+                Group::Hud => ("Affichage de conduite, LED du volant", "Driving HUD, the wheel's LEDs"),
+                Group::Controls => ("Assigner les commandes, relais manette", "Assign controls, gamepad takeover"),
+            },
+        )
+    }
+}
+
+/// Listed last in their category, wherever they are in [`ITEMS`].
+const LAST: [&str; 2] = ["shift_feel", "stall_feel"];
+
+/// The indices in [`ITEMS`] of a category's items, in the order shown.
+pub fn group_items(g: Group) -> Vec<usize> {
+    let mut v: Vec<usize> = ITEMS.iter().enumerate().filter(|(_, i)| i.group == g).map(|(n, _)| n).collect();
+    v.sort_by_key(|&n| ITEMS.get(n).is_some_and(|i| LAST.contains(&i.key)));
+    v
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,14 +232,14 @@ pub const ITEMS: [Item; 47] = [
     },
     Item {
         key: "abs_feel",
-        group: Group::Ffb,
+        group: Group::Tyres,
         kind: PCT,
         label: ("ABS", "ABS"),
         hint: ("Pulsation au freinage appuyé", "A pulse under hard braking"),
     },
     Item {
         key: "shift_feel",
-        group: Group::Ffb,
+        group: Group::Gearbox,
         kind: PCT,
         label: ("Passage de vitesse", "Gear change"),
         hint: ("Un coup bref quand une vitesse passe", "A short kick when a gear engages"),
@@ -225,14 +253,14 @@ pub const ITEMS: [Item; 47] = [
     },
     Item {
         key: "stall_feel",
-        group: Group::Ffb,
+        group: Group::Gearbox,
         kind: PCT,
         label: ("Calage dans le volant", "Stall feel"),
         hint: ("Ça broute avant de caler, ça pulse au démarreur", "A shudder before a stall, a pulse with the starter"),
     },
     Item {
         key: "air_feel",
-        group: Group::Ffb,
+        group: Group::Impacts,
         kind: PCT,
         label: ("Sauts", "Jumps"),
         hint: ("Volant léger en l'air, choc à la retombée", "A light wheel in the air, a thump on landing"),
@@ -335,7 +363,7 @@ pub const ITEMS: [Item; 47] = [
     },
     Item {
         key: "pad_takeover",
-        group: Group::Steering,
+        group: Group::Controls,
         kind: Kind::Toggle,
         label: ("Relais manette", "Gamepad takeover"),
         hint: (
@@ -345,7 +373,7 @@ pub const ITEMS: [Item; 47] = [
     },
     Item {
         key: "autodrive",
-        group: Group::Autodrive,
+        group: Group::Assists,
         kind: Kind::Toggle,
         label: ("Détecter la conduite auto", "Detect auto-drive"),
         hint: (
@@ -355,14 +383,14 @@ pub const ITEMS: [Item; 47] = [
     },
     Item {
         key: "autodrive_follow",
-        group: Group::Autodrive,
+        group: Group::Assists,
         kind: Kind::Toggle,
         label: ("Volant suit la conduite auto", "Wheel follows auto-drive"),
         hint: ("Le volant tourne tout seul pendant la conduite auto", "The wheel turns by itself during auto-drive"),
     },
     Item {
         key: "autodrive_follow_strength",
-        group: Group::Autodrive,
+        group: Group::Assists,
         kind: Kind::Number { range: settings::AUTODRIVE_FOLLOW_STRENGTH, step: 0.1, unit: Unit::None },
         label: ("Force du suivi", "Follow strength"),
         hint: ("Force maximale du suivi (part de la force du volant)", "The follow's largest force (share of full force)"),
@@ -435,7 +463,7 @@ pub const ITEMS: [Item; 47] = [
     },
     Item {
         key: "shift_leds",
-        group: Group::Gearbox,
+        group: Group::Hud,
         kind: Kind::Toggle,
         label: ("LED de régime", "Rev shift LEDs"),
         hint: (
@@ -664,79 +692,105 @@ pub enum Tone {
     On,
     Off,
     Plain,
+    /// The row opens something (a category, the search): no arrows around its value.
+    Link,
 }
 
 /// One row as drawn.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
-    pub group: Group,
+    /// A small line under the label (a search result's category).
+    pub sub: Option<&'static str>,
     pub label: &'static str,
     pub value: String,
     pub hint: &'static str,
     pub tone: Tone,
 }
 
-/// The row after the items, which opens the page where the controls are assigned.
+/// The row, last of [`Group::Controls`], which opens the page where the controls are assigned.
 fn bind_row(lang: Lang) -> Row {
     Row {
-        group: Group::Controls,
+        sub: None,
         label: tr(lang, ("Assigner les commandes", "Assign controls")),
         value: "›".to_owned(),
         hint: tr(lang, ("Volant, pédales, levier, frein à main, palettes", "Wheel, pedals, shifter, handbrake, paddles")),
-        tone: Tone::Plain,
+        tone: Tone::Link,
     }
 }
 
-/// The rows for `s` (the menu's own copy of the settings). `direct_installed`: the direct steering hook was
+/// One item's row for `s` (the menu's own copy of the settings). `direct_installed`: the direct steering hook was
 /// installed at start (else turning `steer_direct` on needs a restart, and its hint says so).
-pub fn rows(s: &Settings, lang: Lang, direct_installed: bool) -> Vec<Row> {
-    ITEMS
-        .iter()
-        .map(|it| {
-            let v = value(s, it.key).unwrap_or(Value::Bool(false));
-            let hint = if it.key == "steer_direct" && s.steer_direct && !direct_installed { RESTART_HINT } else { it.hint };
-            Row {
-                group: it.group,
-                label: tr(lang, it.label),
-                value: display(it.kind, v, lang),
-                hint: tr(lang, hint),
-                tone: match v {
-                    Value::Bool(true) => Tone::On,
-                    Value::Bool(false) => Tone::Off,
-                    _ => Tone::Plain,
-                },
+pub fn item_row(it: &Item, s: &Settings, lang: Lang, direct_installed: bool) -> Row {
+    let v = value(s, it.key).unwrap_or(Value::Bool(false));
+    let hint = if it.key == "steer_direct" && s.steer_direct && !direct_installed { RESTART_HINT } else { it.hint };
+    Row {
+        sub: None,
+        label: tr(lang, it.label),
+        value: display(it.kind, v, lang),
+        hint: tr(lang, hint),
+        tone: match v {
+            Value::Bool(true) => Tone::On,
+            Value::Bool(false) => Tone::Off,
+            _ => Tone::Plain,
+        },
+    }
+}
+
+/// Lower case, accents removed, anything but letters and digits as a space: what the search compares.
+pub fn fold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars().flat_map(char::to_lowercase) {
+        match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => out.push('a'),
+            'ç' => out.push('c'),
+            'è' | 'é' | 'ê' | 'ë' => out.push('e'),
+            'ì' | 'í' | 'î' | 'ï' => out.push('i'),
+            'ñ' => out.push('n'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => out.push('o'),
+            'ù' | 'ú' | 'û' | 'ü' => out.push('u'),
+            'ý' | 'ÿ' => out.push('y'),
+            'œ' => out.push_str("oe"),
+            'æ' => out.push_str("ae"),
+            '\u{300}'..='\u{36f}' => {}
+            c if c.is_alphanumeric() => out.push(c),
+            _ => out.push(' '),
+        }
+    }
+    out
+}
+
+/// The indices in [`ITEMS`] of the items matching `query`: every word of it is found in the label or the hint, in
+/// French or in English. Items whose labels hold every word come first. An empty query matches nothing.
+pub fn search(query: &str) -> Vec<usize> {
+    let q = fold(query);
+    let words: Vec<&str> = q.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut found: Vec<(bool, usize)> = Vec::new();
+    for g in GROUPS {
+        for n in group_items(g) {
+            let Some(it) = ITEMS.get(n) else { continue };
+            let labels = fold(&format!("{} {}", it.label.0, it.label.1));
+            let all = format!("{labels} {}", fold(&format!("{} {}", it.hint.0, it.hint.1)));
+            if words.iter().all(|w| all.contains(w)) {
+                found.push((!words.iter().all(|w| labels.contains(w)), n));
             }
-        })
-        .chain([bind_row(lang)])
-        .collect()
+        }
+    }
+    found.sort_by_key(|f| f.0);
+    found.into_iter().map(|f| f.1).collect()
 }
 
 /// The rows (start..end) drawn when they do not all fit in `budget` pixels: as many as fit around `selected`, each
-/// group among them costing `group_h` for its title and each row `row_h`.
-pub fn visible_rows(groups: &[Group], selected: usize, budget: i32, group_h: i32, row_h: i32) -> (usize, usize) {
-    let cost = |a: usize, b: usize| {
-        let part = groups.get(a..b).unwrap_or_default();
-        let titles = usize::from(!part.is_empty()) + part.windows(2).filter(|p| p.first() != p.last()).count();
-        titles as i32 * group_h + part.len() as i32 * row_h
-    };
-    let n = groups.len();
-    if n == 0 || cost(0, n) <= budget {
+/// `row_h` tall.
+pub fn visible_rows(n: usize, selected: usize, budget: i32, row_h: i32) -> (usize, usize) {
+    let fit = usize::try_from(budget / row_h.max(1)).unwrap_or(0).max(1);
+    if n <= fit {
         return (0, n);
     }
-    let mut a = selected.min(n - 1);
-    let mut b = a + 1;
-    loop {
-        let before = (a, b);
-        if b < n && cost(a, b + 1) <= budget {
-            b += 1;
-        }
-        if a > 0 && cost(a - 1, b) <= budget {
-            a -= 1;
-        }
-        if (a, b) == before {
-            return (a, b);
-        }
-    }
+    let a = selected.min(n - 1).saturating_sub(fit / 2).min(n - fit);
+    (a, a + fit)
 }
 
 /// The footer of the page where the controls are assigned.
@@ -764,12 +818,12 @@ pub fn key_name(vk: u8, lang: Lang) -> String {
     }
 }
 
-/// The menu's footer line; `menu_key` closes it.
-pub fn footer(lang: Lang, menu_key: u8) -> String {
+/// The footer line of the root page; `menu_key` closes the menu.
+pub fn root_footer(lang: Lang, menu_key: u8) -> String {
     let key = key_name(menu_key, lang);
     match lang {
-        Lang::Fr => format!("↑↓ choisir · ←→ changer · {key} : fermer"),
-        Lang::En => format!("↑↓ select · ←→ change · {key}: close"),
+        Lang::Fr => format!("↑↓ choisir · Entrée/A ouvrir · {key} : fermer"),
+        Lang::En => format!("↑↓ select · Enter/A open · {key}: close"),
     }
 }
 
@@ -857,8 +911,11 @@ pub struct Nav {
     pub right: bool,
     /// A, Enter.
     pub accept: bool,
-    /// B (pad or wheel). Not Escape: the game gets it too (its pause menu).
+    /// B (pad or wheel).
     pub back: bool,
+    /// Escape and Backspace; only read while the keyboard is hidden from the game.
+    pub esc: bool,
+    pub erase: bool,
     /// `menu_key`.
     pub key: bool,
     /// Every `menu_combo` wheel button.
@@ -876,6 +933,8 @@ impl Nav {
             right: self.right || o.right,
             accept: self.accept || o.accept,
             back: self.back || o.back,
+            esc: self.esc || o.esc,
+            erase: self.erase || o.erase,
             key: self.key || o.key,
             combo: self.combo || o.combo,
             pad_combo: self.pad_combo || o.pad_combo,
@@ -1000,6 +1059,50 @@ impl Masker {
     }
 }
 
+/// A set of virtual-key codes, one bit each.
+pub type Keys = [u64; 4];
+
+pub fn has_key(k: &Keys, vk: u8) -> bool {
+    k.get(usize::from(vk >> 6)).is_some_and(|w| w >> (vk & 63) & 1 != 0)
+}
+
+pub fn add_key(k: &mut Keys, vk: u8) {
+    if let Some(w) = k.get_mut(usize::from(vk >> 6)) {
+        *w |= 1 << (vk & 63);
+    }
+}
+
+/// A keyboard key that is hidden from the game while the menu is open: all but the mouse buttons, the modifiers, the
+/// Windows keys, Print Screen, the locks and the function keys (VODKA's own F10 menu among them).
+pub fn maskable(vk: u8) -> bool {
+    !matches!(vk, 0x00..=0x07 | 0x10..=0x12 | 0x14 | 0x2C | 0x5B..=0x5D | 0x70..=0x87 | 0x90 | 0x91 | 0xA0..=0xA5 | 0xFF)
+}
+
+/// Which keys to hide from the game: every maskable key while the menu is open, and after it has closed those
+/// still held from then, each until its release (Escape closing the menu never opens the game's pause menu).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeyMask {
+    latched: Keys,
+}
+
+impl KeyMask {
+    /// `down`: the maskable keys physically held now.
+    pub fn update(&mut self, open: bool, down: &Keys) -> Keys {
+        let mut all: Keys = [0; 4];
+        for vk in (0..=255u8).filter(|&vk| maskable(vk)) {
+            add_key(&mut all, vk);
+        }
+        for ((l, d), a) in self.latched.iter_mut().zip(down).zip(&all) {
+            *l = (*l | if open { *a } else { 0 }) & *d;
+        }
+        if open {
+            all
+        } else {
+            self.latched
+        }
+    }
+}
+
 /// The research build's step marker on a pad: View + D-pad Up held [`PAD_COMBO_MS`].
 pub const XI_MARK: u16 = XI_VIEW | XI_UP;
 
@@ -1047,19 +1150,46 @@ pub enum Event {
     Clear(Target),
 }
 
-/// The menu: open or not, the selected item, and the input trackers.
+/// The page shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    /// The search row and the categories.
+    #[default]
+    Root,
+    Category(Group),
+    Search,
+    /// Where the controls are assigned.
+    Bind,
+}
+
+/// The longest search.
+const QUERY_MAX: usize = 40;
+
+/// The menu: open or not, the page and its selection, and the input trackers.
 #[derive(Clone, Debug, Default)]
 pub struct Menu {
     open: bool,
-    selected: usize,
-    /// On the page where the controls are assigned, with its own selection; and the assignment under way.
-    binding: bool,
+    page: Page,
+    /// The root's selected category (the search row is above them), or the search row itself.
+    root_group: usize,
+    root_search: bool,
+    /// Each category's selected row.
+    group_selected: [usize; GROUPS.len()],
+    /// The category last opened: the menu reopens on it.
+    last: Option<Group>,
+    query: String,
+    search_selected: usize,
+    /// The page the search was opened from.
+    search_from: Page,
     bind_selected: usize,
     waiting: Option<Target>,
     up: Repeat,
     down: Repeat,
     left: Repeat,
     right: Repeat,
+    erase: Repeat,
+    erase_edge: Edge,
+    esc: Edge,
     accept: Edge,
     back: Edge,
     key: Edge,
@@ -1067,23 +1197,74 @@ pub struct Menu {
     pad: Hold,
 }
 
+fn group_index(g: Group) -> usize {
+    GROUPS.iter().position(|&x| x == g).unwrap_or(0)
+}
+
 impl Menu {
     pub fn is_open(&self) -> bool {
         self.open
     }
 
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
     /// The selected row of the page shown.
     pub fn selected(&self) -> usize {
-        if self.binding {
-            self.bind_selected
-        } else {
-            self.selected
+        match self.page {
+            Page::Root if self.root_search => 0,
+            Page::Root => self.root_group + 1,
+            Page::Category(g) => self.group_selected.get(group_index(g)).copied().unwrap_or(0),
+            Page::Search => self.search_selected,
+            Page::Bind => self.bind_selected,
+        }
+    }
+
+    fn select(&mut self, i: usize) {
+        match self.page {
+            Page::Root => {
+                self.root_search = i == 0;
+                if i > 0 {
+                    self.root_group = i - 1;
+                }
+            }
+            Page::Category(g) => {
+                if let Some(s) = self.group_selected.get_mut(group_index(g)) {
+                    *s = i;
+                }
+            }
+            Page::Search => self.search_selected = i,
+            Page::Bind => self.bind_selected = i,
+        }
+    }
+
+    /// How many rows of the page shown can be selected.
+    fn count(&self) -> usize {
+        match self.page {
+            Page::Root => GROUPS.len() + 1,
+            Page::Category(g) => group_items(g).len() + usize::from(g == Group::Controls),
+            Page::Search => search(&self.query).len(),
+            Page::Bind => TARGETS.len(),
+        }
+    }
+
+    /// The index in [`ITEMS`] of the selected row's item, if it is one.
+    fn selected_item(&self) -> Option<usize> {
+        match self.page {
+            Page::Category(g) => group_items(g).get(self.selected()).copied(),
+            Page::Search => search(&self.query).get(self.search_selected).copied(),
+            _ => None,
         }
     }
 
     /// The page where the controls are assigned is shown.
     pub fn binding(&self) -> bool {
-        self.open && self.binding
+        self.open && self.page == Page::Bind
     }
 
     /// The control an assignment is under way for.
@@ -1098,24 +1279,106 @@ impl Menu {
 
     /// Closes it (the overlay failed); whether it was open.
     pub fn close(&mut self) -> bool {
-        (self.binding, self.waiting) = (false, None);
+        self.waiting = None;
         std::mem::replace(&mut self.open, false)
     }
 
-    /// One tick: `nav` held now, at `now_ms`. A change is made to `s` (the menu's copy of the settings) through the
-    /// ini parser, so it is exactly what the ini will read.
+    /// The heading of the page shown (empty on the root page).
+    pub fn heading(&self, lang: Lang) -> String {
+        match self.page {
+            Page::Root => String::new(),
+            Page::Category(g) => g.title(lang).to_owned(),
+            Page::Search => format!("{}{}|", tr(lang, ("Recherche : ", "Search: ")), self.query),
+            Page::Bind => tr(lang, ("Assigner les commandes", "Assign controls")).to_owned(),
+        }
+    }
+
+    /// The rows of the page shown, except [`Page::Bind`]'s (those are [`crate::bind::rows`]).
+    pub fn rows(&self, s: &Settings, lang: Lang, direct_installed: bool) -> Vec<Row> {
+        let link = |label, value: &str, hint| Row { sub: None, label, value: value.to_owned(), hint, tone: Tone::Link };
+        let item = |n: &usize| ITEMS.get(*n).map(|it| (it, item_row(it, s, lang, direct_installed)));
+        match self.page {
+            Page::Root => {
+                let search = link(
+                    tr(lang, ("Rechercher", "Search")),
+                    "",
+                    tr(lang, ("Tapez au clavier pour chercher un réglage", "Type on the keyboard to find a setting")),
+                );
+                std::iter::once(search).chain(GROUPS.iter().map(|g| link(g.title(lang), "›", g.hint(lang)))).collect()
+            }
+            Page::Category(g) => {
+                let mut rows: Vec<Row> = group_items(g).iter().filter_map(item).map(|(_, r)| r).collect();
+                if g == Group::Controls {
+                    rows.push(bind_row(lang));
+                }
+                rows
+            }
+            Page::Search => {
+                let found = search(&self.query);
+                if found.is_empty() {
+                    let label = if self.query.is_empty() {
+                        tr(lang, ("Tapez au clavier...", "Type on the keyboard..."))
+                    } else {
+                        tr(lang, ("Aucun réglage trouvé", "No setting found"))
+                    };
+                    return vec![link(label, "", "")];
+                }
+                found.iter().filter_map(item).map(|(it, r)| Row { sub: Some(it.group.title(lang)), ..r }).collect()
+            }
+            Page::Bind => Vec::new(),
+        }
+    }
+
+    /// The footer line of the page shown.
+    pub fn footer(&self, lang: Lang, menu_key: u8) -> String {
+        match self.page {
+            Page::Root => root_footer(lang, menu_key),
+            Page::Category(_) => tr(lang, ("↑↓ choisir · ←→ changer · Échap/B : retour", "↑↓ select · ←→ change · Esc/B: back")).to_owned(),
+            Page::Search => tr(lang, ("↑↓ choisir · ←→ changer · Échap/B : quitter", "↑↓ select · ←→ change · Esc/B: leave")).to_owned(),
+            Page::Bind => bind_footer(lang, self.waiting.is_some(), menu_key),
+        }
+    }
+
+    fn open_search(&mut self) {
+        if self.page != Page::Search {
+            self.search_from = self.page;
+            self.page = Page::Search;
+        }
+        self.search_selected = 0;
+    }
+
+    /// One tick without typing: see [`Menu::update_typed`].
     pub fn update(&mut self, nav: &Nav, now_ms: u64, s: &mut Settings) -> Vec<Event> {
+        self.update_typed(nav, "", now_ms, s)
+    }
+
+    /// One tick: `nav` held now and the characters `typed` since the last one, at `now_ms`. A change is made to `s`
+    /// (the menu's copy of the settings) through the ini parser, so it is exactly what the ini will read.
+    pub fn update_typed(&mut self, nav: &Nav, typed: &str, now_ms: u64, s: &mut Settings) -> Vec<Event> {
         let key = self.key.update(nav.key);
         let combo = self.combo.update(nav.combo);
         let pad = self.pad.update(nav.pad_combo, now_ms);
         let accept = self.accept.update(nav.accept);
-        let back = self.back.update(nav.back);
+        let esc = self.esc.update(nav.esc);
+        let erase_press = self.erase_edge.update(nav.erase);
+        let mut back = self.back.update(nav.back) || esc;
         if !self.open {
-            for (r, d) in [(&mut self.up, nav.up), (&mut self.down, nav.down), (&mut self.left, nav.left), (&mut self.right, nav.right)] {
+            for (r, d) in [
+                (&mut self.up, nav.up),
+                (&mut self.down, nav.down),
+                (&mut self.left, nav.left),
+                (&mut self.right, nav.right),
+                (&mut self.erase, nav.erase),
+            ] {
                 r.suppress(d);
             }
             if key || combo || pad {
                 self.open = true;
+                self.query.clear();
+                self.page = self.last.map_or(Page::Root, Page::Category);
+                if let Some(g) = self.last {
+                    (self.root_group, self.root_search) = (group_index(g), false);
+                }
                 return vec![Event::Opened];
             }
             return Vec::new();
@@ -1124,63 +1387,117 @@ impl Menu {
         let down = self.down.update(nav.down, now_ms);
         let left = self.left.update(nav.left, now_ms);
         let right = self.right.update(nav.right, now_ms);
+        let erase = self.erase.update(nav.erase, now_ms);
         if self.waiting.is_some() {
-            // Waiting for a control: the menu key or B gives up, nothing else does anything.
-            if key || back {
+            // Waiting for a control: the menu key, B, Escape or Backspace gives up, nothing else does anything.
+            if key || back || erase_press {
                 self.waiting = None;
                 return vec![Event::BindCancelled];
             }
             return Vec::new();
         }
-        if self.binding && back {
-            self.binding = false;
-            return Vec::new();
+        if self.page != Page::Bind {
+            for c in typed.chars().filter(|c| !c.is_control()) {
+                // A space alone starts nothing.
+                if c.is_whitespace() && (self.page != Page::Search || self.query.is_empty()) {
+                    continue;
+                }
+                if self.page != Page::Search {
+                    self.query.clear();
+                }
+                self.open_search();
+                if self.query.chars().count() < QUERY_MAX {
+                    self.query.push(c);
+                }
+            }
         }
-        if key || combo || pad || back {
-            (self.open, self.binding) = (false, false);
+        if self.page == Page::Search {
+            // Backspace deletes; pressed with nothing left to delete, it leaves (held down it only deletes).
+            if erase_press && self.query.is_empty() {
+                back = true;
+            } else if erase && self.query.pop().is_some() {
+                self.search_selected = 0;
+            }
+        } else if erase_press {
+            back = true;
+        }
+        if key || combo || pad || (back && self.page == Page::Root) {
+            self.open = false;
             return vec![Event::Closed];
         }
-        let (n, sel) = if self.binding {
-            (TARGETS.len(), &mut self.bind_selected)
-        } else {
-            (ITEMS.len() + 1, &mut self.selected)
-        };
-        if up && !down {
-            *sel = (*sel + n - 1) % n;
-        } else if down && !up {
-            *sel = (*sel + 1) % n;
-        }
-        if self.binding {
-            let Some(&t) = TARGETS.get(self.bind_selected) else { return Vec::new() };
-            if accept {
-                self.waiting = Some(t);
-                return vec![Event::Bind(t)];
-            }
-            if left && !right {
-                return vec![Event::Clear(t)];
+        if back {
+            match self.page {
+                Page::Bind => self.page = Page::Category(Group::Controls),
+                Page::Search => {
+                    self.page = self.search_from;
+                    self.query.clear();
+                }
+                _ => self.page = Page::Root,
             }
             return Vec::new();
         }
-        if self.selected == ITEMS.len() {
-            if accept || (right && !left) {
-                (self.binding, self.bind_selected) = (true, 0);
+        let n = self.count();
+        if n > 0 {
+            let sel = self.selected().min(n - 1);
+            if up && !down {
+                self.select((sel + n - 1) % n);
+            } else if down && !up {
+                self.select((sel + 1) % n);
             }
-            return Vec::new();
         }
-        let Some(it) = ITEMS.get(self.selected) else { return Vec::new() };
-        let Some(v) = value(s, it.key) else { return Vec::new() };
-        let new = if accept {
-            accept_value(it.kind, v)
-        } else if right && !left {
-            Some(step_value(it.kind, v, 1))
-        } else if left && !right {
-            Some(step_value(it.kind, v, -1))
-        } else {
-            None
-        };
-        match new {
-            Some(nv) if nv != v && s.set(it.key, &ini_value(it.kind, nv)).is_ok() => vec![Event::Changed(self.selected)],
-            _ => Vec::new(),
+        match self.page {
+            Page::Root => {
+                if accept || (right && !left) {
+                    match self.selected() {
+                        0 => {
+                            self.query.clear();
+                            self.open_search();
+                        }
+                        i => {
+                            if let Some(&g) = GROUPS.get(i - 1) {
+                                self.page = Page::Category(g);
+                                self.last = Some(g);
+                            }
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            Page::Bind => {
+                let Some(&t) = TARGETS.get(self.bind_selected) else { return Vec::new() };
+                if accept {
+                    self.waiting = Some(t);
+                    return vec![Event::Bind(t)];
+                }
+                if left && !right {
+                    return vec![Event::Clear(t)];
+                }
+                Vec::new()
+            }
+            Page::Category(g) if g == Group::Controls && self.selected() == group_items(g).len() => {
+                if accept || (right && !left) {
+                    (self.page, self.bind_selected) = (Page::Bind, 0);
+                }
+                Vec::new()
+            }
+            Page::Category(_) | Page::Search => {
+                let Some(index) = self.selected_item() else { return Vec::new() };
+                let Some(it) = ITEMS.get(index) else { return Vec::new() };
+                let Some(v) = value(s, it.key) else { return Vec::new() };
+                let new = if accept {
+                    accept_value(it.kind, v)
+                } else if right && !left {
+                    Some(step_value(it.kind, v, 1))
+                } else if left && !right {
+                    Some(step_value(it.kind, v, -1))
+                } else {
+                    None
+                };
+                match new {
+                    Some(nv) if nv != v && s.set(it.key, &ini_value(it.kind, nv)).is_ok() => vec![Event::Changed(index)],
+                    _ => Vec::new(),
+                }
+            }
         }
     }
 }
@@ -1296,16 +1613,12 @@ mod tests {
                 "require_clutch"
             ]
         );
-        let groups: Vec<Group> = ITEMS.iter().map(|i| i.group).collect();
-        let mut seen: Vec<Group> = groups.clone();
-        seen.dedup();
-        assert_eq!(
-            seen,
-            [Group::Ffb, Group::Impacts, Group::Tyres, Group::Steering, Group::Autodrive, Group::Assists, Group::Hud, Group::Gearbox],
-            "contiguous groups"
-        );
+        let mut listed: Vec<usize> = GROUPS.iter().flat_map(|&g| group_items(g)).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, (0..ITEMS.len()).collect::<Vec<_>>(), "every item in exactly one category");
+        assert!(GROUPS.iter().all(|&g| !group_items(g).is_empty()), "no empty category");
         assert_eq!(Group::Ffb.title(Lang::Fr), "Retour de force");
-        assert_eq!(Group::Gearbox.title(Lang::En), "Gearbox");
+        assert_eq!(Group::Gearbox.title(Lang::En), "Gearbox & clutch");
     }
 
     #[test]
@@ -1394,8 +1707,7 @@ mod tests {
 
     #[test]
     fn the_auto_drive_section_says_what_it_detects_and_follows() {
-        assert_eq!(Group::Autodrive.title(Lang::Fr), "Conduite auto du jeu");
-        assert_eq!(Group::Autodrive.title(Lang::En), "Game's auto-drive");
+        assert!(["autodrive", "autodrive_follow", "autodrive_follow_strength"].iter().all(|k| item(k).unwrap().group == Group::Assists));
         let it = |key: &str| ITEMS[idx(key)];
         assert_eq!(it("autodrive").label, ("Détecter la conduite auto", "Detect auto-drive"));
         assert_eq!(
@@ -1411,20 +1723,19 @@ mod tests {
             ("Le volant tourne tout seul pendant la conduite auto", "The wheel turns by itself during auto-drive")
         );
         assert_eq!(it("autodrive_follow_strength").label, ("Force du suivi", "Follow strength"));
-        let r = rows(&Settings::default(), Lang::Fr, true);
-        assert_eq!(r[idx("autodrive")].label, "Détecter la conduite auto");
+        assert_eq!(row("autodrive", &Settings::default(), Lang::Fr, true).label, "Détecter la conduite auto");
     }
 
     #[test]
     fn the_tyres_and_road_section_has_the_four_feel_settings() {
-        assert_eq!(Group::Tyres.title(Lang::Fr), "Pneus et route");
-        assert_eq!(Group::Tyres.title(Lang::En), "Tyres & road");
+        assert_eq!(Group::Tyres.title(Lang::Fr), "Route et pneus");
+        assert_eq!(Group::Tyres.title(Lang::En), "Road & tyres");
         let keys: Vec<&str> = ITEMS.iter().filter(|i| i.group == Group::Tyres).map(|i| i.key).collect();
-        assert_eq!(keys, ["tyre_feel", "surface_feel", "damage_feel", "road_feel", "weather_feel", "boat_feel"]);
+        assert_eq!(keys, ["abs_feel", "tyre_feel", "surface_feel", "damage_feel", "road_feel", "weather_feel", "boat_feel"]);
         // road_feel: 0..2 by 0.1, shown as a plain number (1 = 100%), in French with a comma.
         let it = ITEMS[idx("road_feel")];
         assert_eq!(it.label, ("Ressenti de la route", "Road feel"));
-        assert_eq!(rows(&Settings::default(), Lang::En, true)[idx("road_feel")].value, "1");
+        assert_eq!(row("road_feel", &Settings::default(), Lang::En, true).value, "1");
         assert_eq!(display(it.kind, Value::Num(1.5), Lang::Fr), "1,5");
         assert_eq!(step_value(it.kind, Value::Num(1.0), 1), Value::Num(1.1));
         assert_eq!(step_value(it.kind, Value::Num(2.0), 1), Value::Num(2.0), "at most 2");
@@ -1434,10 +1745,9 @@ mod tests {
         t.set("road_feel", &ini_value(it.kind, Value::Num(0.0))).unwrap();
         assert_eq!(t.road_feel, 0.0);
         let s = Settings::default();
-        let r = rows(&s, Lang::En, true);
-        assert_eq!(r[idx("tyre_feel")].value, "60%");
-        assert_eq!(r[idx("surface_feel")].value, "50%");
-        assert_eq!(r[idx("damage_feel")].value, "60%");
+        assert_eq!(row("tyre_feel", &s, Lang::En, true).value, "60%");
+        assert_eq!(row("surface_feel", &s, Lang::En, true).value, "50%");
+        assert_eq!(row("damage_feel", &s, Lang::En, true).value, "60%");
         // Stepped by 5 within 0..100, as the other percentages.
         let k = ITEMS[idx("damage_feel")].kind;
         assert_eq!(step_value(k, Value::Num(60.0), 1), Value::Num(65.0));
@@ -1447,29 +1757,31 @@ mod tests {
         assert_eq!(t.surface_feel, 0);
     }
 
+    fn row(key: &str, s: &Settings, lang: Lang, direct: bool) -> Row {
+        item_row(item(key).unwrap(), s, lang, direct)
+    }
+
     #[test]
     fn rows_show_labels_values_tones_and_the_restart_hint() {
         let s = Settings::default();
-        let r = rows(&s, Lang::En, true);
-        assert_eq!(r.len(), ITEMS.len() + 1);
-        assert_eq!(r[ITEMS.len()].label, "Assign controls");
-        assert_eq!((r[0].label, r[0].value.as_str(), r[0].tone), ("Force feedback", "On", Tone::On));
-        assert_eq!((r[1].value.as_str(), r[1].tone), ("30%", Tone::Plain));
+        let r = row("ffb", &s, Lang::En, true);
+        assert_eq!((r.label, r.value.as_str(), r.tone), ("Force feedback", "On", Tone::On));
+        let r = row("spring", &s, Lang::En, true);
+        assert_eq!((r.value.as_str(), r.tone), ("30%", Tone::Plain));
         let d = idx("steer_direct");
-        assert_eq!(r[d].hint, ITEMS[d].hint.1);
+        assert_eq!(row("steer_direct", &s, Lang::En, true).hint, ITEMS[d].hint.1);
         // On, but the hook was not installed at start: restart.
-        assert_eq!(rows(&s, Lang::Fr, false)[d].hint, "redémarrage du jeu nécessaire");
-        assert_eq!(rows(&s, Lang::En, false)[d].hint, "restart the game to apply");
+        assert_eq!(row("steer_direct", &s, Lang::Fr, false).hint, "redémarrage du jeu nécessaire");
+        assert_eq!(row("steer_direct", &s, Lang::En, false).hint, "restart the game to apply");
         // Off: no restart needed to stay off.
         let off = Settings { steer_direct: false, ..Settings::default() };
-        let r = rows(&off, Lang::En, false);
-        assert_eq!((r[d].hint, r[d].tone), (ITEMS[d].hint.1, Tone::Off));
+        let r = row("steer_direct", &off, Lang::En, false);
+        assert_eq!((r.hint, r.tone), (ITEMS[d].hint.1, Tone::Off));
         assert_eq!(title(Lang::Fr), "Volant GTA VI");
         assert_eq!(title(Lang::En), "GTA VI Wheel");
-        assert_eq!(footer(Lang::Fr, settings::VK_HOME), "↑↓ choisir · ←→ changer · Origine : fermer");
-        assert_eq!(footer(Lang::En, settings::VK_HOME), "↑↓ select · ←→ change · Home: close");
-        assert_eq!(footer(Lang::En, Settings::default().menu_key), "↑↓ select · ←→ change · Home: close");
-        assert_eq!(footer(Lang::Fr, 0x7B), "↑↓ choisir · ←→ changer · F12 : fermer");
+        assert_eq!(root_footer(Lang::Fr, settings::VK_HOME), "↑↓ choisir · Entrée/A ouvrir · Origine : fermer");
+        assert_eq!(root_footer(Lang::En, Settings::default().menu_key), "↑↓ select · Enter/A open · Home: close");
+        assert_eq!(root_footer(Lang::Fr, 0x7B), "↑↓ choisir · Entrée/A ouvrir · F12 : fermer");
         for (name, fr, en) in [("Insert", "Inser", "Insert"), ("End", "Fin", "End"), ("Delete", "Suppr", "Delete"), ("Pause", "Pause", "Pause"), ("F1", "F1", "F1")] {
             let vk = settings::parse_key(name).unwrap();
             assert_eq!((key_name(vk, Lang::Fr), key_name(vk, Lang::En)), (fr.to_owned(), en.to_owned()), "{name}");
@@ -1478,17 +1790,16 @@ mod tests {
 
     #[test]
     fn a_long_menu_shows_the_rows_around_the_selection() {
-        let groups: Vec<Group> = ITEMS.iter().map(|i| i.group).collect();
-        let n = groups.len();
-        assert_eq!(visible_rows(&groups, 5, 100_000, 30, 34), (0, n), "all fit");
-        for sel in 0..n {
-            let (a, b) = visible_rows(&groups, sel, 600, 30, 34);
-            assert!(a <= sel && sel < b && b <= n, "{sel}: {a}..{b}");
-            assert!((b - a) * 34 <= 600 && b - a >= 8, "{sel}: {a}..{b}");
+        assert_eq!(visible_rows(11, 5, 100_000, 34), (0, 11), "all fit");
+        for sel in 0..47 {
+            let (a, b) = visible_rows(47, sel, 600, 34);
+            assert!(a <= sel && sel < b && b <= 47, "{sel}: {a}..{b}");
+            assert_eq!(b - a, 17);
         }
-        assert_eq!(visible_rows(&groups, 0, 600, 30, 34).0, 0);
-        assert_eq!(visible_rows(&groups, n - 1, 600, 30, 34).1, n);
-        assert_eq!(visible_rows(&groups, 3, 10, 30, 34), (3, 4), "no room at all: the selected row");
+        assert_eq!(visible_rows(47, 0, 600, 34).0, 0);
+        assert_eq!(visible_rows(47, 46, 600, 34).1, 47);
+        assert_eq!(visible_rows(47, 3, 10, 34), (3, 4), "no room at all: the selected row");
+        assert_eq!(visible_rows(0, 0, 600, 34), (0, 0));
     }
 
     #[test]
@@ -1671,95 +1982,274 @@ mod tests {
         m.update(&nav, t, s)
     }
 
+    /// A menu and its settings, pressed one input at a time.
+    struct Player {
+        m: Menu,
+        s: Settings,
+        t: u64,
+    }
+
+    impl Player {
+        fn new() -> Player {
+            Player { m: Menu::default(), s: Settings::default(), t: 0 }
+        }
+
+        /// One press of `nav`, then a tick with nothing held.
+        fn press(&mut self, nav: Nav) -> Vec<Event> {
+            self.t += 1000;
+            let e = self.m.update(&nav, self.t, &mut self.s);
+            self.m.update(&Nav::default(), self.t + 4, &mut self.s);
+            e
+        }
+
+        fn typed(&mut self, text: &str) {
+            self.t += 1000;
+            self.m.update_typed(&Nav::default(), text, self.t, &mut self.s);
+        }
+
+        fn selected_key(&self) -> &'static str {
+            ITEMS[self.m.selected_item().unwrap()].key
+        }
+
+        fn enter(&mut self, g: Group) {
+            while self.m.selected() != group_index(g) + 1 {
+                self.press(DOWN);
+            }
+            self.press(A);
+        }
+    }
+
+    const NONE: Nav = Nav { up: false, down: false, left: false, right: false, accept: false, back: false, esc: false, erase: false, key: false, combo: false, pad_combo: false };
+    const KEY: Nav = Nav { key: true, ..NONE };
+    const UP: Nav = Nav { up: true, ..NONE };
+    const DOWN: Nav = Nav { down: true, ..NONE };
+    const LEFT: Nav = Nav { left: true, ..NONE };
+    const RIGHT: Nav = Nav { right: true, ..NONE };
+    const A: Nav = Nav { accept: true, ..NONE };
+    const B: Nav = Nav { back: true, ..NONE };
+    const ESC: Nav = Nav { esc: true, ..NONE };
+    const ERASE: Nav = Nav { erase: true, ..NONE };
+
     #[test]
     fn the_menu_opens_navigates_changes_and_closes() {
-        let mut s = Settings::default();
-        let mut m = Menu::default();
-        let none = Nav::default();
-        let key = Nav { key: true, ..none };
-        assert_eq!(tick(&mut m, none, 0, &mut s), []);
-        assert_eq!(tick(&mut m, key, 4, &mut s), [Event::Opened]);
-        assert_eq!(tick(&mut m, key, 8, &mut s), [], "held: no close");
-        assert!(m.is_open());
-        assert_eq!(m.selected(), 0);
+        let mut p = Player::new();
+        assert_eq!(p.press(NONE), []);
+        assert_eq!(p.press(KEY), [Event::Opened]);
+        assert_eq!((p.m.page(), p.m.selected()), (Page::Root, 1), "the root, on the first category");
+        assert_eq!(p.press(A), []);
+        assert_eq!((p.m.page(), p.m.selected()), (Page::Category(Group::Ffb), 0));
         // Down to spring, right: 30 -> 35.
-        tick(&mut m, Nav { down: true, ..none }, 12, &mut s);
-        tick(&mut m, none, 16, &mut s);
-        assert_eq!(m.selected(), 1);
-        assert_eq!(tick(&mut m, Nav { right: true, ..none }, 20, &mut s), [Event::Changed(1)]);
-        assert_eq!(s.spring, 35);
-        // Held right: repeats at 420, 570.
-        let changes = (24..=600).step_by(4).filter(|&t| !tick(&mut m, Nav { right: true, ..none }, t, &mut s).is_empty()).count();
-        assert_eq!(changes, 2);
-        assert_eq!(s.spring, 45);
-        tick(&mut m, none, 604, &mut s);
-        // Up twice wraps to the last item; A on require_clutch toggles it.
-        tick(&mut m, Nav { up: true, ..none }, 608, &mut s);
-        tick(&mut m, none, 612, &mut s);
-        tick(&mut m, Nav { up: true, ..none }, 616, &mut s);
-        tick(&mut m, none, 620, &mut s);
-        assert_eq!(m.selected(), ITEMS.len(), "the last row assigns the controls");
-        tick(&mut m, Nav { up: true, ..none }, 621, &mut s);
-        tick(&mut m, none, 622, &mut s);
-        assert_eq!(m.selected(), ITEMS.len() - 1);
-        assert_eq!(tick(&mut m, Nav { accept: true, ..none }, 624, &mut s), [Event::Changed(ITEMS.len() - 1)]);
-        assert!(s.require_clutch);
-        assert_eq!(tick(&mut m, Nav { accept: true, ..none }, 628, &mut s), [], "A is an edge");
-        // At the top of a range nothing changes (no event, no write).
-        let mut full = Settings { spring: 100, ..Settings::default() };
-        let mut m2 = Menu::default();
-        tick(&mut m2, key, 0, &mut full);
-        tick(&mut m2, Nav { down: true, ..none }, 4, &mut full);
-        assert_eq!(tick(&mut m2, Nav { right: true, ..none }, 8, &mut full), []);
-        // B closes; the selection is kept for the next opening.
-        assert_eq!(tick(&mut m, Nav { back: true, ..none }, 632, &mut s), [Event::Closed]);
-        assert!(!m.is_open());
-        assert_eq!(tick(&mut m, Nav { back: true, ..none }, 636, &mut s), []);
-        assert_eq!(tick(&mut m, key, 640, &mut s), [Event::Opened]);
-        assert_eq!(m.selected(), ITEMS.len() - 1);
-        tick(&mut m, none, 644, &mut s);
-        assert_eq!(tick(&mut m, key, 648, &mut s), [Event::Closed], "the same key closes");
+        p.press(DOWN);
+        assert_eq!(p.press(RIGHT), [Event::Changed(1)]);
+        assert_eq!(p.s.spring, 35);
+        // Held right: fires on the press, at 400 and at 552.
+        let t0 = p.t + 1000;
+        let changes = (0..=600).step_by(4).filter(|&d| !p.m.update(&RIGHT, t0 + d, &mut p.s).is_empty()).count();
+        assert_eq!(changes, 3);
+        assert_eq!(p.s.spring, 50);
+        p.t = t0 + 1000;
+        p.m.update(&NONE, p.t, &mut p.s);
+        // Up twice wraps to the category's last item.
+        p.press(UP);
+        p.press(UP);
+        assert_eq!(p.m.selected(), group_items(Group::Ffb).len() - 1);
+        // B: back to the root, on that category; B again closes.
+        assert_eq!(p.press(B), []);
+        assert_eq!((p.m.page(), p.m.selected()), (Page::Root, 1));
+        assert_eq!(p.press(B), [Event::Closed]);
+        assert!(!p.m.is_open());
+        assert_eq!(p.press(B), []);
+        p.press(KEY);
+        assert_eq!(p.press(KEY), [Event::Closed], "the same key closes");
+    }
+
+    #[test]
+    fn a_toggle_and_the_end_of_a_range() {
+        let mut p = Player::new();
+        p.press(KEY);
+        p.enter(Group::Gearbox);
+        let at = group_items(Group::Gearbox).iter().position(|&n| n == idx("require_clutch")).unwrap();
+        while p.m.selected() != at {
+            p.press(DOWN);
+        }
+        assert_eq!(p.press(A), [Event::Changed(idx("require_clutch"))]);
+        assert!(p.s.require_clutch);
+        let mut p = Player::new();
+        p.s.spring = 100;
+        p.press(KEY);
+        p.press(A);
+        p.press(DOWN);
+        assert_eq!(p.press(RIGHT), [], "no event, no write");
+    }
+
+    #[test]
+    fn it_reopens_on_the_category_last_used() {
+        let mut p = Player::new();
+        p.press(KEY);
+        p.enter(Group::Hud);
+        p.press(DOWN);
+        assert_eq!(p.press(KEY), [Event::Closed]);
+        p.press(KEY);
+        assert_eq!((p.m.page(), p.m.selected()), (Page::Category(Group::Hud), 1));
+        p.press(B);
+        assert_eq!((p.m.page(), p.m.selected()), (Page::Root, group_index(Group::Hud) + 1));
+        assert_eq!(p.press(ESC), [Event::Closed], "Escape closes from the root");
+        p.press(KEY);
+        assert_eq!(p.m.page(), Page::Category(Group::Hud));
+        p.press(ERASE);
+        assert_eq!(p.m.page(), Page::Root, "Backspace goes back");
+        assert_eq!(p.press(ERASE), [Event::Closed]);
+    }
+
+    #[test]
+    fn typing_searches_and_a_result_can_be_changed() {
+        let mut p = Player::new();
+        p.typed("abc");
+        assert!(!p.m.is_open() && p.m.query().is_empty(), "closed: typing does nothing");
+        p.press(KEY);
+        p.typed(" ");
+        assert_eq!(p.m.page(), Page::Root, "a space alone starts nothing");
+        p.typed("RAPPÉL au ce");
+        assert_eq!((p.m.page(), p.m.query()), (Page::Search, "RAPPÉL au ce"));
+        let rows = p.m.rows(&p.s, Lang::Fr, true);
+        assert_eq!(rows[0].label, "Rappel au centre");
+        assert_eq!(rows[0].sub, Some("Retour de force"));
+        assert_eq!(p.press(RIGHT), [Event::Changed(idx("spring"))]);
+        assert_eq!(p.s.spring, 35);
+        p.press(ERASE);
+        assert_eq!(p.m.query(), "RAPPÉL au c");
+        assert_eq!(p.press(ESC), [], "Escape leaves the search");
+        assert_eq!((p.m.page(), p.m.query()), (Page::Root, ""));
+        // From a category, and back to it.
+        p.enter(Group::Steering);
+        p.typed("z");
+        assert_eq!(p.m.page(), Page::Search);
+        p.press(ERASE);
+        assert_eq!((p.m.page(), p.m.query()), (Page::Search, ""));
+        p.press(ERASE);
+        assert_eq!(p.m.page(), Page::Category(Group::Steering), "Backspace with nothing left leaves");
+    }
+
+    #[test]
+    fn held_backspace_deletes_and_never_leaves_the_search() {
+        let mut p = Player::new();
+        p.press(KEY);
+        p.typed("abc");
+        let t0 = p.t + 1000;
+        for d in (0..=4000).step_by(4) {
+            assert_eq!(p.m.update(&ERASE, t0 + d, &mut p.s), []);
+        }
+        assert_eq!((p.m.page(), p.m.query()), (Page::Search, ""));
+    }
+
+    #[test]
+    fn the_search_row_opens_an_empty_search_that_b_leaves() {
+        let mut p = Player::new();
+        p.press(KEY);
+        p.press(UP);
+        assert_eq!(p.m.selected(), 0);
+        p.press(A);
+        assert_eq!(p.m.page(), Page::Search);
+        assert_eq!(p.m.rows(&p.s, Lang::En, true)[0].label, "Type on the keyboard...");
+        assert_eq!(p.press(A), [], "nothing to change");
+        p.press(B);
+        assert_eq!((p.m.page(), p.m.selected()), (Page::Root, 0));
+        p.typed("qqqqxxxx");
+        assert_eq!(p.m.rows(&p.s, Lang::En, true)[0].label, "No setting found");
+    }
+
+    #[test]
+    fn search_ignores_case_and_accents_in_labels_and_hints_of_both_languages() {
+        assert_eq!(fold("Démultiplication : ÊTRE, cœur"), "demultiplication   etre  coeur");
+        assert_eq!(search(""), Vec::<usize>::new());
+        assert_eq!(search("  "), Vec::<usize>::new());
+        assert_eq!(search("demultipl")[0], idx("steer_ratio"));
+        assert_eq!(search("DÉMULTIPL")[0], idx("steer_ratio"));
+        assert!(search("steering ratio").contains(&idx("steer_ratio")), "the English label");
+        assert!(search("herbe").contains(&idx("surface_feel")), "the French hint");
+        assert!(search("grass").contains(&idx("surface_feel")), "the English hint");
+        assert!(search("centre pull").contains(&idx("spring")), "words from anywhere, all of them");
+        assert!(search("centre zzzz").is_empty());
+        let embrayage = search("embrayage");
+        let in_label = embrayage.iter().position(|&n| n == idx("require_clutch")).unwrap();
+        let in_hint = embrayage.iter().position(|&n| n == idx("cruise_control")).unwrap();
+        assert!(in_label < in_hint, "label matches first");
+    }
+
+    #[test]
+    fn every_category_lists_its_items_and_controls_ends_with_the_bind_row() {
+        let mut p = Player::new();
+        p.press(KEY);
+        assert_eq!(p.m.rows(&p.s, Lang::En, true).len(), GROUPS.len() + 1);
+        for g in GROUPS {
+            p.enter(g);
+            let rows = p.m.rows(&p.s, Lang::En, true);
+            assert_eq!(rows.len(), group_items(g).len() + usize::from(g == Group::Controls), "{g:?}");
+            assert_eq!(p.m.heading(Lang::En), g.title(Lang::En));
+            if g == Group::Controls {
+                assert_eq!(rows.last().unwrap().label, "Assign controls");
+            }
+            p.press(B);
+        }
     }
 
     #[test]
     fn the_bind_page_asks_clears_cancels_and_goes_back() {
-        let mut s = Settings::default();
-        let mut m = Menu::default();
-        let none = Nav::default();
-        let mut t = 0;
-        let mut press = |m: &mut Menu, nav: Nav, s: &mut Settings| {
-            t += 1000;
-            let e = m.update(&nav, t, s);
-            m.update(&none, t + 4, s);
-            e
-        };
-        press(&mut m, Nav { key: true, ..none }, &mut s);
-        press(&mut m, Nav { up: true, ..none }, &mut s);
-        assert_eq!(m.selected(), ITEMS.len());
-        assert_eq!(press(&mut m, Nav { accept: true, ..none }, &mut s), []);
-        assert!(m.binding());
-        assert_eq!(m.selected(), 0);
-        press(&mut m, Nav { down: true, ..none }, &mut s);
-        assert_eq!(press(&mut m, Nav { accept: true, ..none }, &mut s), [Event::Bind(Target::Gas)]);
-        assert_eq!(m.waiting(), Some(Target::Gas));
+        let mut p = Player::new();
+        p.press(KEY);
+        p.enter(Group::Controls);
+        p.press(UP);
+        assert_eq!(p.press(A), []);
+        assert!(p.m.binding());
+        assert_eq!(p.m.selected(), 0);
+        p.typed("abc");
+        assert!(p.m.binding(), "no search from the bind page");
+        p.press(DOWN);
+        assert_eq!(p.press(A), [Event::Bind(Target::Gas)]);
+        assert_eq!(p.m.waiting(), Some(Target::Gas));
         // While waiting: navigation does nothing, B gives up and the page stays.
-        assert_eq!(press(&mut m, Nav { down: true, ..none }, &mut s), []);
-        assert_eq!(m.selected(), 1);
-        assert_eq!(press(&mut m, Nav { back: true, ..none }, &mut s), [Event::BindCancelled]);
-        assert!(m.binding() && m.waiting().is_none());
-        // The menu key gives up too, without closing.
-        press(&mut m, Nav { accept: true, ..none }, &mut s);
-        assert_eq!(press(&mut m, Nav { key: true, ..none }, &mut s), [Event::BindCancelled]);
-        assert!(m.is_open());
-        assert_eq!(press(&mut m, Nav { left: true, ..none }, &mut s), [Event::Clear(Target::Gas)]);
-        press(&mut m, Nav { accept: true, ..none }, &mut s);
-        m.bound();
-        assert!(m.waiting().is_none());
-        // B goes back to the settings, then closes.
-        assert_eq!(press(&mut m, Nav { back: true, ..none }, &mut s), []);
-        assert!(m.is_open() && !m.binding());
-        assert_eq!(press(&mut m, Nav { back: true, ..none }, &mut s), [Event::Closed]);
-        assert_eq!(s, Settings::default(), "the page itself changes no setting");
+        assert_eq!(p.press(DOWN), []);
+        assert_eq!(p.m.selected(), 1);
+        assert_eq!(p.press(B), [Event::BindCancelled]);
+        assert!(p.m.binding() && p.m.waiting().is_none());
+        // The menu key and Escape give up too, without closing.
+        p.press(A);
+        assert_eq!(p.press(KEY), [Event::BindCancelled]);
+        p.press(A);
+        assert_eq!(p.press(ESC), [Event::BindCancelled]);
+        assert!(p.m.is_open());
+        assert_eq!(p.press(LEFT), [Event::Clear(Target::Gas)]);
+        p.press(A);
+        p.m.bound();
+        assert!(p.m.waiting().is_none());
+        // B goes back to the category, then the root, then closes.
+        assert_eq!(p.press(B), []);
+        assert_eq!(p.m.page(), Page::Category(Group::Controls));
+        assert_eq!(p.press(B), []);
+        assert_eq!(p.press(B), [Event::Closed]);
+        assert_eq!(p.s, Settings::default(), "the page itself changes no setting");
+    }
+
+    #[test]
+    fn keys_are_hidden_while_open_and_until_released_after() {
+        let mut k = KeyMask::default();
+        let none: Keys = [0; 4];
+        assert_eq!(k.update(false, &none), none);
+        let m = k.update(true, &none);
+        for vk in [b'N', b'W', b'Z', 0x1B, 0x08, 0x0D, 0x20, 0x25, 0x24, 0x60, 0xDE] {
+            assert!(has_key(&m, vk), "{vk:#x}");
+        }
+        for vk in [0x01, 0x10, 0x11, 0x12, 0x79, 0xA0, 0x5B] {
+            assert!(!has_key(&m, vk), "{vk:#x}");
+        }
+        let mut esc = none;
+        add_key(&mut esc, 0x1B);
+        k.update(true, &esc);
+        // Closed by Escape, still held: still hidden; other keys pass.
+        let m = k.update(false, &esc);
+        assert!(has_key(&m, 0x1B) && !has_key(&m, b'W'));
+        assert_eq!(k.update(false, &none), none);
+        assert_eq!(k.update(false, &esc), none, "a new press is the game's");
     }
 
     #[test]
@@ -1802,21 +2292,15 @@ mod tests {
 
     #[test]
     fn mode_and_number_changes_match_the_ini() {
-        let mut s = Settings::default();
-        let mut m = Menu::default();
-        let none = Nav::default();
-        tick(&mut m, Nav { key: true, ..none }, 0, &mut s);
-        for _ in 0..idx("default_mode") {
-            tick(&mut m, Nav { down: true, ..none }, 4, &mut s);
-            tick(&mut m, none, 8, &mut s);
-        }
-        assert_eq!(m.selected(), idx("default_mode"));
-        tick(&mut m, Nav { left: true, ..none }, 12, &mut s);
-        assert_eq!(s.default_mode, GearMode::Sequential, "hpattern <- sequential");
-        tick(&mut m, none, 16, &mut s);
-        tick(&mut m, Nav { accept: true, ..none }, 20, &mut s);
-        assert_eq!(s.default_mode, GearMode::HPattern);
-        assert_eq!(edits(&s, &["default_mode", "spring", "nope"]), [("default_mode", "hpattern".to_owned()), ("spring", "30".to_owned())]);
+        let mut p = Player::new();
+        p.press(KEY);
+        p.enter(Group::Gearbox);
+        assert_eq!(p.selected_key(), "default_mode");
+        p.press(LEFT);
+        assert_eq!(p.s.default_mode, GearMode::Sequential, "hpattern <- sequential");
+        p.press(A);
+        assert_eq!(p.s.default_mode, GearMode::HPattern);
+        assert_eq!(edits(&p.s, &["default_mode", "spring", "nope"]), [("default_mode", "hpattern".to_owned()), ("spring", "30".to_owned())]);
     }
 
     #[test]

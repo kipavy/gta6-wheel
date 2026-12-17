@@ -35,6 +35,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub struct Frame {
     pub lang: Lang,
     pub selected: usize,
+    /// The page's heading (empty: none).
+    pub heading: String,
     /// The footer line (the keys of the page shown).
     pub footer: String,
     pub rows: Vec<Row>,
@@ -516,17 +518,16 @@ impl Painter {
         let pad = s(28.0);
         let header_h = s(26.0) + s(40.0) + s(14.0);
         let line_h = s(3.0);
-        // Rows that do not all fit scroll with the selection.
-        let group_h = s(30.0);
-        let row_h = s(34.0);
+        // Rows that do not all fit scroll with the selection; a search result has its category under it.
+        let group_h = if f.heading.is_empty() { 0 } else { s(36.0) };
+        let sub_h = if f.rows.iter().any(|r| r.sub.is_some()) { s(16.0) } else { 0 };
+        let row_h = s(34.0) + sub_h;
+        let line1 = s(34.0);
         let hint_h = s(22.0);
         let footer_h = s(16.0) + s(40.0);
-        let all_groups: Vec<_> = f.rows.iter().map(|r| r.group).collect();
-        let fixed_h = header_h + line_h + s(8.0) + hint_h + footer_h;
-        let (first, end) = menu::visible_rows(&all_groups, f.selected, h - fixed_h, group_h, row_h);
-        let shown = all_groups.get(first..end).unwrap_or_default();
-        let groups = usize::from(!shown.is_empty()) + shown.windows(2).filter(|p| p.first() != p.last()).count();
-        let panel_h = (fixed_h + groups as i32 * group_h + shown.len() as i32 * row_h)
+        let fixed_h = header_h + line_h + s(8.0) + group_h + hint_h + footer_h;
+        let (first, end) = menu::visible_rows(f.rows.len(), f.selected, h - fixed_h, row_h);
+        let panel_h = (fixed_h + (end - first) as i32 * row_h)
             .min(h)
             .max(1);
         // Where the panel sits in the client rect: the left third, vertically centred.
@@ -579,15 +580,11 @@ impl Painter {
         }
         yy += line_h + s(8.0);
 
-        // Rows, grouped.
-        let mut last_group = None;
+        if !f.heading.is_empty() {
+            self.text(&f.heading, f_value, TEAL, (cx0, yy, content_w, group_h - s(4.0)));
+            yy += group_h;
+        }
         for (i, row) in f.rows.iter().enumerate().take(end).skip(first) {
-            if last_group != Some(row.group) {
-                last_group = Some(row.group);
-                let title = row.group.title(f.lang).to_uppercase();
-                self.text(&title, f_group, GREY, (cx0, yy + s(10.0), content_w, group_h - s(10.0)));
-                yy += group_h;
-            }
             let selected = i == f.selected;
             let this_h = if selected { row_h + hint_h } else { row_h };
             if selected {
@@ -601,16 +598,23 @@ impl Painter {
                 Tone::On => TEAL,
                 Tone::Off => DIM,
                 Tone::Plain => WHITE,
+                Tone::Link => GREY,
             };
+            let changes = selected && row.tone != Tone::Link;
             let vw = self.measure(&row.value, f_value);
-            let arrows = if selected { s(22.0) } else { 0 };
+            let arrows = if changes { s(22.0) } else { 0 };
             let vx = cx1 - arrows - vw;
-            self.text(row.label, f_label, WHITE, (cx0, yy, (vx - cx0 - s(12.0)).max(1), row_h));
-            self.text(&row.value, f_value, value_rgb, (vx, yy, vw + 2, row_h));
-            if selected {
+            self.text(row.label, f_label, WHITE, (cx0, yy, (vx - cx0 - s(12.0)).max(1), line1));
+            if let Some(sub) = row.sub {
+                self.text(&sub.to_uppercase(), f_group, DIM, (cx0, yy + line1 - s(7.0), content_w, sub_h + s(2.0)));
+            }
+            self.text(&row.value, f_value, value_rgb, (vx, yy, vw + 2, line1));
+            if changes {
                 let aw = self.measure("‹", f_value);
-                self.text("‹", f_value, PINK, (vx - s(10.0) - aw, yy, aw + 2, row_h));
-                self.text("›", f_value, PINK, (cx1 - aw, yy, aw + 2, row_h));
+                self.text("‹", f_value, PINK, (vx - s(10.0) - aw, yy, aw + 2, line1));
+                self.text("›", f_value, PINK, (cx1 - aw, yy, aw + 2, line1));
+            }
+            if selected {
                 self.text(row.hint, f_small, GREY, (cx0, yy + row_h - s(6.0), content_w, hint_h));
             }
             yy += this_h;
