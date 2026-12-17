@@ -3,6 +3,7 @@
 //! the debounced ini writes. The ini stays the single source of truth: a change is written to it and the settings
 //! reload applies it.
 
+use crate::preset::{self, FeelPreset};
 use crate::settings::{self, Language, Settings};
 use crate::shaping::dpad;
 use crate::types::{GearMode, WheelInput};
@@ -96,6 +97,8 @@ pub enum Kind {
     Number { range: (f32, f32), step: f32, unit: Unit },
     /// `default_mode`: left/right (and A) cycle automatic, sequential, hpattern.
     Mode,
+    /// `feel_preset`: left/right (and A) cycle the presets.
+    Preset,
 }
 
 /// One menu item: an ini key, its group, how it changes, its label and one-line hint (French, English).
@@ -114,7 +117,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 23] = [
+pub const ITEMS: [Item; 34] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -149,6 +152,83 @@ pub const ITEMS: [Item; 23] = [
         kind: Kind::Toggle,
         label: ("Poids selon la masse", "Weight by mass"),
         hint: ("Volant plus lourd dans les véhicules lourds", "A heavier wheel in heavier vehicles"),
+    },
+    Item {
+        key: "feel_preset",
+        group: Group::Ffb,
+        kind: Kind::Preset,
+        label: ("Ressenti de conduite", "Driving feel"),
+        hint: ("Module vos réglages sans les modifier (Aucun : tels quels)", "Scales your settings without changing them (Off: as they are)"),
+    },
+    Item {
+        key: "ffb_fade_in",
+        group: Group::Ffb,
+        kind: Kind::Toggle,
+        label: ("Montée en douceur", "Soft start"),
+        hint: ("Les forces montent en une seconde quand on prend le volant", "The forces come in over a second when you take the wheel"),
+    },
+    Item {
+        key: "ffb_guard",
+        group: Group::Ffb,
+        kind: Kind::Toggle,
+        label: ("Anti-emballement", "Runaway guard"),
+        hint: ("Coupe 2 s une force qui fait filer le volant", "Cuts for 2 s a force that spins the wheel away"),
+    },
+    Item {
+        key: "ffb_invert",
+        group: Group::Ffb,
+        kind: Kind::Toggle,
+        label: ("Inverser les forces", "Invert forces"),
+        hint: ("Si le volant joue chocs et pneus à l'envers", "If the wheel plays kicks and tyre forces backwards"),
+    },
+    Item {
+        key: "min_force",
+        group: Group::Ffb,
+        kind: Kind::Number { range: (0.0, 40.0), step: 2.0, unit: Unit::Pct },
+        label: ("Force minimale", "Minimum force"),
+        hint: ("Pour les volants à courroie ou engrenages qui avalent les petites forces", "For belt and gear wheels that swallow small forces"),
+    },
+    Item {
+        key: "soft_clip",
+        group: Group::Ffb,
+        kind: Kind::Toggle,
+        label: ("Saturation douce", "Soft clipping"),
+        hint: ("Compresse les forces les plus fortes au lieu de les écrêter", "Compresses the strongest forces instead of clipping them"),
+    },
+    Item {
+        key: "abs_feel",
+        group: Group::Ffb,
+        kind: PCT,
+        label: ("ABS", "ABS"),
+        hint: ("Pulsation au freinage appuyé", "A pulse under hard braking"),
+    },
+    Item {
+        key: "shift_feel",
+        group: Group::Ffb,
+        kind: PCT,
+        label: ("Passage de vitesse", "Gear change"),
+        hint: ("Un coup bref quand une vitesse passe", "A short kick when a gear engages"),
+    },
+    Item {
+        key: "engine_feel",
+        group: Group::Ffb,
+        kind: PCT,
+        label: ("Vibration moteur", "Engine vibration"),
+        hint: ("Le moteur dans le volant, selon le régime", "The engine in the wheel, with the revs"),
+    },
+    Item {
+        key: "stall_feel",
+        group: Group::Ffb,
+        kind: PCT,
+        label: ("Calage dans le volant", "Stall feel"),
+        hint: ("Ça broute avant de caler, ça pulse au démarreur", "A shudder before a stall, a pulse with the starter"),
+    },
+    Item {
+        key: "air_feel",
+        group: Group::Ffb,
+        kind: PCT,
+        label: ("Sauts", "Jumps"),
+        hint: ("Volant léger en l'air, choc à la retombée", "A light wheel in the air, a thump on landing"),
     },
     Item {
         key: "impacts",
@@ -307,6 +387,7 @@ pub enum Value {
     Bool(bool),
     Num(f32),
     Mode(GearMode),
+    Preset(FeelPreset),
 }
 
 /// The current value of a menu key in `s`.
@@ -317,6 +398,17 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "spring" => Num(s.spring as f32),
         "damper" => Num(s.damper as f32),
         "rumble" => Num(s.rumble as f32),
+        "ffb_fade_in" => Bool(s.ffb_fade_in),
+        "ffb_guard" => Bool(s.ffb_guard),
+        "ffb_invert" => Bool(s.ffb_invert),
+        "min_force" => Num(s.min_force as f32),
+        "soft_clip" => Bool(s.soft_clip),
+        "abs_feel" => Num(s.abs_feel as f32),
+        "shift_feel" => Num(s.shift_feel as f32),
+        "engine_feel" => Num(s.engine_feel as f32),
+        "stall_feel" => Num(s.stall_feel as f32),
+        "air_feel" => Num(s.air_feel as f32),
+        "feel_preset" => Value::Preset(s.feel_preset),
         "weight_by_mass" => Bool(s.weight_by_mass),
         "impacts" => Bool(s.impacts),
         "impact_strength" => Num(s.impact_strength),
@@ -377,6 +469,7 @@ pub fn ini_value(kind: Kind, v: Value) -> String {
         Value::Bool(b) => if b { "1" } else { "0" }.to_owned(),
         Value::Num(x) => number(x, decimals(kind)),
         Value::Mode(m) => mode_name(m).to_owned(),
+        Value::Preset(p) => p.key().to_owned(),
     }
 }
 
@@ -397,6 +490,13 @@ pub fn step_value(kind: Kind, v: Value, dir: i32) -> Value {
             let j = if dir > 0 { (i + 1) % n } else { (i + n - 1) % n };
             Value::Mode(MODES.get(j).copied().unwrap_or(m))
         }
+        (_, Value::Preset(p)) => {
+            let all = preset::ALL;
+            let i = all.iter().position(|&x| x == p).unwrap_or(0);
+            let n = all.len();
+            let j = if dir > 0 { (i + 1) % n } else { (i + n - 1) % n };
+            Value::Preset(all.get(j).copied().unwrap_or(p))
+        }
         (_, v) => v,
     }
 }
@@ -404,7 +504,7 @@ pub fn step_value(kind: Kind, v: Value, dir: i32) -> Value {
 /// A or Enter: a toggle flips, a mode cycles; a number does not change.
 pub fn accept_value(kind: Kind, v: Value) -> Option<Value> {
     match v {
-        Value::Bool(_) | Value::Mode(_) => Some(step_value(kind, v, 1)),
+        Value::Bool(_) | Value::Mode(_) | Value::Preset(_) => Some(step_value(kind, v, 1)),
         Value::Num(_) => None,
     }
 }
@@ -434,6 +534,7 @@ pub fn display(kind: Kind, v: Value, lang: Lang) -> String {
             },
         )
         .to_owned(),
+        Value::Preset(p) => tr(lang, p.label()).to_owned(),
     }
 }
 
@@ -476,6 +577,34 @@ pub fn rows(s: &Settings, lang: Lang, direct_installed: bool) -> Vec<Row> {
             }
         })
         .collect()
+}
+
+/// The rows (start..end) drawn when they do not all fit in `budget` pixels: as many as fit around `selected`, each
+/// group among them costing `group_h` for its title and each row `row_h`.
+pub fn visible_rows(groups: &[Group], selected: usize, budget: i32, group_h: i32, row_h: i32) -> (usize, usize) {
+    let cost = |a: usize, b: usize| {
+        let part = groups.get(a..b).unwrap_or_default();
+        let titles = usize::from(!part.is_empty()) + part.windows(2).filter(|p| p.first() != p.last()).count();
+        titles as i32 * group_h + part.len() as i32 * row_h
+    };
+    let n = groups.len();
+    if n == 0 || cost(0, n) <= budget {
+        return (0, n);
+    }
+    let mut a = selected.min(n - 1);
+    let mut b = a + 1;
+    loop {
+        let before = (a, b);
+        if b < n && cost(a, b + 1) <= budget {
+            b += 1;
+        }
+        if a > 0 && cost(a - 1, b) <= budget {
+            a -= 1;
+        }
+        if (a, b) == before {
+            return (a, b);
+        }
+    }
 }
 
 /// The name printed on a keyboard key (`menu_key`'s virtual-key code; the names `parse_key` accepts), in `lang`.
@@ -916,6 +1045,17 @@ mod tests {
                 "damper",
                 "rumble",
                 "weight_by_mass",
+                "feel_preset",
+                "ffb_fade_in",
+                "ffb_guard",
+                "ffb_invert",
+                "min_force",
+                "soft_clip",
+                "abs_feel",
+                "shift_feel",
+                "engine_feel",
+                "stall_feel",
+                "air_feel",
                 "impacts",
                 "impact_strength",
                 "passenger_impacts",
@@ -1113,6 +1253,21 @@ mod tests {
             let vk = settings::parse_key(name).unwrap();
             assert_eq!((key_name(vk, Lang::Fr), key_name(vk, Lang::En)), (fr.to_owned(), en.to_owned()), "{name}");
         }
+    }
+
+    #[test]
+    fn a_long_menu_shows_the_rows_around_the_selection() {
+        let groups: Vec<Group> = ITEMS.iter().map(|i| i.group).collect();
+        let n = groups.len();
+        assert_eq!(visible_rows(&groups, 5, 100_000, 30, 34), (0, n), "all fit");
+        for sel in 0..n {
+            let (a, b) = visible_rows(&groups, sel, 600, 30, 34);
+            assert!(a <= sel && sel < b && b <= n, "{sel}: {a}..{b}");
+            assert!((b - a) * 34 <= 600 && b - a >= 8, "{sel}: {a}..{b}");
+        }
+        assert_eq!(visible_rows(&groups, 0, 600, 30, 34).0, 0);
+        assert_eq!(visible_rows(&groups, n - 1, 600, 30, 34).1, n);
+        assert_eq!(visible_rows(&groups, 3, 10, 30, 34), (3, 4), "no room at all: the selected row");
     }
 
     #[test]

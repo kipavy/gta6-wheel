@@ -42,6 +42,19 @@ pub(crate) fn impacts_wanted(state: SeatState, fake_wheel: bool, wheel_read: boo
     (on, on || (fake_wheel && s.impacts && seated))
 }
 
+/// The log line for what the force feedback's safety pass did (`fake`: fake-wheel mode, nothing applied).
+pub(crate) fn safety_line(ev: wheel_core::safety::SafetyEvent, fake: bool) -> &'static str {
+    use wheel_core::safety::SafetyEvent::{FadeIn, Runaway};
+    match (ev, fake) {
+        (FadeIn, false) => "ffb: wheel taken: the forces come in over 1 s",
+        (FadeIn, true) => "ffb: fake wheel (not applied): wheel taken: the forces would come in over 1 s",
+        (Runaway, _) => {
+            "ffb: the wheel ran away from the centre under force: constant force cut for 2 s (if it happens driving \
+             straight, make impact_strength negative)"
+        }
+    }
+}
+
 /// Where the speed the pedals are routed by comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpeedSource {

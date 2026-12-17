@@ -516,13 +516,17 @@ impl Painter {
         let pad = s(28.0);
         let header_h = s(26.0) + s(40.0) + s(14.0);
         let line_h = s(3.0);
-        // Six groups and 20 rows fit a 1080p client area (about 1030 px tall).
+        // Rows that do not all fit scroll with the selection.
         let group_h = s(30.0);
         let row_h = s(34.0);
         let hint_h = s(22.0);
         let footer_h = s(16.0) + s(40.0);
-        let groups = 1 + f.rows.windows(2).filter(|p| p.first().map(|a| a.group) != p.get(1).map(|b| b.group)).count() as i32;
-        let panel_h = (header_h + line_h + s(8.0) + groups * group_h + f.rows.len() as i32 * row_h + hint_h + footer_h)
+        let all_groups: Vec<_> = f.rows.iter().map(|r| r.group).collect();
+        let fixed_h = header_h + line_h + s(8.0) + hint_h + footer_h;
+        let (first, end) = menu::visible_rows(&all_groups, f.selected, h - fixed_h, group_h, row_h);
+        let shown = all_groups.get(first..end).unwrap_or_default();
+        let groups = usize::from(!shown.is_empty()) + shown.windows(2).filter(|p| p.first() != p.last()).count();
+        let panel_h = (fixed_h + groups as i32 * group_h + shown.len() as i32 * row_h)
             .min(h)
             .max(1);
         // Where the panel sits in the client rect: the left third, vertically centred.
@@ -577,7 +581,7 @@ impl Painter {
 
         // Rows, grouped.
         let mut last_group = None;
-        for (i, row) in f.rows.iter().enumerate() {
+        for (i, row) in f.rows.iter().enumerate().take(end).skip(first) {
             if last_group != Some(row.group) {
                 last_group = Some(row.group);
                 let title = row.group.title(f.lang).to_uppercase();

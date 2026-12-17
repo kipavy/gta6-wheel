@@ -98,6 +98,28 @@ pub struct Settings {
     pub spring_speed: u32,
     pub damper: u32,
     pub rumble: u32,
+    /// The forces fade in over a second when the wheel is taken.
+    pub ffb_fade_in: bool,
+    /// The constant force is cut for 2 s when it spins the rim away from the centre.
+    pub ffb_guard: bool,
+    /// The constant force turned round, for a device that plays it backwards.
+    pub ffb_invert: bool,
+    /// 0..40 (%): the constant force's smallest size, for belt and gear wheels that swallow small forces; 0 = off.
+    pub min_force: u32,
+    /// The strongest constant forces are compressed into the room left instead of clipped.
+    pub soft_clip: bool,
+    /// ABS pulse under hard braking at speed, 0..100.
+    pub abs_feel: u32,
+    /// A short kick when a gear engages, 0..100.
+    pub shift_feel: u32,
+    /// The engine's vibration with the revs, 0..100.
+    pub engine_feel: u32,
+    /// A shudder before the engine stalls and the starter when it is restarted, 0..100.
+    pub stall_feel: u32,
+    /// A light wheel while a car is in the air and a thump when it lands, 0..100.
+    pub air_feel: u32,
+    /// Driving-feel preset: scales the force feedback and the steering ratio above and below, at run time only.
+    pub feel_preset: crate::preset::FeelPreset,
     /// The spring and damper grow with the vehicle's mass (real wheel, once the mass is read); 0 = off (as before).
     pub weight_by_mass: bool,
     /// The largest mass weight factor (1..4).
@@ -199,6 +221,17 @@ fn builtin() -> Settings {
         spring_speed: 40,
         damper: 15,
         rumble: 50,
+        ffb_fade_in: true,
+        ffb_guard: true,
+        ffb_invert: false,
+        min_force: 0,
+        soft_clip: false,
+        abs_feel: 40,
+        shift_feel: 40,
+        engine_feel: 0,
+        stall_feel: 50,
+        air_feel: 60,
+        feel_preset: crate::preset::FeelPreset::Off,
         weight_by_mass: true,
         weight_max: 2.0,
         impacts: true,
@@ -419,6 +452,17 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "spring_speed" => s.spring_speed = parse_pct(v)?,
         "damper" => s.damper = parse_pct(v)?,
         "rumble" => s.rumble = parse_pct(v)?,
+        "ffb_fade_in" => s.ffb_fade_in = parse_bool(v)?,
+        "ffb_guard" => s.ffb_guard = parse_bool(v)?,
+        "ffb_invert" => s.ffb_invert = parse_bool(v)?,
+        "min_force" => s.min_force = parse_f32(v, 0.0, 40.0)?.round() as u32,
+        "soft_clip" => s.soft_clip = parse_bool(v)?,
+        "abs_feel" => s.abs_feel = parse_pct(v)?,
+        "shift_feel" => s.shift_feel = parse_pct(v)?,
+        "engine_feel" => s.engine_feel = parse_pct(v)?,
+        "stall_feel" => s.stall_feel = parse_pct(v)?,
+        "air_feel" => s.air_feel = parse_pct(v)?,
+        "feel_preset" => s.feel_preset = crate::preset::FeelPreset::parse(v)?,
         "weight_by_mass" => s.weight_by_mass = parse_bool(v)?,
         "weight_max" => s.weight_max = parse_f32(v, 1.0, 4.0)?,
         "impacts" => s.impacts = parse_bool(v)?,
@@ -573,6 +617,29 @@ spring = 30
 spring_speed = 40
 damper = 15
 rumble = 50
+# Safety (real wheel). ffb_fade_in = 1: the forces come in over one second when you take the wheel.
+# ffb_guard = 1: if a strong force spins the wheel away from the centre and it keeps running, that force is cut for 2 s
+# (logged; if it happens while driving straight, make impact_strength negative).
+ffb_fade_in = 1
+ffb_guard = 1
+# ffb_invert = 1: turns the constant forces round (impacts, tyres, road, auto-drive follow), for a wheel that plays them
+# backwards. min_force 0..40: lifts small constant forces to at least about this %, for belt and gear wheels that
+# swallow them. soft_clip = 1: the strongest forces are compressed instead of clipped flat.
+ffb_invert = 0
+min_force = 0
+soft_clip = 0
+# Vibrations of the car itself, 0..100 each (0 = off). abs_feel: a pulse under hard braking above 30 km/h.
+# shift_feel: a short kick when a gear engages. engine_feel: the engine, faster with the revs.
+abs_feel = 40
+shift_feel = 40
+engine_feel = 0
+# stall_feel 0..100: the wheel shudders as the engine lugs before a stall, and pulses with the starter on the restart.
+# air_feel 0..100: a car in the air makes the wheel light (any value over 0), and landing gives a thump. 0 = off.
+stall_feel = 50
+air_feel = 60
+# Driving feel: off | sport | drift | city | muscle | supercar | rally | suv. Scales your own spring, damper, tyre,
+# road and vibration values and the steering ratio while selected; the values in this file are not changed.
+feel_preset = off
 # Heavier wheel by vehicle mass (real wheel): spring and damper x (mass / 1400 kg)^0.5, at least 0.6 and at most
 # weight_max (1..4), still stronger when parked as above. Until the mass is read: x1. 0 = off.
 weight_by_mass = 1

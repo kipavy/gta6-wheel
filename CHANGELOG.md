@@ -5,6 +5,31 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+**Français**
+- Ressentis de conduite (`feel_preset`, aussi dans le menu en jeu) : sport, drift, citadine, muscle car, supercar, rallye,
+  SUV. Ils modulent vos propres réglages sans les modifier.
+- Retour de force : le volant tremble quand le moteur broute avant de caler et pulse avec le démarreur (`stall_feel`) ;
+  volant léger quand la voiture est en l'air et choc sourd à la retombée (`air_feel`).
+- Retour de force : pulsation de l'ABS au freinage appuyé (`abs_feel`), coup bref au passage d'une vitesse (`shift_feel`),
+  et vibration du moteur selon le régime (`engine_feel`, désactivée par défaut).
+- Options de retour de force, désactivées par défaut : `ffb_invert` (volant qui joue les forces à l'envers), `min_force`
+  (volants à courroie ou engrenages), `soft_clip` (forces les plus fortes compressées au lieu d'être écrêtées).
+- Sécurité du retour de force : les forces montent en une seconde quand on prend le volant (`ffb_fade_in`), et une garde
+  coupe 2 s une force qui fait filer le volant loin du centre (`ffb_guard`). Le menu en jeu défile quand il ne tient pas
+  à l'écran.
+
+**English**
+- Driving-feel presets (`feel_preset`, also in the in-game menu): sport, drift, city, muscle, supercar, rally, SUV. They
+  scale your own settings without changing them.
+- Force feedback: a shudder as the engine lugs before a stall and a pulse with the starter (`stall_feel`); a light wheel
+  while the car is in the air and a thump when it lands (`air_feel`).
+- Force feedback: an ABS pulse under hard braking (`abs_feel`), a kick on gear changes (`shift_feel`), and the engine's
+  vibration with the revs (`engine_feel`, off by default).
+- Force-feedback options, off by default: `ffb_invert` (a wheel that plays the forces backwards), `min_force` (belt and
+  gear wheels), `soft_clip` (the strongest forces compressed instead of clipped).
+- Force-feedback safety: the forces come in over a second when you take the wheel (`ffb_fade_in`), and a guard cuts for
+  2 s a force that spins the wheel away from the centre (`ffb_guard`). The in-game menu scrolls when it does not fit.
+
 ## v0.7.0 — 2026-12-17
 
 **Français**

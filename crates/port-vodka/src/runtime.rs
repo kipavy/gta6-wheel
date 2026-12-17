@@ -110,11 +110,9 @@ impl GameWindow {
 
 /// The settings the wheel code runs with: the user's, or the fake wheel's overlay on them.
 fn active(s: &Settings) -> Settings {
-    if s.fake_wheel {
-        fakewheel::settings(s)
-    } else {
-        s.clone()
-    }
+    let mut out = if s.fake_wheel { fakewheel::settings(s) } else { s.clone() };
+    wheel_core::preset::apply(&mut out);
+    out
 }
 
 fn log_mode(s: &Settings) {
@@ -419,6 +417,8 @@ pub fn run(dir: &Path) {
     let mut boat_feel = wheel_core::boat::BoatFeel::default();
     let mut boat_at = Instant::now();
     let mut boat_told = None;
+    let mut safety = wheel_core::safety::Safety::default();
+    let mut car_feel = wheel_core::feel::Feel::default();
     // The clutch stall (`stall = 1`, H-pattern), and when it last ticked.
     let mut stall = wheel_core::stall::Stall::default();
     let mut stall_at = Instant::now();
@@ -453,6 +453,13 @@ pub fn run(dir: &Path) {
                 } else {
                     log_speed_reduction(&n);
                 }
+            }
+            if n.feel_preset != user.feel_preset {
+                log::line(format!(
+                    "ffb: driving feel preset {}{}",
+                    n.feel_preset.key(),
+                    if n.fake_wheel { " (fake wheel: forces not applied)" } else { "" }
+                ));
             }
             if n.steer_direct != user.steer_direct {
                 log::line(direct_change_line(n.steer_direct, game::direct_installed()));
@@ -692,6 +699,8 @@ pub fn run(dir: &Path) {
             &s,
         ));
 
+        // The driver restarted a stalled engine this tick (for the starter's pulse).
+        let mut restarted = false;
         let pad = match user_input {
             Some(user_in) => {
                 let mut out = shifter.update(&user_in, &s);
@@ -821,7 +830,10 @@ pub fn run(dir: &Path) {
                         // The jolt in the wheel: the same shake as a refused gear.
                         refused_until = Some(Instant::now() + REFUSED_SHAKE);
                     }
-                    Some(wheel_core::stall::StallEvent::Restart) => log::line("stall: restarting the engine"),
+                    Some(wheel_core::stall::StallEvent::Restart) => {
+                        restarted = may_stall;
+                        log::line("stall: restarting the engine");
+                    }
                     None => {}
                 }
                 game::set_stalled(user.stall, stall.stalled());
@@ -1001,6 +1013,31 @@ pub fn run(dir: &Path) {
                 }
             }
         }
+        // The car's own effects (ABS, gear changes, the engine): computed in both modes, applied with a real wheel.
+        let feel_out = car_feel.tick(
+            &wheel_core::feel::FeelIn {
+                now_ms: started.elapsed().as_millis() as u64,
+                active: in_car && !autodrive && user_input.is_some() && game::game_in_play(),
+                car,
+                gas: user_input.map_or(0.0, |i| i.gas),
+                brake: user_input.map_or(0.0, |i| i.brake),
+                kmh: motion.map(|m| m.0),
+                stalled: stall.stalled(),
+                lugging: stall.lugging(),
+                restarted,
+                grounded: state
+                    .filter(|t| t.wheels.iter().all(Option::is_some))
+                    .map(|t| t.wheels.iter().flatten().any(|w| w.on)),
+            },
+            &s,
+        );
+        for what in &feel_out.started {
+            log::line(if user.fake_wheel {
+                format!("ffb: fake wheel (not applied): {what}")
+            } else {
+                format!("ffb: {what}")
+            });
+        }
         if !user.fake_wheel {
             let now = Instant::now();
             // A new jolt (each one once, only if fresh): played from when the game crate saw it.
@@ -1106,7 +1143,37 @@ pub fn run(dir: &Path) {
             if let Some(b) = boat_out {
                 effects = wheel_core::boat::apply(effects, &b, &s);
             }
-            wheel.apply(&effects);
+            let servo = matches!(mode, drive::FollowMode::Servo { .. } | drive::FollowMode::Hold);
+            effects = feel_out.apply(effects, jolt_now.is_some() && s.impacts, &s);
+            let (effects, event) = safety.apply(
+                effects,
+                &wheel_core::safety::SafetyIn {
+                    now_ms,
+                    helm: at_helm && user_input.is_some(),
+                    wheel_deg: user_input.map(|i| shaping::wheel_deg(&i, &s)),
+                    servo,
+                    sliding: feel.and_then(|f| f.state.alpha_r_deg).is_some_and(|a| a.abs() >= 8.0),
+                },
+                &s,
+            );
+            if let Some(ev) = event {
+                log::line(drive::safety_line(ev, false));
+            }
+            wheel.apply(&ffb::device_options(effects, servo, &s));
+        } else {
+            // The fake wheel: nothing applied; what the safety pass would do is logged.
+            let (_, event) = safety.apply(
+                wheel_core::types::Effects::default(),
+                &wheel_core::safety::SafetyIn {
+                    now_ms: started.elapsed().as_millis() as u64,
+                    helm: at_helm && user_input.is_some(),
+                    ..Default::default()
+                },
+                &s,
+            );
+            if let Some(ev) = event {
+                log::line(drive::safety_line(ev, true));
+            }
         }
 
         game::drain_log(|l| log::line(l));

@@ -98,6 +98,17 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `spring_speed` | 40 | 0 à 100 : renforcement du rappel avec la vitesse |
 | `damper` | 15 | 0 à 100 : amortissement (plus fort à l'arrêt) |
 | `rumble` | 50 | 0 à 100 : vibrations des chocs et bordures |
+| `ffb_fade_in` | 1 | Les forces montent en une seconde quand vous prenez le volant (0 = tout de suite) |
+| `ffb_guard` | 1 | Garde anti-emballement : si une force forte fait filer le volant loin du centre, elle est coupée 2 s (0 = désactivé) |
+| `ffb_invert` | 0 | 1 : inverse les forces constantes (chocs, pneus, route, suivi de la conduite auto), pour un volant qui les joue à l'envers |
+| `min_force` | 0 | 0 à 40 : remonte les petites forces à environ ce pourcentage au moins, pour les volants à courroie ou à engrenages (0 = désactivé) |
+| `soft_clip` | 0 | 1 : compresse les forces les plus fortes au lieu de les écrêter |
+| `abs_feel` | 40 | 0 à 100 : pulsation de l'ABS au freinage appuyé, au-dessus de 30 km/h (0 = désactivé) |
+| `shift_feel` | 40 | 0 à 100 : coup bref dans le volant quand une vitesse passe (0 = désactivé) |
+| `engine_feel` | 0 | 0 à 100 : vibration du moteur dans le volant, selon le régime et l'accélérateur (0 = désactivé) |
+| `stall_feel` | 50 | 0 à 100 : le volant tremble quand le moteur broute avant de caler, et pulse avec le démarreur au redémarrage (0 = désactivé) |
+| `air_feel` | 60 | 0 à 100 : volant léger quand la voiture est en l'air, choc sourd à la retombée, dont la force suit ce réglage (0 = désactivé) |
+| `feel_preset` | off | Ressenti de conduite : `off`, `sport`, `drift`, `city`, `muscle`, `supercar`, `rally`, `suv`. Module vos propres réglages (rappel, amortissement, pneus, route, vibrations, démultiplication) sans les modifier |
 | `weight_by_mass` | 1 | 1 : volant plus lourd selon la masse du véhicule (vrai volant) : rappel et amortissement × (masse / 1400 kg)^0,5, au moins 0,6 et au plus `weight_max`, toujours plus forts à l'arrêt ; tant que la masse n'est pas lue : × 1. 0 = désactivé |
 | `weight_max` | 2 | 1 à 4 : facteur maximal de masse (un bus de 10 t l'atteint ; une voiture de 1,6 t est à environ 1,06) ; le rappel ainsi alourdi plafonne à 80 % pour laisser sentir la butée et les chocs |
 | `impacts` | 1 | 1 : chocs directionnels (vrai volant) : quand la voiture est poussée (choc latéral, choc arrière, bordure), le volant donne un bref coup dans le sens où la voiture est poussée (choc sur son flanc gauche → coup vers la droite) ; un choc avant ou arrière et une bordure donnent un bref aller-retour. Détectés d'après le changement de vitesse de la voiture (position lue toutes les 4 ms environ). Pendant les ralentis du jeu (roue des armes, visée, caméra d'accident), les secousses sont jouées au ralenti ; les fausses secousses dues au changement de vitesse du temps sont filtrées. 0 = désactivé (retour de force exactement comme avant) |
@@ -250,6 +261,17 @@ To start, only touch `probe`; everything else has defaults.
 | `spring_speed` | 40 | 0 to 100: how much the spring grows with speed |
 | `damper` | 15 | 0 to 100: damping (heavier when parked) |
 | `rumble` | 50 | 0 to 100: shakes from impacts and kerbs |
+| `ffb_fade_in` | 1 | The forces come in over one second when you take the wheel (0 = at once) |
+| `ffb_guard` | 1 | Runaway guard: if a strong force spins the wheel away from the centre, that force is cut for 2 s (0 = off) |
+| `ffb_invert` | 0 | 1: turns the constant forces round (impacts, tyres, road, auto-drive follow), for a wheel that plays them backwards |
+| `min_force` | 0 | 0 to 40: lifts small forces to at least about this percentage, for belt and gear wheels (0 = off) |
+| `soft_clip` | 0 | 1: compresses the strongest forces instead of clipping them |
+| `abs_feel` | 40 | 0 to 100: the ABS pulse under hard braking, above 30 km/h (0 = off) |
+| `shift_feel` | 40 | 0 to 100: a short kick in the wheel when a gear engages (0 = off) |
+| `engine_feel` | 0 | 0 to 100: the engine's vibration in the wheel, with the revs and the throttle (0 = off) |
+| `stall_feel` | 50 | 0 to 100: the wheel shudders as the engine lugs before a stall, and pulses with the starter on the restart (0 = off) |
+| `air_feel` | 60 | 0 to 100: a light wheel while the car is in the air, a thump when it lands, as strong as this setting (0 = off) |
+| `feel_preset` | off | Driving feel: `off`, `sport`, `drift`, `city`, `muscle`, `supercar`, `rally`, `suv`. Scales your own settings (spring, damper, tyres, road, vibrations, steering ratio) without changing them |
 | `weight_by_mass` | 1 | 1: heavier wheel by vehicle mass (real wheel): spring and damper × (mass / 1400 kg)^0.5, at least 0.6 and at most `weight_max`, still stronger when parked; while the mass is not read: × 1. 0 = off |
 | `weight_max` | 2 | 1 to 4: the largest mass factor (a 10 t bus reaches it; a 1.6 t car is about 1.06); the spring it makes heavier stops at 80% so the end stop and impacts are still felt |
 | `impacts` | 1 | 1: directional impacts (real wheel): when the car is shoved (side hit, rear-end, kerb) the wheel gives a short kick the way the car is shoved (hit on its left side → kick to the right); a front or rear hit and a kerb give a short back-and-forth. Found from the car's velocity change (its position read about every 4 ms). During the game's slow-motion (weapon wheel, aiming, crash camera) jolts play slowed; false jolts from the time-scale change are filtered. 0 = off (force feedback exactly as before) |
