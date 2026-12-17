@@ -62,6 +62,7 @@ pub enum Group {
     Steering,
     Autodrive,
     Gearbox,
+    Hud,
 }
 
 impl Group {
@@ -75,6 +76,7 @@ impl Group {
                 Group::Steering => ("Direction", "Steering"),
                 Group::Autodrive => ("Conduite auto du jeu", "Game's auto-drive"),
                 Group::Gearbox => ("Boîte", "Gearbox"),
+                Group::Hud => ("Affichage", "Display"),
             },
         )
     }
@@ -114,7 +116,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 23] = [
+pub const ITEMS: [Item; 25] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -294,6 +296,23 @@ pub const ITEMS: [Item; 23] = [
         label: ("Embrayage obligatoire", "Clutch required"),
         hint: ("Pas d'embrayage, pas de vitesse", "No clutch, no gear"),
     },
+    Item {
+        key: "hud",
+        group: Group::Hud,
+        kind: Kind::Toggle,
+        label: ("Affichage de conduite", "Driving HUD"),
+        hint: (
+            "Rapport, vitesse, régime, pédales, force au volant et G, en bas à droite",
+            "Gear, speed, revs, pedals, wheel force and G, bottom right",
+        ),
+    },
+    Item {
+        key: "hud_mph",
+        group: Group::Hud,
+        kind: Kind::Toggle,
+        label: ("Vitesse en mph", "Speed in mph"),
+        hint: ("mph au lieu de km/h sur l'affichage", "mph instead of km/h on the HUD"),
+    },
 ];
 
 /// The item for an ini key.
@@ -336,6 +355,8 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "default_mode" => Mode(s.default_mode),
         "require_clutch" => Bool(s.require_clutch),
         "stall" => Bool(s.stall),
+        "hud" => Bool(s.hud),
+        "hud_mph" => Bool(s.hud_mph),
         _ => return None,
     })
 }

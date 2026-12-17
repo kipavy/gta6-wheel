@@ -89,7 +89,7 @@ pub fn set(game: usize, frame: Option<Frame>) {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
@@ -170,7 +170,7 @@ fn run() {
 }
 
 /// The game window's client rect on screen: x, y, width, height (`None`: gone or empty).
-fn client_rect(game: HWND) -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn client_rect(game: HWND) -> Option<(i32, i32, i32, i32)> {
     let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     let mut pt = POINT { x: 0, y: 0 };
     // SAFETY: plain queries with valid out pointers; a stale handle only makes them fail.
@@ -180,19 +180,19 @@ fn client_rect(game: HWND) -> Option<(i32, i32, i32, i32)> {
 }
 
 /// A 32-bit top-down DIB section selected into its own memory DC.
-struct Surface {
-    dc: HDC,
+pub(crate) struct Surface {
+    pub(crate) dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
     /// The DC's own font, selected back before any of ours is deleted.
     font0: HGDIOBJ,
     bits: *mut u32,
-    w: i32,
-    h: i32,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
 }
 
 impl Surface {
-    fn new(w: i32, h: i32) -> Option<Surface> {
+    pub(crate) fn new(w: i32, h: i32) -> Option<Surface> {
         // SAFETY: GDI object creation with valid arguments; every object is released on failure or in Drop.
         unsafe {
             let screen = GetDC(core::ptr::null_mut());
@@ -223,14 +223,14 @@ impl Surface {
         }
     }
 
-    fn pixels(&mut self) -> &mut [u32] {
+    pub(crate) fn pixels(&mut self) -> &mut [u32] {
         let n = (self.w.max(0) as usize) * (self.h.max(0) as usize);
         // SAFETY: the DIB section holds w * h 32-bit pixels for as long as the bitmap lives (as long as self).
         unsafe { core::slice::from_raw_parts_mut(self.bits, n) }
     }
 
     /// Selects the DC's own font back (none of ours stays selected in it).
-    fn restore_font(&self) {
+    pub(crate) fn restore_font(&self) {
         if !self.font0.is_null() {
             // SAFETY: our DC and the font it was created with.
             unsafe { SelectObject(self.dc, self.font0) };
@@ -260,7 +260,7 @@ struct Fonts {
     value: HFONT,
 }
 
-fn font(px: i32, weight: i32) -> HFONT {
+pub(crate) fn font(px: i32, weight: i32) -> HFONT {
     // SAFETY: a zeroed LOGFONTW is valid; the face name fits its 32 units.
     unsafe {
         let mut lf: LOGFONTW = core::mem::zeroed();
@@ -310,10 +310,10 @@ const PINK: u32 = 0xFF2E88;
 const TEAL: u32 = 0x2EE6D6;
 
 /// Premultiplied-alpha pixels to draw on.
-struct Canvas<'a> {
-    px: &'a mut [u32],
-    w: i32,
-    h: i32,
+pub(crate) struct Canvas<'a> {
+    pub(crate) px: &'a mut [u32],
+    pub(crate) w: i32,
+    pub(crate) h: i32,
 }
 
 impl Canvas<'_> {
@@ -333,7 +333,7 @@ impl Canvas<'_> {
     }
 
     /// A rounded rectangle, antialiased edges.
-    fn round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, rgb: u32, a: u32) {
+    pub(crate) fn round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, rgb: u32, a: u32) {
         let (x0, y0, x1, y1) = (x as f32, y as f32, (x + w) as f32, (y + h) as f32);
         let r = r.min(w as f32 / 2.0).min(h as f32 / 2.0).max(0.0);
         for py in y.max(0)..(y + h).min(self.h) {
@@ -370,7 +370,7 @@ impl Canvas<'_> {
     }
 
     /// The scratch's text coverage (`mask`, `mw` pixels wide; w x h from its top left) drawn at (x, y).
-    fn coverage(&mut self, mask: &[u32], mw: i32, w: i32, h: i32, x: i32, y: i32, rgb: u32) {
+    pub(crate) fn coverage(&mut self, mask: &[u32], mw: i32, w: i32, h: i32, x: i32, y: i32, rgb: u32) {
         for j in 0..h {
             for i in 0..w {
                 let Some(&m) = mask.get(j as usize * mw.max(0) as usize + i as usize) else { continue };
@@ -381,6 +381,14 @@ impl Canvas<'_> {
             }
         }
     }
+}
+
+/// The menu's scale: 1 on a 1080p client area, less if the whole panel (header, groups, rows, hint, footer: the
+/// heights `paint` uses) would be taller than the client area.
+fn fit_scale(client_h: i32, groups: i32, rows: i32) -> f32 {
+    let natural = (80 + 3 + 8 + groups * 30 + rows * 34 + 22 + 56) as f32;
+    let h = client_h as f32;
+    (h / 1080.0).min(h / (natural + 8.0)).clamp(0.5, 4.0)
 }
 
 #[derive(Default)]
@@ -509,19 +517,19 @@ impl Painter {
     /// Draws the frame into a panel-sized surface and puts it on screen at the panel's place in the client rect.
     fn paint(&mut self, hwnd: HWND, (x, y, w, h): (i32, i32, i32, i32), f: &Frame) -> bool {
         // Layout, scaled by the client height (1080p = 1).
-        let k = (h as f32 / 1080.0).clamp(0.5, 4.0);
+        // Smaller still when the rows would not fit the client height otherwise.
+        let groups = 1 + f.rows.windows(2).filter(|p| p.first().map(|a| a.group) != p.get(1).map(|b| b.group)).count() as i32;
+        let k = fit_scale(h, groups, f.rows.len() as i32);
         let s = |v: f32| (v * k).round() as i32;
         let margin = s(56.0);
         let panel_w = s(500.0).min(w - 2 * margin).max(s(200.0)).min(w).max(1);
         let pad = s(28.0);
         let header_h = s(26.0) + s(40.0) + s(14.0);
         let line_h = s(3.0);
-        // Six groups and 20 rows fit a 1080p client area (about 1030 px tall).
         let group_h = s(30.0);
         let row_h = s(34.0);
         let hint_h = s(22.0);
         let footer_h = s(16.0) + s(40.0);
-        let groups = 1 + f.rows.windows(2).filter(|p| p.first().map(|a| a.group) != p.get(1).map(|b| b.group)).count() as i32;
         let panel_h = (header_h + line_h + s(8.0) + groups * group_h + f.rows.len() as i32 * row_h + hint_h + footer_h)
             .min(h)
             .max(1);
@@ -649,6 +657,13 @@ impl Painter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_shrinks_to_fit_its_rows() {
+        assert_eq!(fit_scale(1080, 3, 10), 1.0);
+        let k = fit_scale(1080, 7, 25);
+        assert!(k < 1.0 && (80.0 + 11.0 + 210.0 + 850.0 + 78.0) * k <= 1080.0, "{k}");
+    }
 
     #[test]
     fn blending_is_premultiplied_over() {
