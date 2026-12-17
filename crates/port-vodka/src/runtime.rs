@@ -416,6 +416,7 @@ pub fn run(dir: &Path) {
     // The road feel (`road_feel` > 0): the suspension's filters and each wheel's surface, fed every tick.
     let mut road_feel = wheel_core::road::RoadFeel::default();
     let mut next_tick = Instant::now();
+    let mut probe_at = Instant::now();
     // The clutch stall (`stall = 1`, H-pattern), and when it last ticked.
     let mut stall = wheel_core::stall::Stall::default();
     let mut stall_at = Instant::now();
@@ -500,6 +501,9 @@ pub fn run(dir: &Path) {
         // `passenger_impacts = 1`), or idle.
         let state = drive::seat_state(seat, &s);
         let in_car = state == drive::SeatState::Driving;
+        // A boat takes the wheel's steering and pedals (stock: throttle RT, brake / astern LT), nothing of the car's.
+        let in_boat = state == drive::SeatState::Boat;
+        let at_helm = in_car || in_boat;
         let riding = state == drive::SeatState::Riding;
         if in_car != was_in_car {
             was_in_car = in_car;
@@ -509,7 +513,7 @@ pub fn run(dir: &Path) {
             riding_told = true;
             log::line("wheel riding (passenger): impacts only");
         }
-        fake.set_in_car(in_car);
+        fake.set_in_car(at_helm);
 
         if sdl_on {
             let xi = if hooked { xinput_hook::get_calls() } else { 0 };
@@ -745,12 +749,15 @@ pub fn run(dir: &Path) {
                     }
                 }
                 let matrix = motion.filter(|_| trust.trusted());
+                if in_boat {
+                    (out.mode, out.consumed) = (GearMode::Automatic, 0);
+                }
                 let d = drive::drive_pad(&drive::Driving {
                     input: &input,
                     s: &s,
                     out: &out,
-                    command,
-                    in_car,
+                    command: if in_boat { GearCommand::Automatic } else { command },
+                    in_car: at_helm,
                     car,
                     matrix,
                     // The pilot passes no real pad through (it is untouched anyway, or the test stops).
@@ -844,14 +851,14 @@ pub fn run(dir: &Path) {
         // The LX and triggers sent to the game this tick, for the research line (one relaxed store).
         game::set_commanded(user_input.map(|_| (pad.lx, pad.lt, pad.rt)));
         if hooked {
-            xinput_hook::hide_slot((user.fake_wheel && in_car).then_some(FAKE_SLOT));
+            xinput_hook::hide_slot((user.fake_wheel && at_helm).then_some(FAKE_SLOT));
             xinput_hook::set_virtual(Some(pad));
         }
         if sdl_on {
             // The SDL gamepad exists only while the wheel (or the fake wheel) drives a car; the real pads' LX and
             // triggers (LB too in fake mode, its clutch; LY too with a real wheel, as VODKA takes the whole stick
             // pushed furthest) are muted only then, and only once VODKA has our pad open. Otherwise untouched.
-            let presented = in_car && user_input.is_some();
+            let presented = at_helm && user_input.is_some();
             sdl_hook::set_virtual(presented.then_some(pad));
             sdl_hook::set_mask(presented, presented && user.fake_wheel, presented && !user.fake_wheel);
             if presented != was_presented {
@@ -879,11 +886,23 @@ pub fn run(dir: &Path) {
                 }
             }
         }
-        if in_car && user_input.is_some() && !sony_noted {
+        if at_helm && user_input.is_some() && !sony_noted {
             sony_noted = true;
             note_sony_pad();
         }
 
+        // PROBE (temporary): the boat's motion, for calibrating the force feedback.
+        if in_boat && user.research && probe_at.elapsed() >= Duration::from_millis(25) {
+            probe_at = Instant::now();
+            if let Some([r, f, u, p]) = game::boat_frame() {
+                log::line(format!(
+                    "boat: x={:.2} y={:.2} z={:.3} fz={:+.3} rz={:+.3} uz={:.3} kmh={:.1} gas={:.2}",
+                    p[0], p[1], p[2], f[2], r[2], u[2],
+                    motion.map_or(f32::NAN, |m| m.0),
+                    user_input.map_or(0.0, |i| i.gas)
+                ));
+            }
+        }
         // Directional impacts: the speed thread polls the matrix finely while driving, felt with a real wheel and
         // force feedback on; in fake-wheel mode only detected and logged ("impact:" lines), to check false positives
         // with a pad. impacts = 0 leaves it exactly as before.

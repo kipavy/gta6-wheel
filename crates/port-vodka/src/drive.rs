@@ -18,6 +18,8 @@ pub(crate) enum SeatState {
     /// A passenger of a car or a quad, `passenger_impacts = 1` and `impacts = 1`: input idle, only the impact jolts
     /// are felt (the wheel does not follow the road).
     Riding,
+    /// The seated driver of a boat, `boats = 1`: steering and the stock pedals, no gearbox, the boat's force feedback.
+    Boat,
     /// Anything else (on foot, another kind of vehicle, `passenger_impacts = 0`): the wheel is idle.
     Idle,
 }
@@ -26,6 +28,7 @@ pub(crate) enum SeatState {
 pub(crate) fn seat_state(seat: Option<PlayerVehicle>, s: &Settings) -> SeatState {
     match seat {
         Some(v) if v.wheel() => SeatState::Driving,
+        Some(v) if v.driver && v.kind == game_gta6_xbox_1021::VehicleKind::Boat && s.boats => SeatState::Boat,
         Some(v) if v.riding() && s.passenger_impacts && s.impacts => SeatState::Riding,
         _ => SeatState::Idle,
     }
@@ -583,7 +586,10 @@ mod tests {
         assert_eq!(seat_state(seated(VehicleKind::Car, false), &s), SeatState::Riding);
         assert_eq!(seat_state(seated(VehicleKind::Quad, false), &s), SeatState::Riding);
         assert_eq!(seat_state(None, &s), SeatState::Idle, "on foot");
-        for kind in [VehicleKind::Bike, VehicleKind::Bicycle, VehicleKind::Boat, VehicleKind::Heli, VehicleKind::Other(9)] {
+        assert_eq!(seat_state(seated(VehicleKind::Boat, true), &s), SeatState::Boat);
+        assert_eq!(seat_state(seated(VehicleKind::Boat, false), &s), SeatState::Idle);
+        assert_eq!(seat_state(seated(VehicleKind::Boat, true), &Settings { boats: false, ..s.clone() }), SeatState::Idle);
+        for kind in [VehicleKind::Bike, VehicleKind::Bicycle, VehicleKind::Heli, VehicleKind::Other(9)] {
             assert_eq!(seat_state(seated(kind, true), &s), SeatState::Idle, "{kind:?} driver");
             assert_eq!(seat_state(seated(kind, false), &s), SeatState::Idle, "{kind:?} passenger");
         }
