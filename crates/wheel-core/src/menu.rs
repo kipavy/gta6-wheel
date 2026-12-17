@@ -114,7 +114,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 31] = [
+pub const ITEMS: [Item; 33] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -205,6 +205,20 @@ pub const ITEMS: [Item; 31] = [
         kind: PCT,
         label: ("Vibration moteur", "Engine vibration"),
         hint: ("Le moteur dans le volant, selon le régime", "The engine in the wheel, with the revs"),
+    },
+    Item {
+        key: "stall_feel",
+        group: Group::Ffb,
+        kind: PCT,
+        label: ("Calage dans le volant", "Stall feel"),
+        hint: ("Ça broute avant de caler, ça pulse au démarreur", "A shudder before a stall, a pulse with the starter"),
+    },
+    Item {
+        key: "air_feel",
+        group: Group::Ffb,
+        kind: PCT,
+        label: ("Sauts", "Jumps"),
+        hint: ("Volant léger en l'air, choc à la retombée", "A light wheel in the air, a thump on landing"),
     },
     Item {
         key: "impacts",
@@ -381,6 +395,8 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "abs_feel" => Num(s.abs_feel as f32),
         "shift_feel" => Num(s.shift_feel as f32),
         "engine_feel" => Num(s.engine_feel as f32),
+        "stall_feel" => Num(s.stall_feel as f32),
+        "air_feel" => Num(s.air_feel as f32),
         "weight_by_mass" => Bool(s.weight_by_mass),
         "impacts" => Bool(s.impacts),
         "impact_strength" => Num(s.impact_strength),
@@ -1016,6 +1032,8 @@ mod tests {
                 "abs_feel",
                 "shift_feel",
                 "engine_feel",
+                "stall_feel",
+                "air_feel",
                 "impacts",
                 "impact_strength",
                 "passenger_impacts",

@@ -114,6 +114,10 @@ pub struct Settings {
     pub shift_feel: u32,
     /// The engine's vibration with the revs, 0..100.
     pub engine_feel: u32,
+    /// A shudder before the engine stalls and the starter when it is restarted, 0..100.
+    pub stall_feel: u32,
+    /// A light wheel while a car is in the air and a thump when it lands, 0..100.
+    pub air_feel: u32,
     /// The spring and damper grow with the vehicle's mass (real wheel, once the mass is read); 0 = off (as before).
     pub weight_by_mass: bool,
     /// The largest mass weight factor (1..4).
@@ -223,6 +227,8 @@ fn builtin() -> Settings {
         abs_feel: 40,
         shift_feel: 40,
         engine_feel: 0,
+        stall_feel: 50,
+        air_feel: 60,
         weight_by_mass: true,
         weight_max: 2.0,
         impacts: true,
@@ -451,6 +457,8 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "abs_feel" => s.abs_feel = parse_pct(v)?,
         "shift_feel" => s.shift_feel = parse_pct(v)?,
         "engine_feel" => s.engine_feel = parse_pct(v)?,
+        "stall_feel" => s.stall_feel = parse_pct(v)?,
+        "air_feel" => s.air_feel = parse_pct(v)?,
         "weight_by_mass" => s.weight_by_mass = parse_bool(v)?,
         "weight_max" => s.weight_max = parse_f32(v, 1.0, 4.0)?,
         "impacts" => s.impacts = parse_bool(v)?,
@@ -621,6 +629,10 @@ soft_clip = 0
 abs_feel = 40
 shift_feel = 40
 engine_feel = 0
+# stall_feel 0..100: the wheel shudders as the engine lugs before a stall, and pulses with the starter on the restart.
+# air_feel 0..100: a car in the air makes the wheel light (any value over 0), and landing gives a thump. 0 = off.
+stall_feel = 50
+air_feel = 60
 # Heavier wheel by vehicle mass (real wheel): spring and damper x (mass / 1400 kg)^0.5, at least 0.6 and at most
 # weight_max (1..4), still stronger when parked as above. Until the mass is read: x1. 0 = off.
 weight_by_mass = 1

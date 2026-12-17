@@ -6,6 +6,8 @@ release notes (the release fails if the section is missing). French first, then 
 ## Unreleased
 
 **Français**
+- Retour de force : le volant tremble quand le moteur broute avant de caler et pulse avec le démarreur (`stall_feel`) ;
+  volant léger quand la voiture est en l'air et choc sourd à la retombée (`air_feel`).
 - Retour de force : pulsation de l'ABS au freinage appuyé (`abs_feel`), coup bref au passage d'une vitesse (`shift_feel`),
   et vibration du moteur selon le régime (`engine_feel`, désactivée par défaut).
 - Options de retour de force, désactivées par défaut : `ffb_invert` (volant qui joue les forces à l'envers), `min_force`
@@ -15,6 +17,8 @@ release notes (the release fails if the section is missing). French first, then 
   à l'écran.
 
 **English**
+- Force feedback: a shudder as the engine lugs before a stall and a pulse with the starter (`stall_feel`); a light wheel
+  while the car is in the air and a thump when it lands (`air_feel`).
 - Force feedback: an ABS pulse under hard braking (`abs_feel`), a kick on gear changes (`shift_feel`), and the engine's
   vibration with the revs (`engine_feel`, off by default).
 - Force-feedback options, off by default: `ffb_invert` (a wheel that plays the forces backwards), `min_force` (belt and

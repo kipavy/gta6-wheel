@@ -57,11 +57,21 @@ pub struct Stall {
     /// The clutch or neutral was seen: a car entered with a gear already engaged does not stall at once.
     armed: bool,
     lug_s: f32,
+    /// How long this lugging may last before it stalls.
+    lug_max_s: f32,
 }
 
 impl Stall {
     pub fn stalled(&self) -> bool {
         self.stalled
+    }
+
+    /// How close the lugging engine is to stalling: 0 not lugging, up to 1.
+    pub fn lugging(&self) -> f32 {
+        if self.stalled || !(self.lug_max_s > 0.0) {
+            return 0.0;
+        }
+        (self.lug_s / self.lug_max_s).clamp(0.0, 1.0)
     }
 
     /// Another vehicle or none: nothing carries over (the game crate lets go of the old car itself).
@@ -102,7 +112,8 @@ impl Stall {
         }
         // A hitch in our loop is not half a second of lugging.
         self.lug_s += i.dt_s.clamp(0.0, 0.05);
-        if self.lug_s >= if braking { BRAKED_S } else { LUG_S } {
+        self.lug_max_s = if braking { BRAKED_S } else { LUG_S };
+        if self.lug_s >= self.lug_max_s {
             self.stalled = true;
             self.lug_s = 0.0;
             return Some(StallEvent::Stalled);
@@ -179,6 +190,21 @@ mod tests {
     fn an_unknown_speed_never_stalls() {
         let mut s = armed();
         assert!(run(&mut s, StallIn { speed_kmh: None, ..tick(1, false, 0.0, 1.0, 0.0) }, 3.0).is_empty());
+    }
+
+    #[test]
+    fn lugging_rises_until_the_stall_and_clears() {
+        let mut s = armed();
+        assert_eq!(s.lugging(), 0.0);
+        run(&mut s, tick(1, false, 0.0, 0.0, 0.0), 0.2);
+        let early = s.lugging();
+        run(&mut s, tick(1, false, 0.0, 0.0, 0.0), 0.15);
+        assert!(early > 0.0 && s.lugging() > early, "{early}");
+        s.update(&tick(1, true, 0.0, 0.0, 0.0));
+        assert_eq!(s.lugging(), 0.0);
+        run(&mut s, tick(1, false, 0.0, 0.0, 0.0), 1.0);
+        assert!(s.stalled());
+        assert_eq!(s.lugging(), 0.0);
     }
 
     #[test]

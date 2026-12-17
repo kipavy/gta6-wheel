@@ -694,6 +694,8 @@ pub fn run(dir: &Path) {
             &s,
         ));
 
+        // The driver restarted a stalled engine this tick (for the starter's pulse).
+        let mut restarted = false;
         let pad = match user_input {
             Some(user_in) => {
                 let mut out = shifter.update(&user_in, &s);
@@ -823,7 +825,10 @@ pub fn run(dir: &Path) {
                         // The jolt in the wheel: the same shake as a refused gear.
                         refused_until = Some(Instant::now() + REFUSED_SHAKE);
                     }
-                    Some(wheel_core::stall::StallEvent::Restart) => log::line("stall: restarting the engine"),
+                    Some(wheel_core::stall::StallEvent::Restart) => {
+                        restarted = may_stall;
+                        log::line("stall: restarting the engine");
+                    }
                     None => {}
                 }
                 game::set_stalled(user.stall, stall.stalled());
@@ -1013,6 +1018,11 @@ pub fn run(dir: &Path) {
                 brake: user_input.map_or(0.0, |i| i.brake),
                 kmh: motion.map(|m| m.0),
                 stalled: stall.stalled(),
+                lugging: stall.lugging(),
+                restarted,
+                grounded: state
+                    .filter(|t| t.wheels.iter().all(Option::is_some))
+                    .map(|t| t.wheels.iter().flatten().any(|w| w.on)),
             },
             &s,
         );

@@ -1,5 +1,6 @@
-//! Effects from the car itself, on the vibration channel: the ABS pulse under hard braking (`abs_feel`), a kick when
-//! a gear engages (`shift_feel`) and the engine with its revs (`engine_feel`). Pure.
+//! Effects from the car itself: the ABS pulse under hard braking (`abs_feel`), a kick when a gear engages
+//! (`shift_feel`), the engine with its revs (`engine_feel`), the shudder before a stall and the starter after it
+//! (`stall_feel`), a light wheel in the air and a thump on landing (`air_feel`). Pure.
 //! Wheel Bridge (maruyamajin, GPL-3.0) and WheelFFB have effects of the same kind.
 
 use crate::settings::Settings;
@@ -12,6 +13,23 @@ pub const ABS_KMH: f32 = 30.0;
 const ABS_SHARE: f32 = 0.35;
 const ABS_HZ: f32 = 15.0;
 const ENGINE_HZ: (f32, f32) = (25.0, 80.0);
+/// The shudder of a lugging engine, from its first moment to the stall.
+const LUG_SHARE: (f32, f32) = (0.08, 0.30);
+const LUG_HZ: (f32, f32) = (13.0, 7.0);
+/// The starter turning the engine over.
+pub const CRANK_MS: u64 = 700;
+const CRANK_SHARE: f32 = 0.25;
+const CRANK_HZ: f32 = 6.0;
+/// In the air: every wheel off the ground this long (ms), having left it at this speed (km/h) or more.
+pub const AIR_AFTER_MS: u64 = 150;
+pub const AIR_KMH: f32 = 15.0;
+/// What the spring keeps in the air.
+const AIR_SPRING: f32 = 0.25;
+/// The landing thump: its length, and its share from the shortest jump to one of [`THUMP_FULL_MS`].
+pub const THUMP_MS: u64 = 180;
+const THUMP_SHARE: (f32, f32) = (0.15, 0.35);
+const THUMP_FULL_MS: u64 = 1000;
+const THUMP_HZ: f32 = 12.0;
 
 /// What one tick knows.
 #[derive(Clone, Copy, Debug, Default)]
@@ -26,6 +44,12 @@ pub struct FeelIn {
     /// The car's own speed (either sign), when known.
     pub kmh: Option<f32>,
     pub stalled: bool,
+    /// How close a lugging engine is to stalling, 0..1.
+    pub lugging: f32,
+    /// The driver restarted a stalled engine this tick.
+    pub restarted: bool,
+    /// Whether any wheel touches the ground (the game's in-contact bytes); None: not all four read.
+    pub grounded: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -34,6 +58,8 @@ pub struct FeelOut {
     pub vib: Vec<(f32, f32)>,
     /// The effects that began this tick, for the log.
     pub started: Vec<&'static str>,
+    /// The car is in the air: a light wheel.
+    pub light: bool,
 }
 
 impl FeelOut {
@@ -41,6 +67,10 @@ impl FeelOut {
     pub fn apply(&self, mut e: Effects, jolt: bool, s: &Settings) -> Effects {
         if !s.ffb || jolt {
             return e;
+        }
+        if self.light {
+            e.spring_coeff = (e.spring_coeff as f32 * AIR_SPRING / 100.0).round() as i32 * 100;
+            e.constant = 0;
         }
         // One periodic channel: everything is summed, the loudest sets the frequency.
         let mut loudest = e.shake_magnitude;
@@ -66,6 +96,12 @@ pub struct Feel {
     shift: Option<(u64, f32)>,
     abs: bool,
     engine: bool,
+    lug: bool,
+    crank_until: Option<u64>,
+    /// Since when every wheel is off the ground, and whether the car was fast enough then.
+    off: Option<(u64, bool)>,
+    light: bool,
+    thump: Option<(u64, f32)>,
 }
 
 fn pct(v: u32) -> f32 {
@@ -126,6 +162,58 @@ impl Feel {
             out.vib.push((share, ENGINE_HZ.0 + (ENGINE_HZ.1 - ENGINE_HZ.0) * r));
         }
         self.engine = engine.is_some();
+
+        let stall = pct(s.stall_feel);
+        let lug = unit(i.lugging);
+        if stall > 0.0 && lug > 0.0 {
+            if !self.lug {
+                out.started.push("lugging shudder");
+            }
+            // In fifths: a handful of updates on the way to the stall.
+            let k = (lug * 5.0).round() / 5.0;
+            let share = (LUG_SHARE.0 + (LUG_SHARE.1 - LUG_SHARE.0) * k) * stall * 2.0;
+            out.vib.push((share, LUG_HZ.0 + (LUG_HZ.1 - LUG_HZ.0) * k));
+        }
+        self.lug = stall > 0.0 && lug > 0.0;
+        if i.restarted && stall > 0.0 {
+            self.crank_until = Some(i.now_ms + CRANK_MS);
+            out.started.push("starter pulse");
+        }
+        self.crank_until = self.crank_until.filter(|&t| i.now_ms < t && stall > 0.0);
+        if self.crank_until.is_some() {
+            out.vib.push((CRANK_SHARE * stall * 2.0, CRANK_HZ));
+        }
+
+        let air = pct(s.air_feel);
+        match (i.grounded.filter(|_| air > 0.0), self.off) {
+            (Some(false), None) => {
+                self.off = Some((i.now_ms, i.kmh.is_some_and(|v| v.is_finite() && v.abs() >= AIR_KMH)));
+            }
+            (Some(false), Some((since, true))) => {
+                if !self.light && i.now_ms.saturating_sub(since) >= AIR_AFTER_MS {
+                    self.light = true;
+                    out.started.push("airborne: light wheel");
+                }
+            }
+            (Some(false), Some((_, false))) => {}
+            (Some(true), Some((since, _))) => {
+                if self.light {
+                    let t = (i.now_ms.saturating_sub(since) as f32 / THUMP_FULL_MS as f32).min(1.0);
+                    let share = (THUMP_SHARE.0 + (THUMP_SHARE.1 - THUMP_SHARE.0) * t) * air / 0.6;
+                    self.thump = Some((i.now_ms + THUMP_MS, share));
+                    out.started.push("landing thump");
+                }
+                (self.off, self.light) = (None, false);
+            }
+            (Some(true), None) => {}
+            // Not read (or turned off): no jump is assumed, and none is finished with a thump.
+            (None, _) => (self.off, self.light) = (None, false),
+        }
+        out.light = self.light;
+        self.thump = self.thump.filter(|&(t, _)| i.now_ms < t && air > 0.0);
+        if let Some((_, share)) = self.thump {
+            out.vib.push((share, THUMP_HZ));
+        }
         out
     }
 }
@@ -178,6 +266,65 @@ mod tests {
         assert!(run(6500.0, false, &on)[0].1 > run(1000.0, false, &on)[0].1);
         assert!(run(6500.0, true, &on).is_empty());
         assert!(run(6500.0, false, &s()).is_empty());
+    }
+
+    #[test]
+    fn lugging_shudders_harder_and_slower_toward_the_stall() {
+        let run = |lugging, s: &Settings| Feel::default().tick(&FeelIn { lugging, ..at(0) }, s).vib;
+        let (early, late) = (run(0.2, &s())[0], run(1.0, &s())[0]);
+        assert!(late.0 > early.0 && late.1 < early.1);
+        assert!(run(0.0, &s()).is_empty());
+        assert!(run(1.0, &Settings { stall_feel: 0, ..s() }).is_empty());
+    }
+
+    #[test]
+    fn a_restart_cranks_for_a_moment() {
+        let mut f = Feel::default();
+        assert_eq!(f.tick(&FeelIn { restarted: true, ..at(100) }, &s()).started, ["starter pulse"]);
+        assert_eq!(f.tick(&at(100 + CRANK_MS - 1), &s()).vib.len(), 1);
+        assert!(f.tick(&at(100 + CRANK_MS), &s()).vib.is_empty());
+    }
+
+    fn air(now_ms: u64, grounded: Option<bool>, kmh: f32) -> FeelIn {
+        FeelIn { grounded, kmh: Some(kmh), ..at(now_ms) }
+    }
+
+    #[test]
+    fn a_jump_lightens_the_wheel_then_thumps_on_landing() {
+        let mut f = Feel::default();
+        assert!(!f.tick(&air(0, Some(true), 90.0), &s()).light);
+        assert!(!f.tick(&air(100, Some(false), 90.0), &s()).light, "not yet");
+        assert!(f.tick(&air(100 + AIR_AFTER_MS, Some(false), 90.0), &s()).light);
+        let down = f.tick(&air(900, Some(true), 90.0), &s());
+        assert_eq!(down.started, ["landing thump"]);
+        assert!(!down.light && down.vib.len() == 1);
+        assert!(f.tick(&air(900 + THUMP_MS, Some(true), 90.0), &s()).vib.is_empty());
+    }
+
+    #[test]
+    fn a_hop_a_parked_car_and_unread_wheels_are_no_jump() {
+        let mut f = Feel::default();
+        f.tick(&air(0, Some(false), 90.0), &s());
+        assert_eq!(f.tick(&air(100, Some(true), 90.0), &s()), FeelOut::default(), "a hop");
+        f.tick(&air(1000, Some(false), 2.0), &s());
+        assert!(!f.tick(&air(3000, Some(false), 2.0), &s()).light, "on its roof, or lifted while stopped");
+        let mut f = Feel::default();
+        f.tick(&air(0, Some(false), 90.0), &s());
+        assert!(f.tick(&air(500, Some(false), 90.0), &s()).light);
+        assert!(!f.tick(&air(600, None, 90.0), &s()).light);
+        assert_eq!(f.tick(&air(700, Some(true), 90.0), &s()), FeelOut::default());
+        let off = Settings { air_feel: 0, ..s() };
+        let mut f = Feel::default();
+        f.tick(&air(0, Some(false), 90.0), &off);
+        assert_eq!(f.tick(&air(900, Some(false), 90.0), &off), FeelOut::default());
+    }
+
+    #[test]
+    fn light_takes_most_of_the_spring_and_the_constant_force() {
+        let base = Effects { spring_coeff: 6000, constant: 2000, damper_coeff: 1500, ..Effects::default() };
+        let out = FeelOut { light: true, ..FeelOut::default() };
+        assert_eq!(out.apply(base, false, &s()), Effects { spring_coeff: 1500, constant: 0, ..base });
+        assert_eq!(out.apply(base, true, &s()), base, "a jolt is felt whole");
     }
 
     #[test]
