@@ -5,6 +5,17 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+**Français**
+- Relais manette : prendre une manette en conduisant (gâchette ou stick gauche) met le volant en pause (ni direction, ni
+  pédales, ni forces) ; tourner le volant, appuyer sur une pédale ou un bouton du volant le reprend. `pad_takeover = 0`
+  ou le menu pour l'enlever. Une manette PlayStation lue par VODKA lui-même n'est pas détectée. Pas encore essayé avec
+  un vrai volant.
+
+**English**
+- Gamepad takeover: picking up a gamepad while driving (a trigger or the left stick) pauses the wheel (no steering,
+  pedals or forces); turning the wheel, pressing a pedal or a wheel button takes over again. `pad_takeover = 0` or the
+  menu to turn it off. A PlayStation pad read by VODKA itself is not detected. Not tried on a real wheel yet.
+
 ## v0.7.0 — 2026-12-17
 
 **Français**

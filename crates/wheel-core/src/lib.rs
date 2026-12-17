@@ -1,6 +1,7 @@
 //! Wheel input, shaping, shifter logic, FFB model and settings (no game or port knowledge).
 
 pub mod dinput;
+pub mod takeover;
 pub mod ffb;
 pub mod impact;
 pub mod log;
