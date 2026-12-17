@@ -1052,6 +1052,10 @@ pub fn run(dir: &Path) {
                 if let Some(m) = matrix {
                     if user.freewheel
                         && free
+                        && creep.coasting_now(
+                            command == GearCommand::Hold(0) || clutch_drive.cut,
+                            started.elapsed().as_millis() as u64,
+                        )
                         && in_car
                         && !in_boat
                         && !ad_neutral

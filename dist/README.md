@@ -117,7 +117,7 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `default_mode` | hpattern | Mode au démarrage : `automatic`, `sequential` ou `hpattern` |
 | `require_clutch` | 0 | 1 : pas d'embrayage, pas de vitesse |
 | `freewheel` | 1 | 1 : modes manuels, au point mort ou embrayage enfoncé la voiture roule librement (en pente aussi) au lieu d'être freinée par le jeu |
-| `creep` | 1 | 1 : grille en H, embrayage lâché doucement en 1re ou marche arrière la voiture avance seule au ralenti ; lâché d'un coup, ça cale |
+| `creep` | 1 | 1 : grille en H, embrayage lâché doucement en 1re ou marche arrière la voiture avance seule au ralenti ; lâché d'un coup, ça cale. Dans les rapports suivants le moteur tire au ralenti, avec un frein moteur pied levé |
 | `stall` | 1 | 1 : grille en H, le moteur cale si tu lâches l'embrayage sans assez de gaz ou si tu freines jusqu'à l'arrêt en prise. Pour redémarrer : embrayage (ou point mort) + un coup de gaz |
 | `cruise_control` | 1 | 1 : régulateur de vitesse, sans effet tant que `cruise_button` vaut 0. `cruise_button` à partir de 20 km/h tient la vitesse du moment ; le même bouton, le frein, l'embrayage, le point mort, quitter le siège, la pause ou la conduite auto du jeu l'annulent. Faux volant : touche J |
 | `cruise_button` | 0 | Bouton du volant du régulateur (0 = aucun) |
@@ -325,7 +325,7 @@ To start, only touch `probe`; everything else has defaults.
 | `default_mode` | hpattern | Mode at start: `automatic`, `sequential` or `hpattern` |
 | `require_clutch` | 0 | 1: no clutch, no gear |
 | `freewheel` | 1 | 1: manual modes, in neutral or with the clutch pressed the car rolls freely (down a slope too) instead of being braked by the game |
-| `creep` | 1 | 1: H-pattern, let the clutch out slowly in 1st or reverse and the car creeps at idle; let it out at once and it stalls |
+| `creep` | 1 | 1: H-pattern, let the clutch out slowly in 1st or reverse and the car creeps at idle; let it out at once and it stalls. The higher gears idle along too, with engine braking off the throttle |
 | `stall` | 1 | 1: H-pattern, the engine stalls if you let the clutch out without enough throttle or brake to a stop in gear. To restart: clutch (or neutral) and a touch of throttle |
 | `cruise_control` | 1 | 1: cruise control, does nothing while `cruise_button` is 0. `cruise_button` from 20 km/h holds the current speed; the same button, the brake, the clutch, neutral, leaving the seat, pause or the game's auto-drive cancel it. Fake wheel: key J |
 | `cruise_button` | 0 | Cruise control's wheel button (0 = none) |
