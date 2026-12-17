@@ -6,11 +6,15 @@ release notes (the release fails if the section is missing). French first, then 
 ## Unreleased
 
 **Français**
+- Options de retour de force, désactivées par défaut : `ffb_invert` (volant qui joue les forces à l'envers), `min_force`
+  (volants à courroie ou engrenages), `soft_clip` (forces les plus fortes compressées au lieu d'être écrêtées).
 - Sécurité du retour de force : les forces montent en une seconde quand on prend le volant (`ffb_fade_in`), et une garde
   coupe 2 s une force qui fait filer le volant loin du centre (`ffb_guard`). Le menu en jeu défile quand il ne tient pas
   à l'écran.
 
 **English**
+- Force-feedback options, off by default: `ffb_invert` (a wheel that plays the forces backwards), `min_force` (belt and
+  gear wheels), `soft_clip` (the strongest forces compressed instead of clipped).
 - Force-feedback safety: the forces come in over a second when you take the wheel (`ffb_fade_in`), and a guard cuts for
   2 s a force that spins the wheel away from the centre (`ffb_guard`). The in-game menu scrolls when it does not fit.
 

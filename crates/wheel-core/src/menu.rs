@@ -114,7 +114,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 25] = [
+pub const ITEMS: [Item; 28] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -163,6 +163,27 @@ pub const ITEMS: [Item; 25] = [
         kind: Kind::Toggle,
         label: ("Anti-emballement", "Runaway guard"),
         hint: ("Coupe 2 s une force qui fait filer le volant", "Cuts for 2 s a force that spins the wheel away"),
+    },
+    Item {
+        key: "ffb_invert",
+        group: Group::Ffb,
+        kind: Kind::Toggle,
+        label: ("Inverser les forces", "Invert forces"),
+        hint: ("Si le volant joue chocs et pneus à l'envers", "If the wheel plays kicks and tyre forces backwards"),
+    },
+    Item {
+        key: "min_force",
+        group: Group::Ffb,
+        kind: Kind::Number { range: (0.0, 40.0), step: 2.0, unit: Unit::Pct },
+        label: ("Force minimale", "Minimum force"),
+        hint: ("Pour les volants à courroie ou engrenages qui avalent les petites forces", "For belt and gear wheels that swallow small forces"),
+    },
+    Item {
+        key: "soft_clip",
+        group: Group::Ffb,
+        kind: Kind::Toggle,
+        label: ("Saturation douce", "Soft clipping"),
+        hint: ("Compresse les forces les plus fortes au lieu de les écrêter", "Compresses the strongest forces instead of clipping them"),
     },
     Item {
         key: "impacts",
@@ -333,6 +354,9 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "rumble" => Num(s.rumble as f32),
         "ffb_fade_in" => Bool(s.ffb_fade_in),
         "ffb_guard" => Bool(s.ffb_guard),
+        "ffb_invert" => Bool(s.ffb_invert),
+        "min_force" => Num(s.min_force as f32),
+        "soft_clip" => Bool(s.soft_clip),
         "weight_by_mass" => Bool(s.weight_by_mass),
         "impacts" => Bool(s.impacts),
         "impact_strength" => Num(s.impact_strength),
@@ -962,6 +986,9 @@ mod tests {
                 "weight_by_mass",
                 "ffb_fade_in",
                 "ffb_guard",
+                "ffb_invert",
+                "min_force",
+                "soft_clip",
                 "impacts",
                 "impact_strength",
                 "passenger_impacts",

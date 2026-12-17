@@ -1107,13 +1107,14 @@ pub fn run(dir: &Path) {
             if let Some(b) = boat_out {
                 effects = wheel_core::boat::apply(effects, &b, &s);
             }
+            let servo = matches!(mode, drive::FollowMode::Servo { .. } | drive::FollowMode::Hold);
             let (effects, event) = safety.apply(
                 effects,
                 &wheel_core::safety::SafetyIn {
                     now_ms,
                     helm: at_helm && user_input.is_some(),
                     wheel_deg: user_input.map(|i| shaping::wheel_deg(&i, &s)),
-                    servo: matches!(mode, drive::FollowMode::Servo { .. } | drive::FollowMode::Hold),
+                    servo,
                     sliding: feel.and_then(|f| f.state.alpha_r_deg).is_some_and(|a| a.abs() >= 8.0),
                 },
                 &s,
@@ -1121,7 +1122,7 @@ pub fn run(dir: &Path) {
             if let Some(ev) = event {
                 log::line(drive::safety_line(ev, false));
             }
-            wheel.apply(&effects);
+            wheel.apply(&ffb::device_options(effects, servo, &s));
         } else {
             // The fake wheel: nothing applied; what the safety pass would do is logged.
             let (_, event) = safety.apply(

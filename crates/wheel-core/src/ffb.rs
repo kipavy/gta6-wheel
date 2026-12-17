@@ -120,7 +120,8 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
     if jolt.clamp(-room, room) != 0 {
         shake_magnitude = 0;
     }
-    let constant = jolt.saturating_add(tyre_force).clamp(-room, room);
+    let sum = jolt.saturating_add(tyre_force);
+    let constant = if s.soft_clip { soft_clip(sum, room) } else { sum.clamp(-room, room) };
 
     Effects {
         spring_coeff,
@@ -130,6 +131,37 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
         shake_period_us,
         constant,
     }
+}
+
+/// `force` within ±`room`: unchanged up to 80% of the room, what is over it compressed (tanh) into the last 20%.
+pub fn soft_clip(force: i32, room: i32) -> i32 {
+    if room <= 0 {
+        return 0;
+    }
+    let x = force.unsigned_abs() as f32 / room as f32;
+    if x <= 0.8 {
+        return force;
+    }
+    let y = 0.8 + 0.2 * ((x - 0.8) / 0.2).tanh();
+    ((y * room as f32).round() as i32).min(room) * force.signum()
+}
+
+/// `min_force` and `ffb_invert`, on the effects about to be sent (after everything else). `servo`: the constant force
+/// is the auto-drive's position servo, which gets no minimum (it would hunt around its target). Both settings off:
+/// unchanged.
+pub fn device_options(mut e: Effects, servo: bool, s: &Settings) -> Effects {
+    let min = s.min_force.min(40) as f32 / 100.0;
+    if min > 0.0 && !servo && e.constant != 0 {
+        let x = (e.constant.unsigned_abs() as f32 / 10_000.0).min(1.0);
+        // The minimum comes in over the first 3% of force: no jump around zero.
+        let t = (x / 0.03).min(1.0);
+        let y = x + min * (1.0 - x) * t * t * (3.0 - 2.0 * t);
+        e.constant = (y * 100.0).round() as i32 * 100 * e.constant.signum();
+    }
+    if s.ffb_invert {
+        e.constant = -e.constant;
+    }
+    e
 }
 
 /// The effects while riding as a passenger (`passenger_impacts = 1`): the damper (as parked, weight 1) so the rim does
@@ -1347,6 +1379,42 @@ mod tests {
         let t = tyred(1.0, test_state(80.0, PEAK));
         assert_eq!(compute_follow(Some(&t), (0, 0), 1200, &s), compute_follow(Some(&car(1.0)), (0, 0), 1200, &s));
         assert_eq!(compute_follow(Some(&t), (0, 0), 1200, &s).constant, 1200);
+    }
+
+    #[test]
+    fn soft_clip_compresses_only_the_top_of_the_room() {
+        assert_eq!(soft_clip(2400, 3000), 2400);
+        assert_eq!(soft_clip(-1000, 3000), -1000);
+        let (a, b) = (soft_clip(3000, 3000), soft_clip(4500, 3000));
+        assert!(a > 2400 && a < 3000 && b > a && b <= 3000, "{a} {b}");
+        assert_eq!(soft_clip(-4500, 3000), -b);
+        assert_eq!(soft_clip(500, 0), 0);
+        // In the model: the same jolt, clipped flat without the setting, under the room with it.
+        let mut s = Settings { ffb: true, spring: 30, spring_speed: 40, ..d() };
+        let hit = CarState { jolt: Some((jolt(1.0, 0.45, 100, false), 10)), ..car(1.0) };
+        assert_eq!(compute(Some(&hit), (0, 0), &s).constant, 3000);
+        s.soft_clip = true;
+        let soft = compute(Some(&hit), (0, 0), &s).constant;
+        assert!((2500..3000).contains(&soft), "{soft}");
+    }
+
+    #[test]
+    fn minimum_force_and_invert() {
+        let e = |c: i32| Effects { constant: c, spring_coeff: 3000, ..Effects::default() };
+        for c in [0, 100, 1000, -7000, 10_000] {
+            assert_eq!(device_options(e(c), false, &d()), e(c), "both off");
+        }
+        let min = Settings { min_force: 20, ..d() };
+        assert_eq!(device_options(e(1000), false, &min), e(2800));
+        assert_eq!(device_options(e(-1000), false, &min), e(-2800));
+        assert_eq!(device_options(e(0), false, &min), e(0));
+        assert_eq!(device_options(e(10_000), false, &min), e(10_000));
+        let tiny = device_options(e(100), false, &min).constant;
+        assert!((100..1000).contains(&tiny), "eased in near zero: {tiny}");
+        assert_eq!(device_options(e(1000), true, &min), e(1000), "the servo gets no minimum");
+        let inv = Settings { ffb_invert: true, ..d() };
+        assert_eq!(device_options(e(4000), false, &inv), e(-4000));
+        assert_eq!(device_options(e(4000), true, &inv), e(-4000));
     }
 
     #[test]
