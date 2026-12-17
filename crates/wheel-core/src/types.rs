@@ -95,6 +95,9 @@ pub struct CarState {
     /// The road feel (`road_feel` > 0, with the tyres): the bump torque and the grain in place of the tyre texture;
     /// None: as before.
     pub road: Option<crate::road::RoadOut>,
+    /// The device has a second periodic effect for the road texture: it then leaves the shake channel
+    /// ([`Effects::road_magnitude`]). False (the device refused it): merged into the shake.
+    pub road_channel: bool,
 }
 
 /// Force-feedback effect parameters, DirectInput units (0..=10000).
@@ -105,6 +108,9 @@ pub struct Effects {
     pub damper_coeff: i32,
     pub shake_magnitude: u32,
     pub shake_period_us: u32,
+    /// The road texture (grain and thud) on its own periodic effect; 0 without one ([`CarState::road_channel`]).
+    pub road_magnitude: u32,
+    pub road_period_us: u32,
     /// The constant force (impacts), -10000..10000, + pushes the wheel right (clockwise); 0 with no impact.
     pub constant: i32,
 }

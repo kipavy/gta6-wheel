@@ -1258,6 +1258,7 @@ pub fn run(dir: &Path) {
                 c.tyres = feel;
                 // (Muted by a kerb jolt found this tick: its torque already left out.)
                 c.road = road.map(|r| if road_feel.muted() { wheel_core::road::RoadOut { torque: 0.0, ..r } } else { r });
+                c.road_channel = wheel.road_channel(c.road.is_some() && s.ffb);
             }
             // The title's rumble request: from the SDL pads (any of them, VODKA routes it to the last pad used) on
             // the SDL path, else from the XInput virtual pad.

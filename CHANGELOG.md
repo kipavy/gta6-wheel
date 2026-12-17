@@ -6,6 +6,8 @@ release notes (the release fails if the section is missing). French first, then 
 ## Unreleased
 
 **Français**
+- Retour de force : la texture de la route (grain et chocs sourds) a sa propre vibration et n'est plus masquée par les
+  autres (vibrations du jeu, ABS, moteur...). Si le volant refuse un deuxième effet, elle reste mélangée comme avant.
 - Ressentis de conduite (`feel_preset`, aussi dans le menu en jeu) : sport, drift, citadine, muscle car, supercar, rallye,
   SUV. Ils modulent vos propres réglages sans les modifier.
 - Retour de force : le volant tremble quand le moteur broute avant de caler et pulse avec le démarreur (`stall_feel`) ;
@@ -39,6 +41,8 @@ release notes (the release fails if the section is missing). French first, then 
   bases MOZA (Pit House fermé). Pas encore essayé sur du matériel.
 
 **English**
+- Force feedback: the road texture (grain and thuds) has its own vibration and is no longer masked by the others
+  (game rumble, ABS, engine...). If the wheel refuses a second effect, it stays mixed in as before.
 - Driving-feel presets (`feel_preset`, also in the in-game menu): sport, drift, city, muscle, supercar, rally, SUV. They
   scale your own settings without changing them.
 - Force feedback: a shudder as the engine lugs before a stall and a pulse with the starter (`stall_feel`); a light wheel

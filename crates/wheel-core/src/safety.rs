@@ -94,6 +94,8 @@ impl Safety {
     pub fn apply(&mut self, mut e: Effects, i: &SafetyIn, s: &Settings) -> (Effects, Option<SafetyEvent>) {
         let now = i.now_ms;
         let mut event = None;
+        // The two periodic effects add up on the device: together within its range, the road texture giving way.
+        e.road_magnitude = e.road_magnitude.min(10_000u32.saturating_sub(e.shake_magnitude));
         if i.helm {
             if self.last_helm_ms.is_none_or(|t| now.saturating_sub(t) > AWAY_MS) {
                 self.taken_ms = Some(now);
@@ -130,6 +132,8 @@ impl Safety {
                 e.spring_coeff = scaled(e.spring_coeff, k);
                 e.constant = scaled(e.constant, k);
                 e.shake_magnitude = scaled(e.shake_magnitude as i32, k) as u32;
+                // In units, not steps of 100: the texture is often under 1%.
+                e.road_magnitude = (e.road_magnitude as f32 * k).round() as u32;
             }
         }
         (e, event)
@@ -185,7 +189,23 @@ mod tests {
         SafetyIn { now_ms, helm: true, ..SafetyIn::default() }
     }
     fn full() -> Effects {
-        Effects { spring_coeff: 4000, spring_sat: 10_000, damper_coeff: 1500, shake_magnitude: 2000, shake_period_us: 25_000, constant: 6000 }
+        Effects { spring_coeff: 4000, spring_sat: 10_000, damper_coeff: 1500, shake_magnitude: 2000, shake_period_us: 25_000, road_magnitude: 400, road_period_us: 66_667, constant: 6000 }
+    }
+
+    #[test]
+    fn the_road_channel_fades_in_and_fits_with_the_shake() {
+        let mut f = Safety::default();
+        assert_eq!(f.apply(full(), &at(5000), &s()).0.road_magnitude, 0);
+        for t in (5004..5500).step_by(4) {
+            f.apply(full(), &at(t), &s());
+        }
+        assert_eq!(f.apply(full(), &at(5500), &s()).0.road_magnitude, 200);
+        let off = Settings { ffb_fade_in: false, ffb_guard: false, ..s() };
+        assert_eq!(f.apply(full(), &at(5504), &off).0, full());
+        for (shake, want) in [(9700, 300), (10_000, 0), (12_000, 0)] {
+            let e = Effects { shake_magnitude: shake, ..full() };
+            assert_eq!(f.apply(e, &at(5508), &off).0.road_magnitude, want, "{shake}");
+        }
     }
 
     #[test]

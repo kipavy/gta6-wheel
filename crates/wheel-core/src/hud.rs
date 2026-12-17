@@ -87,7 +87,7 @@ pub fn ffb_output(e: &Effects, wheel_pos: f32) -> (f32, bool) {
     let pos = if wheel_pos.is_finite() { wheel_pos.clamp(-1.0, 1.0) } else { 0.0 };
     let sat = e.spring_sat as f32;
     let spring = (e.spring_coeff as f32 * pos).clamp(-sat, sat);
-    let total = (e.constant as f32 - spring).abs() + e.shake_magnitude as f32;
+    let total = (e.constant as f32 - spring).abs() + (e.shake_magnitude + e.road_magnitude) as f32;
     // The model already cuts the constant force to what the spring leaves: reaching that is clipping too.
     let room = 10_000 - e.spring_coeff;
     let cut = e.constant != 0 && e.constant.abs() >= room;
@@ -212,6 +212,8 @@ mod tests {
         assert_eq!(ffb_output(&e, 0.0), (0.4, false));
         let e = Effects { constant: 6000, ..e };
         assert!(ffb_output(&e, 0.0).1, "the constant force uses all the spring leaves");
+        let road = Effects { shake_magnitude: 600, road_magnitude: 400, ..e };
+        assert_eq!(ffb_output(&road, 0.3), ffb_output(&e, 0.3), "the road channel counts as the shake does");
         let e = Effects { constant: 0, shake_magnitude: 10_000, ..e };
         assert_eq!(ffb_output(&e, 0.0), (1.0, true));
     }
