@@ -17,6 +17,8 @@ const WAVE_MAX: f32 = 0.12;
 const WINDOW_S: f32 = 0.5;
 const GROUND_PITCH: f32 = 0.006;
 const GROUND_Z_M: f32 = 0.04;
+/// ...and keep holding still this long (s): calm water is as flat for a moment at the top of a ripple.
+const GROUND_HOLD_S: f32 = 0.7;
 const SCRAPE_FROM_KMH: f32 = 2.0;
 const SCRAPE_SHARE: (f32, f32) = (0.06, 0.16);
 const SCRAPE_HZ: f32 = 28.0;
@@ -52,6 +54,8 @@ pub struct BoatFeel {
     vz: f32,
     fall_peak: f32,
     slam: Option<(f32, f32)>,
+    /// How long the hull has held still (s).
+    still_s: f32,
 }
 
 fn range(v: impl Iterator<Item = f32>) -> f32 {
@@ -103,9 +107,11 @@ impl BoatFeel {
         }
 
         let full = self.hist.front().is_some_and(|&(t, _, _)| self.t - t >= WINDOW_S * 0.8);
-        let aground = full
+        let still = full
             && range(self.hist.iter().map(|h| h.2)) < GROUND_PITCH
             && range(self.hist.iter().map(|h| h.1)) < GROUND_Z_M + kmh * 0.0008;
+        self.still_s = if still { self.still_s + dt } else { 0.0 };
+        let aground = self.still_s >= GROUND_HOLD_S;
         let scrape = (aground && kmh > SCRAPE_FROM_KMH)
             .then(|| (SCRAPE_SHARE.0 + (SCRAPE_SHARE.1 - SCRAPE_SHARE.0) * (kmh / 40.0).min(1.0), SCRAPE_HZ));
         let vib = self.slam.map(|(share, _)| (share, SLAM_HZ)).or(scrape);
