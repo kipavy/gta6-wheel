@@ -88,6 +88,11 @@ const FIRST: u64 = 0xe8;
 const DRIVE_STATE: u64 = 0x50;
 /// The state the clutch (or neutral) puts it in: no torque to the wheels.
 const DRIVE_NONE: i32 = 3;
+/// The state in which the wheels get the torque times the clutch (f32) at [`DRIVE_CLUTCH`].
+const DRIVE_SLIP: i32 = 4;
+const DRIVE_CLUTCH: u64 = 0x58;
+/// In states 1 and 2 this byte set means no torque.
+const DRIVE_HELD: u64 = 0x6c;
 
 /// A downshift landing above this share of the gear's top revs is refused
 /// (a "money shift"); up to it the car lands at or past the top and the
@@ -228,6 +233,13 @@ pub fn set_driver(lt: f32, rt: f32, cmd: GearCommand, clutch_disengaged: bool, s
     let mut d = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
     d.command(cmd, clutch_disengaged);
     d.speed = speed_kmh;
+}
+
+/// Called every runtime tick beside [`set_driver`]: the share of the torque a slipping clutch lets through (0..1);
+/// None: not slipping (the drive is the game's own, or cut by [`set_driver`]'s clutch).
+pub fn set_clutch_slip(engagement: Option<f32>) {
+    let mut d = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
+    d.slip = engagement.filter(|e| e.is_finite()).map(|e| e.clamp(0.0, 1.0));
 }
 
 /// Why the player's car is not there (the `car lost: <reason>` line).
@@ -454,6 +466,8 @@ pub fn player_car() -> Option<CarState> {
 struct Driver {
     cmd: GearCommand,
     clutch: bool,
+    /// The clutch slips: this share of the torque reaches the wheels.
+    slip: Option<f32>,
     /// Sequential shifts asked for and not yet applied: + up, - down.
     pending: i32,
     /// The gear sequential mode holds (gearbox index), -1 for none yet.
@@ -477,6 +491,7 @@ impl Driver {
         Driver {
             cmd: GearCommand::Automatic,
             clutch: false,
+            slip: None,
             pending: 0,
             held: -1,
             checked: None,
@@ -1274,6 +1289,8 @@ struct Plan {
     limits: Option<(i32, i32)>,
     /// No torque to the wheels after the update (clutch disengaged, or neutral).
     cut: bool,
+    /// The clutch slips (never with `cut`): this share of the torque after the update.
+    slip: Option<f32>,
     /// Neutral (asked for, or an over-rev refused).
     neutral: bool,
     /// A gear change was refused (over-rev) in this update.
@@ -1364,6 +1381,7 @@ fn plan(b: &Box_, d: &mut Driver, revs: impl Fn(i32) -> Option<f32>) -> Plan {
         p.cut = true;
         p.limits = Some(neutral_limits(b));
     }
+    p.slip = if p.cut { None } else { d.slip };
     p
 }
 
@@ -1411,7 +1429,7 @@ fn per_update(
     // the engine's revs now (free with the clutch out or in neutral). Unknown (NaN) since the car was found until
     // an update can give one: seeded now unless the clutch is in.
     let est = estimate(b, ratios, idle, redline, revs_now);
-    if memo.speed.is_nan() && !d.clutch {
+    if memo.speed.is_nan() && !d.clutch && d.slip.is_none() {
         if let Some((f, at_idle)) = est {
             *memo = SpeedMemo { speed: f, at: now, idle: at_idle };
         }
@@ -1425,7 +1443,7 @@ fn per_update(
     };
     let flips = watch.see(hold_target, b.engaged, now);
     // Engaged in a gear, not shifting, drive in: the revs give the road speed.
-    if !p.cut {
+    if !p.cut && p.slip.is_none() {
         if let Some((f, at_idle)) = est {
             *memo = SpeedMemo { speed: f, at: now, idle: at_idle };
         }
@@ -1489,6 +1507,8 @@ impl HoldWatch {
 #[derive(Debug)]
 struct DriveCut {
     saved: [Option<(u64, i32)>; DRIVE_SLOTS],
+    /// The game's own clutch value of the gearboxes whose clutch a slip replaced.
+    clutches: [Option<(u64, f32)>; DRIVE_SLOTS],
     /// An entry was dropped to make room (that gearbox keeps our state until the game's next shift).
     evicted: bool,
 }
@@ -1497,7 +1517,7 @@ const DRIVE_SLOTS: usize = 4;
 
 impl DriveCut {
     const fn new() -> Self {
-        DriveCut { saved: [None; DRIVE_SLOTS], evicted: false }
+        DriveCut { saved: [None; DRIVE_SLOTS], clutches: [None; DRIVE_SLOTS], evicted: false }
     }
 
     /// Whether any gearbox waits for its state (the hook skips the lock otherwise).
@@ -1513,6 +1533,41 @@ impl DriveCut {
         self.saved[i..].rotate_left(1);
         self.saved[DRIVE_SLOTS - 1] = None;
         state
+    }
+
+    /// At an update's entry: the clutch value to put back in `gb`, if a slip replaced it.
+    fn entered_clutch(&mut self, gb: u64) -> Option<f32> {
+        let slot = self.clutches.iter_mut().find(|s| matches!(s, Some((g, _)) if *g == gb))?;
+        slot.take().map(|s| s.1)
+    }
+
+    /// At an update's return with `gb`'s own drive state, held byte and clutch value, for a clutch slipping at
+    /// `share`: the clutch value to write (with [`DRIVE_SLIP`] as the state). None: leave the gearbox alone, the game
+    /// gives no torque already or its numbers are not a clutch's.
+    fn slipped(&mut self, gb: u64, own: i32, held: bool, own_clutch: f32, share: f32) -> Option<f32> {
+        if !own_clutch.is_finite() || !(-0.01..=1.5).contains(&own_clutch) {
+            return None;
+        }
+        let gives = match own {
+            0 | DRIVE_SLIP => true,
+            1 | 2 => !held,
+            _ => false,
+        };
+        if !gives {
+            return None;
+        }
+        self.returned(gb, own, true)?;
+        if !self.clutches.iter().any(|s| matches!(s, Some((g, _)) if *g == gb)) {
+            match self.clutches.iter_mut().find(|s| s.is_none()) {
+                Some(slot) => *slot = Some((gb, own_clutch)),
+                None => {
+                    self.clutches.rotate_left(1);
+                    self.clutches[DRIVE_SLOTS - 1] = Some((gb, own_clutch));
+                }
+            }
+        }
+        // The game's own slip (a shift of its own) still applies under ours.
+        Some(if own == DRIVE_SLIP { share * own_clutch.clamp(0.0, 1.0) } else { share })
     }
 
     /// At an update's return, with `gb`'s own drive state: the state to write instead, if `cut`.
@@ -1721,6 +1776,7 @@ struct UnderWay {
     gb: u64,
     limits: Option<(i32, i32)>,
     cut: bool,
+    slip: Option<f32>,
 }
 
 #[cfg(windows)]
@@ -1790,12 +1846,16 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     // The drive state the clutch replaced after the last update: the game's own back first (no lock when no
     // gearbox waits for one).
     if DRIVE_ANY.load(SeqCst) {
-        let own = {
+        let (own, clutch) = {
             let mut cut = DRIVE.lock().unwrap_or_else(PoisonError::into_inner);
-            let own = cut.entered(gb);
+            let own = (cut.entered(gb), cut.entered_clutch(gb));
             DRIVE_ANY.store(cut.any(), SeqCst);
             own
         };
+        if let Some(value) = clutch {
+            // SAFETY: as below.
+            unsafe { wr(gb, DRIVE_CLUTCH, value) };
+        }
         if let Some(state) = own {
             // SAFETY: the gearbox the title is about to update.
             unsafe { wr(gb, DRIVE_STATE, state) };
@@ -2009,7 +2069,7 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
     if let Some((asked, held)) = p.capped {
         queue_log(cap_line(asked, held));
     }
-    if p.limits.is_none() && !p.cut {
+    if p.limits.is_none() && !p.cut && p.slip.is_none() {
         return;
     }
     let game = p.limits.map(|(highest, lowest)| {
@@ -2023,7 +2083,7 @@ unsafe extern "C" fn update_entered(regs: *mut Regs) {
             game
         }
     });
-    UNDER_WAY.with(|u| u.borrow_mut().push(UnderWay { ret: regs.ret, gb, limits: game, cut: p.cut }));
+    UNDER_WAY.with(|u| u.borrow_mut().push(UnderWay { ret: regs.ret, gb, limits: game, cut: p.cut, slip: p.slip }));
     regs.ret = AFTER.load(Relaxed) as u64;
 }
 
@@ -2060,6 +2120,32 @@ unsafe extern "C" fn update_returned(_rax: u64, slot: *mut u64) {
             static EVICTION_LOGGED: AtomicBool = AtomicBool::new(false);
             if evicted && !EVICTION_LOGGED.swap(true, Relaxed) {
                 queue_log("drive state: more than 4 gearboxes waiting, the oldest keeps no torque until its next shift".to_owned());
+            }
+        }
+        // The clutch slipping: the game's own "torque times the clutch" state, undone at the next update's entry.
+        if let Some(share) = u.slip.filter(|_| !u.cut) {
+            let own: i32 = rd(u.gb, DRIVE_STATE);
+            let held: u8 = rd(u.gb, DRIVE_HELD);
+            let own_clutch: f32 = rd(u.gb, DRIVE_CLUTCH);
+            let ours = {
+                let mut cut = DRIVE.lock().unwrap_or_else(PoisonError::into_inner);
+                let r = cut.slipped(u.gb, own, held != 0, own_clutch, share);
+                DRIVE_ANY.store(cut.any(), SeqCst);
+                r
+            };
+            if let Some(value) = ours {
+                wr(u.gb, DRIVE_CLUTCH, value);
+                wr(u.gb, DRIVE_STATE, DRIVE_SLIP);
+            }
+            // At most one line every 2 s, for checking in game.
+            static TOLD_AT: AtomicU64 = AtomicU64::new(0);
+            let now = ms();
+            if now.saturating_sub(TOLD_AT.load(Relaxed)) >= 2000 {
+                TOLD_AT.store(now, Relaxed);
+                queue_log(match ours {
+                    Some(value) => format!("clutch bite: slipping at {value:.2} (the game's drive state {own}, held {held}, its clutch {own_clutch:.3})"),
+                    None => format!("clutch bite: left alone (the game's drive state {own}, held {held}, its clutch {own_clutch:.3})"),
+                });
             }
         }
     }
@@ -2133,6 +2219,36 @@ mod tests {
     fn gearbox() -> Box_ {
         // Reverse at 0, first at 1, six forward gears (0..=6).
         Box_ { engaged: 2, wanted: 2, gears: 7, highest: 6, lowest: 0, reverse: 0, first: 1 }
+    }
+
+    #[test]
+    fn a_slipping_clutch_replaces_the_drive_and_gives_it_back() {
+        let mut c = DriveCut::new();
+        assert_eq!(c.slipped(7, 0, false, 1.0, 0.4), Some(0.4));
+        assert_eq!(c.entered(7), Some(0));
+        assert_eq!(c.entered_clutch(7), Some(1.0));
+        assert_eq!(c.entered_clutch(7), None, "once");
+        // The game's own slip stays under ours.
+        assert_eq!(c.slipped(7, DRIVE_SLIP, false, 0.5, 0.4), Some(0.2));
+        assert_eq!((c.entered(7), c.entered_clutch(7)), (Some(DRIVE_SLIP), Some(0.5)));
+        // No torque of its own, or a field that is no clutch: untouched.
+        for (own, held, value) in [(DRIVE_NONE, false, 1.0), (1, true, 1.0), (0, false, f32::NAN), (0, false, 900.0), (9, false, 1.0)] {
+            assert_eq!(c.slipped(7, own, held, value, 0.4), None);
+            assert!(!c.any());
+        }
+    }
+
+    #[test]
+    fn the_plan_slips_only_without_a_cut() {
+        let b = gearbox();
+        let mut d = Driver::new();
+        d.command(GearCommand::Hold(2), false);
+        d.slip = Some(0.3);
+        assert_eq!(plan(&b, &mut d, |_| None).slip, Some(0.3));
+        d.command(GearCommand::Hold(2), true);
+        assert_eq!(plan(&b, &mut d, |_| None).slip, None);
+        d.command(GearCommand::Hold(0), false);
+        assert_eq!(plan(&b, &mut d, |_| None).slip, None, "neutral");
     }
 
     #[test]

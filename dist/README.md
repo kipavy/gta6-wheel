@@ -90,6 +90,10 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `default_mode` | hpattern | Mode au démarrage : `automatic`, `sequential` ou `hpattern` |
 | `require_clutch` | 0 | 1 : pas d'embrayage, pas de vitesse |
 | `stall` | 1 | 1 : grille en H, le moteur cale si tu lâches l'embrayage sans assez de gaz ou si tu freines jusqu'à l'arrêt en prise. Pour redémarrer : embrayage (ou point mort) + un coup de gaz |
+| `clutch_bite` | 0 | 1 : point de patinage (levier en H ou séquentiel) : l'embrayage transmet le couple progressivement autour de `clutch_bite_point` au lieu de couper d'un coup à `clutch_threshold` (qui reste le seuil pour passer une vitesse). Le calage suit : il ne menace qu'une fois l'embrayage assez remonté. Faux volant : touche B = pédale à mi-course |
+| `clutch_bite_point` | 45 | 10 à 90 : milieu de la zone de patinage, en % de la course de la pédale (0 = pédale relevée) |
+| `clutch_bite_width` | 25 | 5 à 80 : largeur de la zone de patinage, en % de la course |
+| `gear_grind` | 0 | 1 : grille en H, une vitesse passée sans embrayage craque (le volant vibre) et ne rentre pas tant que le levier n'est pas revenu au point mort. Différent de `require_clutch`, qui attend en silence et passe la vitesse dès qu'on débraye |
 | `buttons` | vide | Bouton du volant vers bouton de manette, ex. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
 | `input_path` | auto | Comment le volant arrive au jeu. `auto` : VODKA garde SDL3 (toutes les manettes marchent, DualSense compris) ; le volant devient une manette SDL de plus pendant la conduite, et le stick gauche X, les gâchettes et l'axe vertical du stick gauche avec un vrai volant de vos manettes sont coupés pendant ce temps (sauf une manette PlayStation lue par VODKA lui-même, qui ne peut pas être coupée : n'y touchez pas en conduisant) ; si VODKA passe par XInput, les crochets XInput prennent le relais. `sdl` : la voie SDL3 seule. `xinput` : comme dans les premières versions, VODKA forcé sur XInput. Lu au démarrage seulement |
 | `keep_sdl` | — | Obsolète (phase 1) : `keep_sdl = 1` équivaut à `input_path = auto` ; `keep_sdl = 0` ne fait plus rien |
@@ -242,6 +246,10 @@ To start, only touch `probe`; everything else has defaults.
 | `default_mode` | hpattern | Mode at start: `automatic`, `sequential` or `hpattern` |
 | `require_clutch` | 0 | 1: no clutch, no gear |
 | `stall` | 1 | 1: H-pattern, the engine stalls if you let the clutch out without enough throttle or brake to a stop in gear. To restart: clutch (or neutral) and a touch of throttle |
+| `clutch_bite` | 0 | 1: clutch bite point (H-pattern or sequential): the clutch passes the torque progressively around `clutch_bite_point` instead of cutting at once at `clutch_threshold` (which stays the threshold for changing gear). The stall follows it: it only threatens once the clutch is out far enough. Fake wheel: key B = pedal part-way |
+| `clutch_bite_point` | 45 | 10 to 90: the middle of the slip zone, % of the pedal's travel (0 = pedal up) |
+| `clutch_bite_width` | 25 | 5 to 80: the width of the slip zone, % of the travel |
+| `gear_grind` | 0 | 1: H-pattern, a gear put in without the clutch grinds (the wheel shakes) and stays out until the lever is back in neutral. Unlike `require_clutch`, which waits silently and puts the gear in as soon as you declutch |
 | `buttons` | empty | Wheel button to pad button, e.g. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
 | `input_path` | auto | How the wheel reaches the game. `auto`: VODKA keeps SDL3 (every pad works, DualSense too); the wheel is one more SDL gamepad while you drive, and your pads' left stick X and triggers (and left stick Y with a real wheel) are muted then (except a PlayStation pad read by VODKA itself, which cannot be muted: leave it alone while driving); if VODKA ends up on XInput, the XInput hooks take over. `sdl`: the SDL3 way only. `xinput`: as in the first versions, VODKA forced onto XInput. Read at start only |
 | `keep_sdl` | — | Deprecated (phase 1): `keep_sdl = 1` is `input_path = auto`; `keep_sdl = 0` does nothing any more |

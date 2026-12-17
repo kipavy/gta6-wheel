@@ -422,6 +422,9 @@ pub fn run(dir: &Path) {
     // The clutch stall (`stall = 1`, H-pattern), and when it last ticked.
     let mut stall = wheel_core::stall::Stall::default();
     let mut stall_at = Instant::now();
+    // Gear grinding (`gear_grind = 1`, H-pattern), and when it last ticked.
+    let mut grind = wheel_core::clutch::Grind::default();
+    let mut grind_at = Instant::now();
 
     loop {
         if let Some(n) = watcher.poll() {
@@ -487,6 +490,7 @@ pub fn run(dir: &Path) {
             tyre_ramp.reset();
             road_feel.reset();
             stall.reset();
+            grind = wheel_core::clutch::Grind::default();
             handbrake_held = pedals::HoldState::default();
             after_pilot.clear();
             play.reset();
@@ -720,6 +724,26 @@ pub fn run(dir: &Path) {
                         (user_in, command)
                     }
                 };
+                // Gear grinding: a gear put in without the clutch is held in neutral, the wheel shaking.
+                let grind_dt = grind_at.elapsed().as_secs_f32();
+                grind_at = Instant::now();
+                let ground = grind.update(
+                    user.gear_grind
+                        && in_car
+                        && !autodrive
+                        && pilot_controls.is_none()
+                        && out.mode == GearMode::HPattern,
+                    command,
+                    out.clutch_disengaged,
+                    grind_dt,
+                );
+                if let Some(l) = &ground.line {
+                    log::line(l);
+                }
+                if ground.grinding {
+                    refused_until = Some(Instant::now() + REFUSED_SHAKE);
+                }
+                let command = ground.command;
                 // The game's auto-drive drives: no steering (the pedals pass: they set its speed), the game's own gear
                 // choice (a held H-pattern gear or neutral would fight the AI); the buttons pass, to take back control.
                 let ad_neutral = autodrive && pilot_controls.is_none();
@@ -790,6 +814,14 @@ pub fn run(dir: &Path) {
                 if let Some(l) = pilot.stop_trace(started.elapsed().as_millis() as u64, d.handbrake, d.cut, matrix.map(|m| m.0)) {
                     log::line(l);
                 }
+                // The clutch: the switch at clutch_threshold, or with `clutch_bite = 1` the pedal's bite zone.
+                let bite = user.clutch_bite
+                    && in_car
+                    && !ad_neutral
+                    && pilot_controls.is_none()
+                    && out.mode != GearMode::Automatic
+                    && command != GearCommand::Automatic;
+                let clutch_drive = wheel_core::clutch::drive(bite, input.clutch, out.clutch_disengaged, &s);
                 // R13 in a forward gear or neutral cuts the drive as the clutch does (the engaged gear kept).
                 // The clutch stall: from the driver's own pedals, not while the pilot or the auto-drive drives.
                 let stall_dt = stall_at.elapsed().as_secs_f32();
@@ -802,7 +834,7 @@ pub fn run(dir: &Path) {
                 let event = match command {
                     GearCommand::Hold(gear) if may_stall => stall.update(&wheel_core::stall::StallIn {
                         gear,
-                        clutch_in: out.clutch_disengaged,
+                        clutch_in: clutch_drive.stall_free,
                         gas: input.gas,
                         brake: input.brake,
                         speed_kmh: matrix.map(|m| m.0),
@@ -825,7 +857,8 @@ pub fn run(dir: &Path) {
                     None => {}
                 }
                 game::set_stalled(user.stall, stall.stalled());
-                let clutch = (out.clutch_disengaged || d.cut || stall.stalled()) && !ad_neutral;
+                let clutch = (clutch_drive.cut || d.cut || stall.stalled()) && !ad_neutral;
+                game::set_clutch_slip(clutch_drive.partial.filter(|_| !clutch));
                 // After auto-drive: the held gear refused by the over-rev guard (the lever left too low), told once.
                 if !ad_neutral {
                     let refused = car.is_some_and(|c| c.refused);
@@ -837,6 +870,8 @@ pub fn run(dir: &Path) {
                 d.pad
             }
             None => {
+                grind = wheel_core::clutch::Grind::default();
+                game::set_clutch_slip(None);
                 handbrake_held = pedals::HoldState::default();
                 game::set_driver(0.0, 0.0, GearCommand::Automatic, false, None);
                 PadOut::default()

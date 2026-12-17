@@ -5,6 +5,14 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+**Français**
+- Embrayage : point de patinage progressif, réglable (`clutch_bite`, expérimental), et craquement des vitesses passées
+  sans débrayer en grille en H (`gear_grind`). Les deux sont désactivés par défaut et dans le menu en jeu.
+
+**English**
+- Clutch: an adjustable progressive bite point (`clutch_bite`, experimental), and gear grinding when the H-shifter goes
+  into gear without the clutch (`gear_grind`). Both off by default, both in the in-game menu.
+
 ## v0.7.0 — 2026-12-17
 
 **Français**

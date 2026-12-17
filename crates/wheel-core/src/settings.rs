@@ -91,6 +91,13 @@ pub struct Settings {
     pub require_clutch: bool,
     /// H-pattern: letting the clutch out without enough throttle, or braking to a stop in gear, stalls the engine.
     pub stall: bool,
+    /// The clutch slips progressively around the bite point instead of switching at `clutch_threshold`.
+    pub clutch_bite: bool,
+    /// The middle of the bite zone and its width, % of the pedal's travel.
+    pub clutch_bite_point: u32,
+    pub clutch_bite_width: u32,
+    /// H-pattern: a gear entered without the clutch grinds and stays out.
+    pub gear_grind: bool,
     /// Wheel button -> XInput bit.
     pub buttons: Vec<(u8, u16)>,
     pub ffb: bool,
@@ -193,6 +200,10 @@ fn builtin() -> Settings {
         default_mode: GearMode::HPattern,
         require_clutch: false,
         stall: true,
+        clutch_bite: false,
+        clutch_bite_point: 45,
+        clutch_bite_width: 25,
+        gear_grind: false,
         buttons: Vec::new(),
         ffb: true,
         spring: 30,
@@ -413,6 +424,10 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "default_mode" => s.default_mode = parse_mode(v)?,
         "require_clutch" => s.require_clutch = parse_bool(v)?,
         "stall" => s.stall = parse_bool(v)?,
+        "clutch_bite" => s.clutch_bite = parse_bool(v)?,
+        "clutch_bite_point" => s.clutch_bite_point = parse_f32(v, 10.0, 90.0)?.round() as u32,
+        "clutch_bite_width" => s.clutch_bite_width = parse_f32(v, 5.0, 80.0)?.round() as u32,
+        "gear_grind" => s.gear_grind = parse_bool(v)?,
         "buttons" => s.buttons = parse_buttons(v)?,
         "ffb" => s.ffb = parse_bool(v)?,
         "spring" => s.spring = parse_pct(v)?,
@@ -552,6 +567,15 @@ require_clutch = 0
 # stall = 1 (H-pattern only): the engine stalls if you let the clutch out without enough throttle or brake to a
 # stop in gear. To restart: clutch in (or neutral) and a touch of throttle.
 stall = 1
+# clutch_bite = 1: the clutch slips progressively around the bite point (manual modes) instead of switching at
+# clutch_threshold. clutch_bite_point 10..90 is the middle of the slip zone and clutch_bite_width 5..80 its width, both
+# in % of the pedal's travel (0 = pedal up).
+clutch_bite = 0
+clutch_bite_point = 45
+clutch_bite_width = 25
+# gear_grind = 1 (H-pattern only): a gear put in without the clutch grinds and stays out until the lever is back in
+# neutral. (require_clutch waits silently and puts the gear in once you press the clutch.)
+gear_grind = 0
 
 [buttons]
 # Wheel button -> pad button, e.g. 1=A,2=B (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW)
@@ -1155,6 +1179,18 @@ mod tests {
         let (s, w) = Settings::parse("stall = 0");
         assert!(!s.stall && w.is_empty(), "{w:?}");
         assert!(Settings::DEFAULT_INI.contains("\nstall = 1\n"), "documented in the default ini");
+    }
+
+    #[test]
+    fn clutch_bite_and_grind_are_off_by_default_and_parse_with_ranges() {
+        let d = Settings::default();
+        assert!(!d.clutch_bite && !d.gear_grind);
+        let (s, w) = Settings::parse("clutch_bite = 1\nclutch_bite_point = 60\nclutch_bite_width = 15\ngear_grind = 1");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!((s.clutch_bite, s.clutch_bite_point, s.clutch_bite_width, s.gear_grind), (true, 60, 15, true));
+        let (s, w) = Settings::parse("clutch_bite_point = 95\nclutch_bite_width = 0");
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert_eq!(s, Settings::default());
     }
 
     #[test]

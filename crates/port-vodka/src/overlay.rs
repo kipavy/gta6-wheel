@@ -509,7 +509,7 @@ impl Painter {
     /// Draws the frame into a panel-sized surface and puts it on screen at the panel's place in the client rect.
     fn paint(&mut self, hwnd: HWND, (x, y, w, h): (i32, i32, i32, i32), f: &Frame) -> bool {
         // Layout, scaled by the client height (1080p = 1).
-        let k = (h as f32 / 1080.0).clamp(0.5, 4.0);
+        let k = fit_scale(h, &f.rows);
         let s = |v: f32| (v * k).round() as i32;
         let margin = s(56.0);
         let panel_w = s(500.0).min(w - 2 * margin).max(s(200.0)).min(w).max(1);
@@ -644,6 +644,15 @@ impl Painter {
             ok
         }
     }
+}
+
+/// The layout's scale for a client area `h` pixels tall: 1 at 1080p, less when the rows would not fit otherwise.
+fn fit_scale(h: i32, rows: &[menu::Row]) -> f32 {
+    let groups = 1 + rows.windows(2).filter(|p| p.first().map(|a| a.group) != p.get(1).map(|b| b.group)).count();
+    // Header, separator, groups, rows, the selected row's hint and the footer, at scale 1.
+    let natural = 169 + 30 * groups + 34 * rows.len();
+    let h = h as f32;
+    (h / 1080.0).min(h / natural as f32).clamp(0.5, 4.0)
 }
 
 #[cfg(test)]
