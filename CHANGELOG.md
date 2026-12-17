@@ -11,6 +11,9 @@ release notes (the release fails if the section is missing). French first, then 
 - Menu en jeu rangé par catégories, avec une recherche : tapez au clavier, menu ouvert, pour trouver un réglage par son
   nom ou sa description (français ou anglais, sans accents). Le menu se rouvre sur la dernière catégorie utilisée, et
   menu ouvert les touches du clavier n'arrivent plus au jeu. Pas encore essayé en jeu.
+- Réglages par défaut par volant : un Logitech G920 reçoit ses axes de pédales (`gas = Y-`, `brake = Rz-`,
+  `clutch = Slider0-`) la première fois qu'il est détecté. Seulement si les axes n'ont jamais été modifiés ;
+  `wheel_profile = 0` pour l'enlever.
 - Ressentis de conduite (`feel_preset`, aussi dans le menu en jeu) : sport, drift, citadine, muscle car, supercar, rallye,
   SUV. Ils modulent vos propres réglages sans les modifier.
 - Retour de force : le volant tremble quand le moteur broute avant de caler et pulse avec le démarreur (`stall_feel`) ;
@@ -49,6 +52,8 @@ release notes (the release fails if the section is missing). French first, then 
 - The in-game menu is in categories, with a search: type on the keyboard while it is open to find a setting by its name
   or description (French or English, accents ignored). It reopens on the category last used, and while it is open the
   keyboard keys no longer reach the game. Not tried in game yet.
+- Per-wheel default settings: a Logitech G920 gets its pedal axes (`gas = Y-`, `brake = Rz-`, `clutch = Slider0-`) the
+  first time it is detected. Only if the axes were never changed; `wheel_profile = 0` turns this off.
 - Driving-feel presets (`feel_preset`, also in the in-game menu): sport, drift, city, muscle, supercar, rally, SUV. They
   scale your own settings without changing them.
 - Force feedback: a shudder as the engine lugs before a stall and a pulse with the starter (`stall_feel`); a light wheel
