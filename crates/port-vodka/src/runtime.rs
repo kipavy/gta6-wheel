@@ -1077,9 +1077,9 @@ pub fn run(dir: &Path) {
                         && !d.handbrake
                         && input.brake < 0.05
                     {
-                        let (lt, rt) = wheel_core::creep::coast_triggers(match creep.gear() {
-                            // Stopped in reverse gear, backward is the way to go.
-                            Some(-1) if m.0 < 0.5 => -1.0,
+                        let (lt, rt) = wheel_core::creep::coast_triggers(match command {
+                            // Stopped in reverse gear, backward is the way to go (the other trigger asks for 1st).
+                            GearCommand::Hold(-1) if m.0 < 0.5 => -1.0,
                             _ => m.0,
                         });
                         (pad.lt, pad.rt) = (pad.lt.max(lt), pad.rt.max(rt));
