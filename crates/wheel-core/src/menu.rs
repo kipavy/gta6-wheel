@@ -63,6 +63,7 @@ pub enum Group {
     Tyres,
     Steering,
     Autodrive,
+    Assists,
     Gearbox,
     Controls,
 }
@@ -77,6 +78,7 @@ impl Group {
                 Group::Tyres => ("Pneus et route", "Tyres & road"),
                 Group::Steering => ("Direction", "Steering"),
                 Group::Autodrive => ("Conduite auto du jeu", "Game's auto-drive"),
+                Group::Assists => ("Aides à la conduite", "Driving assists"),
                 Group::Gearbox => ("Boîte", "Gearbox"),
                 Group::Controls => ("Commandes", "Controls"),
             },
@@ -120,7 +122,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 35] = [
+pub const ITEMS: [Item; 41] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -364,6 +366,48 @@ pub const ITEMS: [Item; 35] = [
         hint: ("Force maximale du suivi (part de la force du volant)", "The follow's largest force (share of full force)"),
     },
     Item {
+        key: "cruise_control",
+        group: Group::Assists,
+        kind: Kind::Toggle,
+        label: ("Régulateur de vitesse", "Cruise control"),
+        hint: ("Bouton : cruise_button dans l'ini. Frein ou embrayage : annulé", "Button: cruise_button in the ini. Brake or clutch cancels"),
+    },
+    Item {
+        key: "speed_limiter",
+        group: Group::Assists,
+        kind: Kind::Toggle,
+        label: ("Limiteur de vitesse", "Speed limiter"),
+        hint: ("Bouton : limiter_button dans l'ini. Frein : annulé", "Button: limiter_button in the ini. Brake cancels"),
+    },
+    Item {
+        key: "launch_control",
+        group: Group::Assists,
+        kind: Kind::Toggle,
+        label: ("Départ lancé (launch control)", "Launch control"),
+        hint: ("À l'arrêt : tenir launch_button et les gaz, lâcher le bouton pour partir", "Stopped: hold launch_button and the throttle, let go of the button to launch"),
+    },
+    Item {
+        key: "auto_blip",
+        group: Group::Assists,
+        kind: Kind::Toggle,
+        label: ("Coup de gaz au rétrogradage", "Auto-blip on downshift"),
+        hint: ("Un bref coup de gaz, roues débrayées, en rétrogradant", "A short blip, drive cut, when you shift down"),
+    },
+    Item {
+        key: "ignition_cut",
+        group: Group::Assists,
+        kind: Kind::Toggle,
+        label: ("Coupure au passage", "Ignition cut on upshift"),
+        hint: ("Gaz coupés un instant en montant un rapport à fond", "Throttle cut for a moment on an upshift under power"),
+    },
+    Item {
+        key: "drift_assist",
+        group: Group::Assists,
+        kind: PCT,
+        label: ("Aide au contre-braquage", "Drift counter-steer"),
+        hint: ("Ajoute du contre-braquage quand l'arrière glisse (0 = désactivé)", "Adds counter-steer when the rear slides (0 = off)"),
+    },
+    Item {
         key: "default_mode",
         group: Group::Gearbox,
         kind: Kind::Mode,
@@ -439,6 +483,12 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "autodrive" => Bool(s.autodrive),
         "autodrive_follow" => Bool(s.autodrive_follow),
         "autodrive_follow_strength" => Num(s.autodrive_follow_strength),
+        "cruise_control" => Bool(s.cruise_control),
+        "speed_limiter" => Bool(s.speed_limiter),
+        "launch_control" => Bool(s.launch_control),
+        "auto_blip" => Bool(s.auto_blip),
+        "ignition_cut" => Bool(s.ignition_cut),
+        "drift_assist" => Num(s.drift_assist as f32),
         "default_mode" => Mode(s.default_mode),
         "require_clutch" => Bool(s.require_clutch),
         "stall" => Bool(s.stall),
@@ -1173,6 +1223,12 @@ mod tests {
                 "autodrive",
                 "autodrive_follow",
                 "autodrive_follow_strength",
+                "cruise_control",
+                "speed_limiter",
+                "launch_control",
+                "auto_blip",
+                "ignition_cut",
+                "drift_assist",
                 "default_mode",
                 "stall",
                 "require_clutch"
@@ -1183,7 +1239,7 @@ mod tests {
         seen.dedup();
         assert_eq!(
             seen,
-            [Group::Ffb, Group::Impacts, Group::Tyres, Group::Steering, Group::Autodrive, Group::Gearbox],
+            [Group::Ffb, Group::Impacts, Group::Tyres, Group::Steering, Group::Autodrive, Group::Assists, Group::Gearbox],
             "contiguous groups"
         );
         assert_eq!(Group::Ffb.title(Lang::Fr), "Retour de force");

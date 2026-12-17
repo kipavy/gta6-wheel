@@ -2,6 +2,7 @@
 
 pub mod bind;
 pub mod devices;
+pub mod assists;
 pub mod dinput;
 pub mod takeover;
 pub mod ffb;

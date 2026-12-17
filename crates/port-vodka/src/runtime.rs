@@ -430,6 +430,10 @@ pub fn run(dir: &Path) {
     // The clutch stall (`stall = 1`, H-pattern), and when it last ticked.
     let mut stall = wheel_core::stall::Stall::default();
     let mut stall_at = Instant::now();
+    // The driving assists, when they last ticked, and the drift counter-steer they asked for last tick.
+    let mut assists = wheel_core::assists::Assists::default();
+    let mut assists_at = Instant::now();
+    let mut counter_steer = 0.0f32;
 
     loop {
         if let Some(n) = watcher.poll() {
@@ -502,6 +506,10 @@ pub fn run(dir: &Path) {
             tyre_ramp.reset();
             road_feel.reset();
             stall.reset();
+            for l in assists.reset("seat changed") {
+                log::line(l);
+            }
+            counter_steer = 0.0;
             handbrake_held = pedals::HoldState::default();
             after_pilot.clear();
             play.reset();
@@ -743,7 +751,8 @@ pub fn run(dir: &Path) {
             raw_lock: if in_car { game::player_steer_lock() } else { None },
             mass_kg: if in_car { game::player_mass() } else { None },
             s: &s,
-        }));
+        })
+        .map(|(t, lock)| ((t + counter_steer).clamp(-1.0, 1.0), lock)));
         // The cabin wheel (`wheel_anim = 1`, hook installed): the wheel's whole angle, every tick (dropped by the hook
         // after 100 ms; None: the game's own animation at once).
         game::set_wheel_angle(drive::cabin_wheel_deg(
@@ -818,6 +827,58 @@ pub fn run(dir: &Path) {
                 if in_boat {
                     (out.mode, out.consumed) = (GearMode::Automatic, 0);
                 }
+                // The driving assists (all off by default: the input then passes as it is).
+                let driver_gas = input.gas;
+                let assist_dt = assists_at.elapsed().as_secs_f32();
+                assists_at = Instant::now();
+                let assists_on = wheel_core::assists::any_enabled(&s);
+                let drift_on = assists_on && in_car && s.drift_assist > 0;
+                let assist = assists.tick(
+                    &wheel_core::assists::AssistIn {
+                        input: &input,
+                        safe: in_car
+                            && focused
+                            && source_read
+                            && !ad_neutral
+                            && pilot_controls.is_none()
+                            && !stall.stalled()
+                            && game::game_in_play(),
+                        gear: match command {
+                            GearCommand::Hold(n) => Some(n),
+                            GearCommand::Sequential(_) => car.map(|c| c.seq_held.unwrap_or(c.gear)),
+                            GearCommand::Automatic => car.map(|c| c.gear),
+                        },
+                        manual: command != GearCommand::Automatic,
+                        clutch_in: out.clutch_disengaged,
+                        gearbox: car.is_some(),
+                        revs: car.filter(|c| c.top_rpm > 0.0).map(|c| c.rpm / c.top_rpm),
+                        motion: matrix,
+                        lock_deg: if drift_on {
+                            game::player_steer_lock().and_then(|raw| {
+                                let (deg, unit) = shaping::game_lock_deg(raw, s.steer_lock_default_deg);
+                                (unit != shaping::LockUnit::Default).then_some(deg)
+                            })
+                        } else {
+                            None
+                        },
+                        tyres: if drift_on { game::tyre_state() } else { None },
+                        dt_s: assist_dt,
+                    },
+                    &s,
+                );
+                for l in &assist.lines {
+                    log::line(l);
+                }
+                counter_steer = assist.steer;
+                if in_car {
+                    out.consumed |= wheel_core::assists::consumed(&s);
+                }
+                let input = drive::with_counter_steer(
+                    &wheel_core::types::WheelInput { gas: assist.gas, ..input },
+                    counter_steer,
+                    steer,
+                    &s,
+                );
                 let d = drive::drive_pad(&drive::Driving {
                     input: &input,
                     s: &s,
@@ -866,8 +927,8 @@ pub fn run(dir: &Path) {
                 let event = match command {
                     GearCommand::Hold(gear) if may_stall => stall.update(&wheel_core::stall::StallIn {
                         gear,
-                        clutch_in: out.clutch_disengaged,
-                        gas: input.gas,
+                        clutch_in: out.clutch_disengaged || assist.cut,
+                        gas: driver_gas,
                         brake: input.brake,
                         speed_kmh: matrix.map(|m| m.0),
                         dt_s: stall_dt,
@@ -879,7 +940,7 @@ pub fn run(dir: &Path) {
                         log::line(format!(
                             "stall: engine stalled ({command:?}, {:.1} km/h, throttle {:.2}, brake {:.2})",
                             matrix.map_or(0.0, |m| m.0),
-                            input.gas,
+                            driver_gas,
                             input.brake
                         ));
                         // The jolt in the wheel: the same shake as a refused gear.
@@ -892,7 +953,7 @@ pub fn run(dir: &Path) {
                     None => {}
                 }
                 game::set_stalled(user.stall, stall.stalled());
-                let clutch = (out.clutch_disengaged || d.cut || stall.stalled()) && !ad_neutral;
+                let clutch = (out.clutch_disengaged || d.cut || stall.stalled() || assist.cut) && !ad_neutral;
                 // After auto-drive: the held gear refused by the over-rev guard (the lever left too low), told once.
                 if !ad_neutral {
                     let refused = car.is_some_and(|c| c.refused);
@@ -904,6 +965,10 @@ pub fn run(dir: &Path) {
                 d.pad
             }
             None => {
+                for l in assists.reset("no wheel input") {
+                    log::line(l);
+                }
+                counter_steer = 0.0;
                 handbrake_held = pedals::HoldState::default();
                 if paused {
                     // A stalled engine is not left stalled for the gamepad.

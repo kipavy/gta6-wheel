@@ -266,6 +266,20 @@ pub(crate) fn direct_target(a: &DirectAsk) -> Option<(f32, f32)> {
     Some((s, v.lock_deg))
 }
 
+/// `input` with the drift assist's counter-steer (`offset`, -1..1 of the game's full lock, right positive) added to
+/// the wheel's angle, for the virtual pad's stick (direct steering adds it to its target).
+pub(crate) fn with_counter_steer(input: &WheelInput, offset: f32, steer: Option<VehicleSteer>, s: &Settings) -> WheelInput {
+    let half = s.wheel_range_deg / 2.0;
+    if offset == 0.0 || !offset.is_finite() || !(half > 0.0) {
+        return *input;
+    }
+    let full = match steer {
+        Some(v) => full_lock_wheel_deg(v.lock_deg, v.ratio, s.wheel_range_deg),
+        None => s.steer_lock_deg,
+    };
+    WheelInput { steer: (input.steer + offset * full / half).clamp(-1.0, 1.0), ..*input }
+}
+
 /// The cabin wheel's angle (`wheel_anim = 1`): the wheel's angle from the centre (degrees, right positive,
 /// [`shaping::wheel_deg`]: the whole physical range, past the game's full lock too), so the wheel drawn in the cabin
 /// turns as the real one does. In fake-wheel mode the same from the pad stick. None (the game's own animation) unless
@@ -1086,6 +1100,19 @@ mod tests {
         // A heavy vehicle: the heavy ratio (25 x 22 = 550 > 450: the full lock at the wheel's own stop).
         let heavy = direct_target(&DirectAsk { mass_kg: Some(10_000.0), ..ask(&s, Some(&i)) }).map(|x| x.0);
         assert!(heavy.is_some_and(|t| (t - 187.5 / 450.0).abs() < 1e-4), "{heavy:?}");
+    }
+
+    #[test]
+    fn counter_steer_adds_to_the_wheels_angle() {
+        let s = Settings::default();
+        let mut i = input(0.0, 0.0);
+        i.steer = 0.1;
+        assert_eq!(with_counter_steer(&i, 0.0, None, &s), i);
+        // 25 deg x 15: full lock at 375 of 450 wheel degrees; a fifth of it is 75 deg.
+        let v = Some(VehicleSteer { lock_deg: 25.0, ratio: 15.0 });
+        assert!((with_counter_steer(&i, 0.2, v, &s).steer - (0.1 + 75.0 / 450.0)).abs() < 1e-5);
+        // Phase 1: of steer_lock_deg.
+        assert!((with_counter_steer(&i, -0.2, None, &s).steer - 0.0).abs() < 1e-5);
     }
 
     #[test]

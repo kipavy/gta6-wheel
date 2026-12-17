@@ -55,6 +55,16 @@ release notes (the release fails if the section is missing). French first, then 
   pedals or forces); turning the wheel, pressing a pedal or a wheel button takes over again. `pad_takeover = 0` or the
   menu to turn it off. A PlayStation pad read by VODKA itself is not detected. Not tried on a real wheel yet.
 
+**Français**
+- Aides à la conduite, toutes désactivées par défaut (menu en jeu, section « Aides à la conduite ») : régulateur de
+  vitesse, limiteur de vitesse, départ lancé, coup de gaz au rétrogradage, coupure des gaz en montant un rapport, aide
+  au contre-braquage. Boutons à assigner dans l'ini (`cruise_button`, `limiter_button`, `launch_button`).
+
+**English**
+- Driving assists, all off by default (in-game menu, "Driving assists"): cruise control, speed limiter, launch control,
+  auto-blip on a downshift, throttle cut on an upshift, drift counter-steer. Bind their buttons in the ini
+  (`cruise_button`, `limiter_button`, `launch_button`).
+
 ## v0.7.0 — 2026-12-17
 
 **Français**
