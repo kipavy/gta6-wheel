@@ -98,6 +98,10 @@ pub struct Settings {
     pub spring_speed: u32,
     pub damper: u32,
     pub rumble: u32,
+    /// The forces fade in over a second when the wheel is taken.
+    pub ffb_fade_in: bool,
+    /// The constant force is cut for 2 s when it spins the rim away from the centre.
+    pub ffb_guard: bool,
     /// The spring and damper grow with the vehicle's mass (real wheel, once the mass is read); 0 = off (as before).
     pub weight_by_mass: bool,
     /// The largest mass weight factor (1..4).
@@ -199,6 +203,8 @@ fn builtin() -> Settings {
         spring_speed: 40,
         damper: 15,
         rumble: 50,
+        ffb_fade_in: true,
+        ffb_guard: true,
         weight_by_mass: true,
         weight_max: 2.0,
         impacts: true,
@@ -419,6 +425,8 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "spring_speed" => s.spring_speed = parse_pct(v)?,
         "damper" => s.damper = parse_pct(v)?,
         "rumble" => s.rumble = parse_pct(v)?,
+        "ffb_fade_in" => s.ffb_fade_in = parse_bool(v)?,
+        "ffb_guard" => s.ffb_guard = parse_bool(v)?,
         "weight_by_mass" => s.weight_by_mass = parse_bool(v)?,
         "weight_max" => s.weight_max = parse_f32(v, 1.0, 4.0)?,
         "impacts" => s.impacts = parse_bool(v)?,
@@ -573,6 +581,11 @@ spring = 30
 spring_speed = 40
 damper = 15
 rumble = 50
+# Safety (real wheel). ffb_fade_in = 1: the forces come in over one second when you take the wheel.
+# ffb_guard = 1: if a strong force spins the wheel away from the centre and it keeps running, that force is cut for 2 s
+# (logged; if it happens while driving straight, make impact_strength negative).
+ffb_fade_in = 1
+ffb_guard = 1
 # Heavier wheel by vehicle mass (real wheel): spring and damper x (mass / 1400 kg)^0.5, at least 0.6 and at most
 # weight_max (1..4), still stronger when parked as above. Until the mass is read: x1. 0 = off.
 weight_by_mass = 1

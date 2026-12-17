@@ -5,6 +5,15 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+**Français**
+- Sécurité du retour de force : les forces montent en une seconde quand on prend le volant (`ffb_fade_in`), et une garde
+  coupe 2 s une force qui fait filer le volant loin du centre (`ffb_guard`). Le menu en jeu défile quand il ne tient pas
+  à l'écran.
+
+**English**
+- Force-feedback safety: the forces come in over a second when you take the wheel (`ffb_fade_in`), and a guard cuts for
+  2 s a force that spins the wheel away from the centre (`ffb_guard`). The in-game menu scrolls when it does not fit.
+
 ## v0.7.0 — 2026-12-17
 
 **Français**

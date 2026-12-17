@@ -419,6 +419,7 @@ pub fn run(dir: &Path) {
     let mut boat_feel = wheel_core::boat::BoatFeel::default();
     let mut boat_at = Instant::now();
     let mut boat_told = None;
+    let mut safety = wheel_core::safety::Safety::default();
     // The clutch stall (`stall = 1`, H-pattern), and when it last ticked.
     let mut stall = wheel_core::stall::Stall::default();
     let mut stall_at = Instant::now();
@@ -1106,7 +1107,35 @@ pub fn run(dir: &Path) {
             if let Some(b) = boat_out {
                 effects = wheel_core::boat::apply(effects, &b, &s);
             }
+            let (effects, event) = safety.apply(
+                effects,
+                &wheel_core::safety::SafetyIn {
+                    now_ms,
+                    helm: at_helm && user_input.is_some(),
+                    wheel_deg: user_input.map(|i| shaping::wheel_deg(&i, &s)),
+                    servo: matches!(mode, drive::FollowMode::Servo { .. } | drive::FollowMode::Hold),
+                    sliding: feel.and_then(|f| f.state.alpha_r_deg).is_some_and(|a| a.abs() >= 8.0),
+                },
+                &s,
+            );
+            if let Some(ev) = event {
+                log::line(drive::safety_line(ev, false));
+            }
             wheel.apply(&effects);
+        } else {
+            // The fake wheel: nothing applied; what the safety pass would do is logged.
+            let (_, event) = safety.apply(
+                wheel_core::types::Effects::default(),
+                &wheel_core::safety::SafetyIn {
+                    now_ms: started.elapsed().as_millis() as u64,
+                    helm: at_helm && user_input.is_some(),
+                    ..Default::default()
+                },
+                &s,
+            );
+            if let Some(ev) = event {
+                log::line(drive::safety_line(ev, true));
+            }
         }
 
         game::drain_log(|l| log::line(l));

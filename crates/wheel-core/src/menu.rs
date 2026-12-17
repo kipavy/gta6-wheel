@@ -114,7 +114,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 23] = [
+pub const ITEMS: [Item; 25] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -149,6 +149,20 @@ pub const ITEMS: [Item; 23] = [
         kind: Kind::Toggle,
         label: ("Poids selon la masse", "Weight by mass"),
         hint: ("Volant plus lourd dans les véhicules lourds", "A heavier wheel in heavier vehicles"),
+    },
+    Item {
+        key: "ffb_fade_in",
+        group: Group::Ffb,
+        kind: Kind::Toggle,
+        label: ("Montée en douceur", "Soft start"),
+        hint: ("Les forces montent en une seconde quand on prend le volant", "The forces come in over a second when you take the wheel"),
+    },
+    Item {
+        key: "ffb_guard",
+        group: Group::Ffb,
+        kind: Kind::Toggle,
+        label: ("Anti-emballement", "Runaway guard"),
+        hint: ("Coupe 2 s une force qui fait filer le volant", "Cuts for 2 s a force that spins the wheel away"),
     },
     Item {
         key: "impacts",
@@ -317,6 +331,8 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "spring" => Num(s.spring as f32),
         "damper" => Num(s.damper as f32),
         "rumble" => Num(s.rumble as f32),
+        "ffb_fade_in" => Bool(s.ffb_fade_in),
+        "ffb_guard" => Bool(s.ffb_guard),
         "weight_by_mass" => Bool(s.weight_by_mass),
         "impacts" => Bool(s.impacts),
         "impact_strength" => Num(s.impact_strength),
@@ -476,6 +492,34 @@ pub fn rows(s: &Settings, lang: Lang, direct_installed: bool) -> Vec<Row> {
             }
         })
         .collect()
+}
+
+/// The rows (start..end) drawn when they do not all fit in `budget` pixels: as many as fit around `selected`, each
+/// group among them costing `group_h` for its title and each row `row_h`.
+pub fn visible_rows(groups: &[Group], selected: usize, budget: i32, group_h: i32, row_h: i32) -> (usize, usize) {
+    let cost = |a: usize, b: usize| {
+        let part = groups.get(a..b).unwrap_or_default();
+        let titles = usize::from(!part.is_empty()) + part.windows(2).filter(|p| p.first() != p.last()).count();
+        titles as i32 * group_h + part.len() as i32 * row_h
+    };
+    let n = groups.len();
+    if n == 0 || cost(0, n) <= budget {
+        return (0, n);
+    }
+    let mut a = selected.min(n - 1);
+    let mut b = a + 1;
+    loop {
+        let before = (a, b);
+        if b < n && cost(a, b + 1) <= budget {
+            b += 1;
+        }
+        if a > 0 && cost(a - 1, b) <= budget {
+            a -= 1;
+        }
+        if (a, b) == before {
+            return (a, b);
+        }
+    }
 }
 
 /// The name printed on a keyboard key (`menu_key`'s virtual-key code; the names `parse_key` accepts), in `lang`.
@@ -916,6 +960,8 @@ mod tests {
                 "damper",
                 "rumble",
                 "weight_by_mass",
+                "ffb_fade_in",
+                "ffb_guard",
                 "impacts",
                 "impact_strength",
                 "passenger_impacts",
@@ -1113,6 +1159,21 @@ mod tests {
             let vk = settings::parse_key(name).unwrap();
             assert_eq!((key_name(vk, Lang::Fr), key_name(vk, Lang::En)), (fr.to_owned(), en.to_owned()), "{name}");
         }
+    }
+
+    #[test]
+    fn a_long_menu_shows_the_rows_around_the_selection() {
+        let groups: Vec<Group> = ITEMS.iter().map(|i| i.group).collect();
+        let n = groups.len();
+        assert_eq!(visible_rows(&groups, 5, 100_000, 30, 34), (0, n), "all fit");
+        for sel in 0..n {
+            let (a, b) = visible_rows(&groups, sel, 600, 30, 34);
+            assert!(a <= sel && sel < b && b <= n, "{sel}: {a}..{b}");
+            assert!((b - a) * 34 <= 600 && b - a >= 8, "{sel}: {a}..{b}");
+        }
+        assert_eq!(visible_rows(&groups, 0, 600, 30, 34).0, 0);
+        assert_eq!(visible_rows(&groups, n - 1, 600, 30, 34).1, n);
+        assert_eq!(visible_rows(&groups, 3, 10, 30, 34), (3, 4), "no room at all: the selected row");
     }
 
     #[test]
