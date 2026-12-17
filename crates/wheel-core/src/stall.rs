@@ -42,6 +42,8 @@ pub struct StallIn {
     pub brake: f32,
     /// The car's own speed (km/h, either sign); None: not known, nothing stalls.
     pub speed_kmh: Option<f32>,
+    /// The clutch was let out slowly in 1st or reverse: the idle carries the car, no gas is needed.
+    pub creeping: bool,
     pub dt_s: f32,
 }
 
@@ -105,7 +107,7 @@ impl Stall {
             return None;
         };
         let braking = i.brake > BRAKING;
-        let enough_gas = gas_to_pull_away(i.gear).is_some_and(|g| i.gas >= g);
+        let enough_gas = i.creeping || gas_to_pull_away(i.gear).is_some_and(|g| i.gas >= g);
         if !self.armed || speed.abs() >= stall_below_kmh(i.gear) || (enough_gas && !braking) {
             self.lug_s = 0.0;
             return None;
@@ -127,7 +129,7 @@ mod tests {
     use super::*;
 
     fn tick(gear: i32, clutch_in: bool, gas: f32, brake: f32, kmh: f32) -> StallIn {
-        StallIn { gear, clutch_in, gas, brake, speed_kmh: Some(kmh), dt_s: 0.01 }
+        StallIn { gear, clutch_in, gas, brake, speed_kmh: Some(kmh), creeping: false, dt_s: 0.01 }
     }
 
     fn run(s: &mut Stall, i: StallIn, secs: f32) -> Vec<StallEvent> {
@@ -205,6 +207,13 @@ mod tests {
         run(&mut s, tick(1, false, 0.0, 0.0, 0.0), 1.0);
         assert!(s.stalled());
         assert_eq!(s.lugging(), 0.0);
+    }
+
+    #[test]
+    fn creeping_needs_no_gas_but_the_brake_still_stalls() {
+        let mut s = armed();
+        assert!(run(&mut s, StallIn { creeping: true, ..tick(1, false, 0.0, 0.0, 0.0) }, 3.0).is_empty());
+        assert_eq!(run(&mut s, StallIn { creeping: true, ..tick(1, false, 0.0, 0.8, 0.0) }, 0.3), [StallEvent::Stalled]);
     }
 
     #[test]

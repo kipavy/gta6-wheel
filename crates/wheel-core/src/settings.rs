@@ -102,6 +102,10 @@ pub struct Settings {
     pub require_clutch: bool,
     /// H-pattern: letting the clutch out without enough throttle, or braking to a stop in gear, stalls the engine.
     pub stall: bool,
+    /// Manual modes: the car rolls freely in neutral or with the clutch in (the game brakes it otherwise).
+    pub freewheel: bool,
+    /// H-pattern: 1st and reverse creep at idle when the clutch is let out slowly.
+    pub creep: bool,
     /// Picking up a gamepad pauses the wheel; touching the wheel takes over again.
     pub pad_takeover: bool,
     /// Driving assists (cruise, limiter and launch on but inert until a button is bound; the rest off), and the wheel buttons of those that need one (0 = none).
@@ -258,6 +262,8 @@ fn builtin() -> Settings {
         default_mode: GearMode::HPattern,
         require_clutch: false,
         stall: true,
+        freewheel: true,
+        creep: true,
         pad_takeover: true,
         cruise_control: true,
         cruise_button: 0,
@@ -513,6 +519,8 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "default_mode" => s.default_mode = parse_mode(v)?,
         "require_clutch" => s.require_clutch = parse_bool(v)?,
         "stall" => s.stall = parse_bool(v)?,
+        "freewheel" => s.freewheel = parse_bool(v)?,
+        "creep" => s.creep = parse_bool(v)?,
         "cruise_control" => s.cruise_control = parse_bool(v)?,
         "cruise_button" => s.cruise_button = parse_u8(v)?,
         "speed_limiter" => s.speed_limiter = parse_bool(v)?,
@@ -697,6 +705,11 @@ require_clutch = 0
 # stall = 1 (H-pattern only): the engine stalls if you let the clutch out without enough throttle or brake to a
 # stop in gear. To restart: clutch in (or neutral) and a touch of throttle.
 stall = 1
+# freewheel = 1 (manual modes): in neutral or with the clutch in, the car rolls freely, down a slope too.
+freewheel = 1
+# creep = 1 (H-pattern only): let the clutch out slowly in 1st or reverse and the car creeps at idle; let it out
+# at once and the engine stalls.
+creep = 1
 # clutch_bite = 1: the clutch slips progressively around the bite point (manual modes) instead of switching at
 # clutch_threshold. clutch_bite_point 10..90 is the middle of the slip zone and clutch_bite_width 5..80 its width, both
 # in % of the pedal's travel (0 = pedal up).

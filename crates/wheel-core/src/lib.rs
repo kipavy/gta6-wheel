@@ -17,6 +17,7 @@ pub mod road;
 pub mod settings;
 pub mod shaping;
 pub mod shifter;
+pub mod creep;
 pub mod stall;
 pub mod boat;
 pub mod preset;
