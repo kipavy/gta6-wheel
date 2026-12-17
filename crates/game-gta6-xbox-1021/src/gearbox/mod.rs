@@ -458,6 +458,7 @@ pub fn player_car() -> Option<CarState> {
         jolt: None,
         tyres: None,
         road: None,
+        road_channel: false,
     })
 }
 
