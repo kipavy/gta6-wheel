@@ -3,6 +3,7 @@
 pub mod bind;
 pub mod devices;
 pub mod dinput;
+pub mod takeover;
 pub mod ffb;
 pub mod impact;
 pub mod log;

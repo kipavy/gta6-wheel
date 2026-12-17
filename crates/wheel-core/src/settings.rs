@@ -100,6 +100,8 @@ pub struct Settings {
     pub require_clutch: bool,
     /// H-pattern: letting the clutch out without enough throttle, or braking to a stop in gear, stalls the engine.
     pub stall: bool,
+    /// Picking up a gamepad pauses the wheel; touching the wheel takes over again.
+    pub pad_takeover: bool,
     /// Wheel button -> XInput bit.
     pub buttons: Vec<(u8, u16)>,
     pub ffb: bool,
@@ -230,6 +232,7 @@ fn builtin() -> Settings {
         default_mode: GearMode::HPattern,
         require_clutch: false,
         stall: true,
+        pad_takeover: true,
         buttons: Vec::new(),
         ffb: true,
         spring: 30,
@@ -468,6 +471,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "require_clutch" => s.require_clutch = parse_bool(v)?,
         "stall" => s.stall = parse_bool(v)?,
         "buttons" => s.buttons = parse_buttons(v)?,
+        "pad_takeover" => s.pad_takeover = parse_bool(v)?,
         "ffb" => s.ffb = parse_bool(v)?,
         "spring" => s.spring = parse_pct(v)?,
         "spring_speed" => s.spring_speed = parse_pct(v)?,
@@ -644,6 +648,10 @@ buttons =
 # xinput = as phase 1: VODKA forced onto XInput (pads only SDL3 sees, e.g. Switch Pro, are then not seen).
 # (keep_sdl, from phase 1, is deprecated: keep_sdl = 1 means input_path = auto.)
 input_path = auto
+# 1 = picking up a gamepad (a trigger or the left stick) pauses the wheel: no steering, pedals or forces from it until
+# you turn the wheel, press a pedal or a wheel button. 0 = the wheel keeps the car. A PlayStation pad read by VODKA
+# itself is not seen by the mod and never pauses the wheel.
+pad_takeover = 1
 
 [ffb]
 ffb = 1
@@ -981,6 +989,14 @@ mod tests {
         let (s, w) = Settings::parse("handbrake = W\nhandbrake_threshold = 0\nhandbrake_button = x");
         assert_eq!(w.len(), 3, "{w:?}");
         assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn pad_takeover_is_on_by_default_and_parses() {
+        assert!(Settings::default().pad_takeover);
+        let (s, w) = Settings::parse("pad_takeover = 0");
+        assert!(!s.pad_takeover && w.is_empty(), "{w:?}");
+        assert!(Settings::DEFAULT_INI.contains("\npad_takeover = 1\n"), "documented in the default ini");
     }
 
     #[test]

@@ -13,7 +13,7 @@ use wheel_core::shaping;
 use wheel_core::shifter::Shifter;
 use wheel_core::types::{GearCommand, GearMode, PadOut, ShifterOut};
 use wheel_core::impact::Jolt;
-use wheel_core::{ffb, log};
+use wheel_core::{ffb, log, takeover};
 use windows_sys::Win32::Foundation::HWND;
 
 use crate::autotest::{self, AfterPilot, Pilot, Watch};
@@ -360,6 +360,8 @@ pub fn run(dir: &Path) {
     let mut scanner = Scanner::new();
     let mut handbrake_pulled = false;
     let mut fake = FakeWheel::new();
+    // A gamepad picked up while driving pauses the wheel (`pad_takeover = 1`).
+    let mut pad_takeover = takeover::Takeover::default();
     let mut win = GameWindow::new();
     let mut was_focused = false;
     let mut was_in_car = false;
@@ -514,7 +516,10 @@ pub fn run(dir: &Path) {
         }
         // Driving (`seat.wheel()`), riding as a passenger (input idle, only the impact jolts felt:
         // `passenger_impacts = 1`), or idle.
-        let state = drive::seat_state(seat, &s);
+        let seated = drive::seat_state(seat, &s);
+        // While a gamepad has the car, everything below runs as if nobody sat at the wheel.
+        let paused = pad_takeover.paused();
+        let state = if paused { drive::SeatState::Idle } else { seated };
         let in_car = state == drive::SeatState::Driving;
         // A boat takes the wheel's steering and pedals (stock: throttle RT, brake / astern LT), nothing of the car's.
         let in_boat = state == drive::SeatState::Boat;
@@ -561,6 +566,37 @@ pub fn run(dir: &Path) {
         if raw.is_some() != had_input {
             had_input = raw.is_some();
             log::line(if had_input { "wheel input: on" } else { "wheel input: off (no wheel or not focused)" });
+        }
+        let takeover_on = user.pad_takeover && !user.fake_wheel && !pilot.active();
+        let helm = matches!(seated, drive::SeatState::Driving | drive::SeatState::Boat);
+        let pads = if takeover_on && helm {
+            let mut p = takeover::PadDrive::default();
+            if sdl_on {
+                p = sdl_hook::real_drive(p);
+            }
+            if hooked {
+                p = xinput_hook::real_drive(p);
+            }
+            p
+        } else {
+            takeover::PadDrive::default()
+        };
+        let wheel_in = raw.as_ref().map(|r| devices::input(r, &extra, &s));
+        match pad_takeover.update(&takeover::Tick {
+            now_ms: started.elapsed().as_millis() as u64,
+            enabled: takeover_on,
+            seated: helm,
+            listening: focused && !menu.is_open(),
+            autodrive: was_autodrive,
+            pads,
+            wheel: wheel_in.as_ref(),
+            wheel_range_deg: s.wheel_range_deg,
+        }) {
+            Some(takeover::Change::ToPad) => {
+                log::line("takeover: gamepad picked up: the wheel is paused until it, a pedal or a wheel button is touched");
+            }
+            Some(takeover::Change::ToWheel) => log::line("takeover: the wheel drives again"),
+            None => {}
         }
         // The input source actually read this tick (the real wheel; in fake-wheel mode the pad on the slot in use).
         let source_read = drive::source_read(user.fake_wheel, raw.is_some(), fake.pad_read());
@@ -634,7 +670,7 @@ pub fn run(dir: &Path) {
         if menu.take_mark() {
             game::research_mark();
         }
-        let user_input = raw.map(|r| {
+        let user_input = raw.filter(|_| !paused).map(|r| {
             let mut i = devices::input(&r, &extra, &s);
             mask.input(&mut i);
             if binding {
@@ -869,6 +905,11 @@ pub fn run(dir: &Path) {
             }
             None => {
                 handbrake_held = pedals::HoldState::default();
+                if paused {
+                    // A stalled engine is not left stalled for the gamepad.
+                    stall.reset();
+                    game::set_stalled(user.stall, false);
+                }
                 game::set_driver(0.0, 0.0, GearCommand::Automatic, false, None);
                 PadOut::default()
             }
@@ -1166,6 +1207,9 @@ pub fn run(dir: &Path) {
             }
             let servo = matches!(mode, drive::FollowMode::Servo { .. } | drive::FollowMode::Hold);
             effects = feel_out.apply(effects, jolt_now.is_some() && s.impacts, &s);
+            if paused {
+                effects = wheel_core::types::Effects::default();
+            }
             let (effects, event) = safety.apply(
                 effects,
                 &wheel_core::safety::SafetyIn {

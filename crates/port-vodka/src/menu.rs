@@ -149,6 +149,10 @@ impl MenuRt {
         self.menu.bound();
     }
 
+    pub fn is_open(&self) -> bool {
+        self.menu.is_open()
+    }
+
     /// Whether a step marker fired since the last call (`research = 1` only).
     pub fn take_mark(&mut self) -> bool {
         std::mem::take(&mut self.marked)

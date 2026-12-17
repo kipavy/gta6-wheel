@@ -120,7 +120,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 34] = [
+pub const ITEMS: [Item; 35] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -330,6 +330,16 @@ pub const ITEMS: [Item; 34] = [
         hint: ("Rotation totale, de butée à butée", "Full rotation, lock to lock"),
     },
     Item {
+        key: "pad_takeover",
+        group: Group::Steering,
+        kind: Kind::Toggle,
+        label: ("Relais manette", "Gamepad takeover"),
+        hint: (
+            "Prendre une manette met le volant en pause ; toucher le volant le reprend",
+            "Picking up a gamepad pauses the wheel; touching the wheel takes over again",
+        ),
+    },
+    Item {
         key: "autodrive",
         group: Group::Autodrive,
         kind: Kind::Toggle,
@@ -425,6 +435,7 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "steer_direct" => Bool(s.steer_direct),
         "steer_ratio" => Num(s.steer_ratio),
         "wheel_range_deg" => Num(s.wheel_range_deg),
+        "pad_takeover" => Bool(s.pad_takeover),
         "autodrive" => Bool(s.autodrive),
         "autodrive_follow" => Bool(s.autodrive_follow),
         "autodrive_follow_strength" => Num(s.autodrive_follow_strength),
@@ -1158,6 +1169,7 @@ mod tests {
                 "steer_direct",
                 "steer_ratio",
                 "wheel_range_deg",
+                "pad_takeover",
                 "autodrive",
                 "autodrive_follow",
                 "autodrive_follow_strength",
