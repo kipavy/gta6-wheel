@@ -80,6 +80,8 @@ pub struct Settings {
     pub axis_gas: AxisMap,
     pub axis_brake: AxisMap,
     pub axis_clutch: AxisMap,
+    /// The opened wheel's built-in pedal axes may be written in, once, over untouched defaults ([`crate::profiles`]).
+    pub wheel_profile: bool,
     /// The device the pedals, the H-shifter's positions and the handbrake are read from; empty = the wheel.
     pub pedals_device: String,
     pub shifter_device: String,
@@ -240,6 +242,7 @@ fn builtin() -> Settings {
         axis_gas: am(Axis::Y),
         axis_brake: am(Axis::Rz),
         axis_clutch: am(Axis::Slider0),
+        wheel_profile: true,
         pedals_device: String::new(),
         shifter_device: String::new(),
         handbrake_device: String::new(),
@@ -494,6 +497,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "gas" => s.axis_gas = parse_axis(v)?,
         "brake" => s.axis_brake = parse_axis(v)?,
         "clutch" => s.axis_clutch = parse_axis(v)?,
+        "wheel_profile" => s.wheel_profile = parse_bool(v)?,
         "pedals_device" => s.pedals_device = v.to_string(),
         "shifter_device" => s.shifter_device = v.to_string(),
         "handbrake_device" => s.handbrake_device = v.to_string(),
@@ -658,6 +662,9 @@ steer = X
 gas = Y
 brake = Rz
 clutch = Slider0
+# 1: a wheel the mod knows (Logitech G920) gets its own gas, brake and clutch axes written above the first time it is
+# found, only while steer, gas, brake and clutch are still the defaults; this line then turns to 0. 0 = never.
+wheel_profile = 1
 # 0..0.3
 pedal_deadzone = 0.03
 # 0.1..0.95

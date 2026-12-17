@@ -569,6 +569,22 @@ pub fn run(dir: &Path) {
         } else {
             wheel.poll(&user, hwnd.map(DiHwnd), focused)
         };
+        // A wheel with built-in pedal axes, found with the axes still untouched: applied now and written to the ini.
+        if raw.is_some() && user.wheel_profile {
+            if let Some(p) = wheel.vidpid().and_then(|id| wheel_core::profiles::pending(id, &user)) {
+                let how = match wheel_core::settings::write_keys(&dir.join("gta6_wheel.ini"), &p.edits()) {
+                    Ok(()) => "written to the ini".to_owned(),
+                    Err(e) => format!("for this session only, cannot write the ini: {e}"),
+                };
+                log::line(format!(
+                    "wheel profile: {} ({:04x}:{:04x}): gas = {}, brake = {}, clutch = {} ({how})",
+                    p.name, p.vidpid.0, p.vidpid.1, p.gas, p.brake, p.clutch
+                ));
+                p.apply(&mut user);
+                s = active(&user);
+                menu.reloaded(&user);
+            }
+        }
         let extra = if user.fake_wheel {
             devices::Extra::default()
         } else {

@@ -726,6 +726,11 @@ mod win {
             self.open.as_ref().filter(|o| !o.probe_only).map(|o| o.guid)
         }
 
+        /// The opened wheel's USB vendor and product ids.
+        pub fn vidpid(&self) -> Option<(u16, u16)> {
+            self.listed().map(|d| d.vidpid)
+        }
+
         /// The opened wheel as discovery listed it.
         fn listed(&self) -> Option<Dev> {
             let o = self.open.as_ref().filter(|o| !o.probe_only)?;

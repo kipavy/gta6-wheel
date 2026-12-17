@@ -95,6 +95,7 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `handbrake` | None | Axe d'un frein à main analogique (mêmes noms que `steer`, `-` inverse) ; `None` = pas d'axe. Tiré au-delà de `handbrake_threshold`, il serre le frein à main du jeu (tout ou rien) |
 | `handbrake_threshold` | 0.5 | 0.1 à 0.95 : course à partir de laquelle le frein à main est serré |
 | `handbrake_button` | 0 | Bouton d'un frein à main numérique sur `handbrake_device` (0 = aucun) |
+| `wheel_profile` | 1 | 1 : un volant connu (Logitech G920) reçoit ses axes `gas`, `brake` et `clutch` (`Y-`, `Rz-`, `Slider0-`), écrits dans le `.ini` la première fois qu'il est trouvé, seulement si `steer`, `gas`, `brake` et `clutch` sont encore ceux par défaut et `pedals_device` vide ; la clé passe ensuite à 0. 0 = jamais. Après un changement de volant, réassigner les pédales |
 | `pedal_deadzone` | 0.03 | 0 à 0.3 : zone morte au repos des pédales (bruit des capteurs à effet Hall) |
 | `clutch_threshold` | 0.6 | 0.1 à 0.95 : enfoncement de l'embrayage à partir duquel le moteur est libéré |
 | `shifter` | 0,0,0,0,0,0,0 | Boutons du volant pour R,1,2,3,4,5,6 (0 = aucun) |
@@ -288,6 +289,7 @@ To start, only touch `probe`; everything else has defaults.
 | `handbrake` | None | Axis of an analog handbrake (same names as `steer`, `-` inverts); `None` = no axis. Pulled past `handbrake_threshold` it applies the game's handbrake (on/off) |
 | `handbrake_threshold` | 0.5 | 0.1 to 0.95: how far the lever must be pulled |
 | `handbrake_button` | 0 | Button of a digital handbrake on `handbrake_device` (0 = none) |
+| `wheel_profile` | 1 | 1: a known wheel (Logitech G920) gets its own `gas`, `brake` and `clutch` axes (`Y-`, `Rz-`, `Slider0-`), written to the `.ini` the first time it is found, only while `steer`, `gas`, `brake` and `clutch` are still the defaults and `pedals_device` is empty; the key then turns to 0. 0 = never. After changing wheels, assign the pedals again |
 | `pedal_deadzone` | 0.03 | 0 to 0.3: resting dead zone of the pedals (Hall-sensor noise) |
 | `clutch_threshold` | 0.6 | 0.1 to 0.95: how far the clutch must be pressed to free the engine |
 | `shifter` | 0,0,0,0,0,0,0 | Wheel buttons for R,1,2,3,4,5,6 (0 = none) |
