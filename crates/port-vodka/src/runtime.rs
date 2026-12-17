@@ -434,6 +434,7 @@ pub fn run(dir: &Path) {
     let mut stall_at = Instant::now();
     let mut creep = wheel_core::creep::Creep::default();
     let mut creep_at = Instant::now();
+    let mut top_speed = wheel_core::creep::TopSpeed::default();
     // The driving assists, when they last ticked, and the drift counter-steer they asked for last tick.
     let mut assists = wheel_core::assists::Assists::default();
     let mut assists_at = Instant::now();
@@ -513,6 +514,8 @@ pub fn run(dir: &Path) {
             tyre_ramp.reset();
             road_feel.reset();
             stall.reset();
+            creep.reset();
+            top_speed = wheel_core::creep::TopSpeed::default();
             for l in assists.reset("seat changed") {
                 log::line(l);
             }
@@ -926,6 +929,14 @@ pub fn run(dir: &Path) {
                 // The idle creep, from the driver's pedals, added to the throttle the game gets.
                 let creep_dt = creep_at.elapsed().as_secs_f32();
                 creep_at = Instant::now();
+                let own_idle = car.and_then(|c| {
+                    if let (Some(m), GearCommand::Hold(g)) = (matrix, command) {
+                        if g == c.gear && g != 0 && !out.clutch_disengaged && input.clutch < 0.15 {
+                            top_speed.learn(m.0, c.speed_fraction, c.idle_fraction);
+                        }
+                    }
+                    top_speed.idle_kmh(c.idle_fraction)
+                });
                 match command {
                     GearCommand::Hold(gear)
                         if user.creep
@@ -941,6 +952,7 @@ pub fn run(dir: &Path) {
                             clutch: input.clutch,
                             brake: input.brake,
                             speed_kmh: matrix.map_or(0.0, |m| m.0),
+                            idle_kmh: own_idle,
                             dt_s: creep_dt,
                         });
                     }
