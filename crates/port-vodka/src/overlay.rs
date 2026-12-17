@@ -456,6 +456,10 @@ impl Painter {
 
     /// Text width in pixels.
     fn measure(&mut self, s: &str, font: HFONT) -> i32 {
+        // An empty string's buffer is a dangling pointer (0x2), which DrawTextW reads.
+        if s.is_empty() {
+            return 0;
+        }
         let Some(sc) = self.scratch.as_mut() else { return 0 };
         let mut buf: Vec<u16> = s.encode_utf16().collect();
         let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -471,7 +475,8 @@ impl Painter {
     fn text(&mut self, s: &str, font: HFONT, rgb: u32, (x, y, w, h): (i32, i32, i32, i32)) {
         let (Some(sc), Some(main)) = (self.scratch.as_mut(), self.surface.as_mut()) else { return };
         let (w, h) = (w.min(sc.w), h.min(sc.h));
-        if w <= 0 || h <= 0 {
+        // An empty string's buffer is a dangling pointer (0x2), which DrawTextW reads.
+        if w <= 0 || h <= 0 || s.is_empty() {
             return;
         }
         let sw = sc.w;

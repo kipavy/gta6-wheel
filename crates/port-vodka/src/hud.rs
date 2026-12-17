@@ -294,6 +294,10 @@ impl Painter {
         // SAFETY: flush GDI's pending drawing before touching the pixels.
         unsafe { GdiFlush() };
         sc.pixels().fill(0);
+        // An empty string's buffer is a dangling pointer (0x2), which DrawTextW reads.
+        if s.is_empty() {
+            return;
+        }
         let mut buf: Vec<u16> = s.encode_utf16().collect();
         let mut rc = RECT { left: 0, top: 0, right: w, bottom: h };
         // SAFETY: our DC, font and buffers, valid for the calls.

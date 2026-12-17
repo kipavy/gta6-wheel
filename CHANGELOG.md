@@ -5,6 +5,14 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+## v0.8.1 — 2026-12-17
+
+**Français**
+- Corrige un crash du jeu à l'ouverture du menu en jeu (0.8.0).
+
+**English**
+- Fixes a game crash when opening the in-game menu (0.8.0).
+
 ## v0.8.0 — 2026-12-17
 
 **Français**
