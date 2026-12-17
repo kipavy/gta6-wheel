@@ -834,7 +834,7 @@ hud_mph = 0
 [leds]
 # shift_leds = 1: the rev LEDs on the wheel follow the engine and flash when it is time to shift. Logitech G27, G29,
 # G923 (PC / PlayStation model) and MOZA R3, R5, R9, R12, R16, R21 (close MOZA Pit House while playing: it holds the
-# serial port the LEDs use). Other devices are never written to. Not tested on hardware yet.
+# serial port the LEDs use). Other devices are never written to.
 shift_leds = 0
 
 [debug]
