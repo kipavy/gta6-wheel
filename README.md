@@ -46,7 +46,15 @@ Build, layout and the in-game test pilot: [docs/development.md](docs/development
 - [Wheel Bridge](https://github.com/maruyamajin/wheel-bridge) by maruyamajin (GPL-3.0): inspiration for several features (safety, effects, presets, HUD) and the MOZA shift-light protocol.
 - [WheelFFB](https://github.com/gorys4121/Larp-FFB-mod) by gorys4121: inspiration for several features (ABS pulse, driving assists, clutch bite point, HUD).
 
-GPL-3.0-or-later. Enjoying the mod? [A coffee helps](https://ko-fi.com/kipavy).
+## Support
+
+Enjoying the mod? A coffee helps keep it going:
+
+<a href="https://ko-fi.com/kipavy"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support on Ko-fi"></a>
+
+## License
+
+GPL-3.0-or-later.
 
 ---
 
