@@ -25,7 +25,7 @@ fn raw_value(raw: &RawWheel, m: AxisMap) -> Option<i32> {
     axis_index(m.axis).and_then(|i| raw.axes.get(i).copied())
 }
 
-fn pedal(raw: &RawWheel, m: AxisMap, deadzone: f32) -> f32 {
+pub(crate) fn pedal(raw: &RawWheel, m: AxisMap, deadzone: f32) -> f32 {
     let Some(v) = raw_value(raw, m) else { return 0.0 };
     let mut p = (v as f32 / 65535.0).clamp(0.0, 1.0);
     if m.invert {

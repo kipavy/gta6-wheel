@@ -5,10 +5,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use game_gta6_xbox_1021 as game;
-use wheel_core::dinput::{Wheel, HWND as DiHwnd};
+use wheel_core::devices;
+use wheel_core::dinput::{Aux, Wheel, HWND as DiHwnd};
 use wheel_core::pedals::{self, MatrixTrust};
 use wheel_core::settings::{InputPath, Settings, Watcher};
-use wheel_core::shaping::{self, to_input};
+use wheel_core::shaping;
 use wheel_core::shifter::Shifter;
 use wheel_core::types::{GearCommand, GearMode, PadOut, ShifterOut};
 use wheel_core::impact::Jolt;
@@ -353,6 +354,9 @@ pub fn run(dir: &Path) {
     let mut s = active(&user);
     let mut shifter = Shifter::new(s.default_mode);
     let mut wheel = Wheel::new();
+    // Pedals, shifter and handbrake on devices of their own (nothing without the device settings).
+    let mut aux = Aux::new();
+    let mut handbrake_pulled = false;
     let mut fake = FakeWheel::new();
     let mut win = GameWindow::new();
     let mut was_focused = false;
@@ -544,6 +548,12 @@ pub fn run(dir: &Path) {
         } else {
             wheel.poll(&user, hwnd.map(DiHwnd), focused)
         };
+        let extra = if user.fake_wheel {
+            devices::Extra::default()
+        } else {
+            aux.poll(&user, hwnd.map(DiHwnd), focused, &wheel, raw.as_ref())
+        };
+        handbrake_pulled = raw.as_ref().is_some_and(|r| devices::handbrake(r, &extra, &s, handbrake_pulled));
         if raw.is_some() != had_input {
             had_input = raw.is_some();
             log::line(if had_input { "wheel input: on" } else { "wheel input: off (no wheel or not focused)" });
@@ -620,7 +630,7 @@ pub fn run(dir: &Path) {
             game::research_mark();
         }
         let user_input = raw.map(|r| {
-            let mut i = to_input(&r, &s);
+            let mut i = devices::input(&r, &extra, &s);
             mask.input(&mut i);
             i
         });
@@ -703,7 +713,7 @@ pub fn run(dir: &Path) {
         let mut restarted = false;
         let pad = match user_input {
             Some(user_in) => {
-                let mut out = shifter.update(&user_in, &s);
+                let mut out = shifter.update_with(&user_in, devices::lever_buttons(&extra, &s), &s);
                 if out.mode_changed {
                     log::line(format!("gear mode: {:?}", out.mode));
                 }
@@ -856,6 +866,8 @@ pub fn run(dir: &Path) {
         };
         // The menu's navigation buttons, hidden from the virtual pad and every real pad while it is open.
         let pad = PadOut { buttons: mask.pad_buttons(pad.buttons), ..pad };
+        // The player's own handbrake lever, after the menu's mask (its A is not a menu press).
+        let pad = drive::with_handbrake(pad, handbrake_pulled && in_car && user_input.is_some() && !pilot.active());
         if hooked {
             xinput_hook::set_menu_mask(mask.pad);
         }

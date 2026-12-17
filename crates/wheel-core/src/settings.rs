@@ -80,6 +80,15 @@ pub struct Settings {
     pub axis_gas: AxisMap,
     pub axis_brake: AxisMap,
     pub axis_clutch: AxisMap,
+    /// The device the pedals, the H-shifter's positions and the handbrake are read from; empty = the wheel.
+    pub pedals_device: String,
+    pub shifter_device: String,
+    pub handbrake_device: String,
+    /// The handbrake lever's axis (None = no axis) and the travel from which it is pulled.
+    pub axis_handbrake: AxisMap,
+    pub handbrake_threshold: f32,
+    /// The handbrake's button on `handbrake_device` (0 = none).
+    pub handbrake_button: u8,
     pub pedal_deadzone: f32,
     pub clutch_threshold: f32,
     /// Buttons for R,1..6; 0 = none.
@@ -206,6 +215,12 @@ fn builtin() -> Settings {
         axis_gas: am(Axis::Y),
         axis_brake: am(Axis::Rz),
         axis_clutch: am(Axis::Slider0),
+        pedals_device: String::new(),
+        shifter_device: String::new(),
+        handbrake_device: String::new(),
+        axis_handbrake: am(Axis::None),
+        handbrake_threshold: 0.5,
+        handbrake_button: 0,
         pedal_deadzone: 0.03,
         clutch_threshold: 0.6,
         shifter: [0; 7],
@@ -437,6 +452,12 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "gas" => s.axis_gas = parse_axis(v)?,
         "brake" => s.axis_brake = parse_axis(v)?,
         "clutch" => s.axis_clutch = parse_axis(v)?,
+        "pedals_device" => s.pedals_device = v.to_string(),
+        "shifter_device" => s.shifter_device = v.to_string(),
+        "handbrake_device" => s.handbrake_device = v.to_string(),
+        "handbrake" => s.axis_handbrake = parse_axis(v)?,
+        "handbrake_threshold" => s.handbrake_threshold = parse_f32(v, 0.1, 0.95)?,
+        "handbrake_button" => s.handbrake_button = parse_u8(v)?,
         "pedal_deadzone" => s.pedal_deadzone = parse_f32(v, 0.0, 0.3)?,
         "clutch_threshold" => s.clutch_threshold = parse_f32(v, 0.1, 0.95)?,
         "shifter" => s.shifter = parse_shifter(v)?,
@@ -582,6 +603,20 @@ clutch = Slider0
 pedal_deadzone = 0.03
 # 0.1..0.95
 clutch_threshold = 0.6
+
+[devices]
+# Pedals, an H-shifter or a handbrake plugged in on their own USB port: the device's name (part of it is enough) or
+# VID_xxxx&PID_xxxx; empty = the wheel itself. probe = 1 lists the connected devices in gta6_wheel.log.
+# pedals_device: gas, brake and clutch above are read from it. shifter_device: the shifter buttons below are read from
+# it (paddles and every other button stay on the wheel).
+pedals_device =
+shifter_device =
+handbrake_device =
+# The handbrake lever: its axis (same names as above, None = no axis) and how far it must be pulled (0.1..0.95), and/or
+# a button on handbrake_device (0 = none). Pulled = the game's handbrake (pad A).
+handbrake = None
+handbrake_threshold = 0.5
+handbrake_button = 0
 
 [gearbox]
 # Wheel buttons for R,1,2,3,4,5,6 (0 = none)
@@ -930,6 +965,22 @@ mod tests {
         assert_eq!(s.spring, 30);
         assert_eq!(s.axis_steer.axis, Axis::X);
         assert_eq!(w.len(), 4);
+    }
+
+    #[test]
+    fn device_keys_are_off_by_default_and_parse() {
+        let d = Settings::default();
+        assert!(d.pedals_device.is_empty() && d.shifter_device.is_empty() && d.handbrake_device.is_empty());
+        assert_eq!((d.axis_handbrake.axis, d.handbrake_threshold, d.handbrake_button), (Axis::None, 0.5, 0));
+        let (s, w) = Settings::parse(
+            "pedals_device = VID_30B7&PID_1001\nshifter_device = TH8A\nhandbrake_device = hand brake\nhandbrake = Rx-\nhandbrake_threshold = 0.3\nhandbrake_button = 2",
+        );
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!((s.pedals_device.as_str(), s.shifter_device.as_str(), s.handbrake_device.as_str()), ("VID_30B7&PID_1001", "TH8A", "hand brake"));
+        assert_eq!((s.axis_handbrake, s.handbrake_threshold, s.handbrake_button), (AxisMap { axis: Axis::Rx, invert: true }, 0.3, 2));
+        let (s, w) = Settings::parse("handbrake = W\nhandbrake_threshold = 0\nhandbrake_button = x");
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert_eq!(s, Settings::default());
     }
 
     #[test]

@@ -121,6 +121,12 @@ pub fn settings(user: &Settings) -> Settings {
     s.axis_gas = am(Axis::Y);
     s.axis_brake = am(Axis::Rz);
     s.axis_clutch = am(Axis::Slider0);
+    // The pad is every device at once.
+    s.pedals_device = String::new();
+    s.shifter_device = String::new();
+    s.handbrake_device = String::new();
+    s.axis_handbrake = am(Axis::None);
+    s.handbrake_button = 0;
     s.shifter = [
         BTN_REVERSE,
         BTN_GEAR0 + 1,

@@ -30,6 +30,16 @@ release notes (the release fails if the section is missing). French first, then 
 - Force-feedback safety: the forces come in over a second when you take the wheel (`ffb_fade_in`), and a guard cuts for
   2 s a force that spins the wheel away from the centre (`ffb_guard`). The in-game menu scrolls when it does not fit.
 
+**Français**
+- Périphériques séparés : pédalier, levier en H et frein à main peuvent être branchés chacun sur son propre port USB
+  (`pedals_device`, `shifter_device`, `handbrake_device`), avec un frein à main analogique (`handbrake`,
+  `handbrake_threshold`, `handbrake_button`). Rien ne change sans ces clés. Pas encore essayé avec du vrai matériel.
+
+**English**
+- Separate devices: pedals, an H-shifter and a handbrake can each be on their own USB port (`pedals_device`,
+  `shifter_device`, `handbrake_device`), with an analog handbrake (`handbrake`, `handbrake_threshold`,
+  `handbrake_button`). Nothing changes without these keys. Not tried on real hardware yet.
+
 ## v0.7.0 — 2026-12-17
 
 **Français**

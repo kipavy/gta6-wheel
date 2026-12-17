@@ -174,11 +174,12 @@ impl Probe {
 }
 
 #[cfg(windows)]
-pub use win::{Wheel, HWND};
+pub use win::{Aux, Wheel, HWND};
 
 #[cfg(windows)]
 mod win {
-    use super::{choose, Choice, Dev, Probe};
+    use super::{choose, pick, Choice, Dev, Probe};
+    use crate::devices::{pick_aux, Extra};
     use crate::ffb::{shake_period, Paced, DEFAULT_SHAKE_PERIOD_US};
     use crate::log;
     use crate::settings::{Axis, Settings};
@@ -719,6 +720,11 @@ mod win {
             }
         }
 
+        /// The opened wheel's instance (never an input-only probe device).
+        fn instance(&self) -> Option<GUID> {
+            self.open.as_ref().filter(|o| !o.probe_only).map(|o| o.guid)
+        }
+
         /// One tick: discovery while no device, else read it. `None` while there is no
         /// wheel, no window, or the game window is not focused (forces then released).
         pub fn poll(&mut self, s: &Settings, hwnd: Option<HWND>, focused: bool) -> Option<RawWheel> {
@@ -993,6 +999,194 @@ mod win {
             // SAFETY: our device; unacquiring is always allowed.
             let _ = unsafe { o.device.Unacquire() };
             o.acquired = false;
+        }
+    }
+
+    /// One device named by a role setting.
+    struct Slot {
+        wanted: String,
+        /// Opened shared, for input only. None: not connected, or it is the wheel (`is_wheel`).
+        open: Option<Open>,
+        is_wheel: bool,
+        raw: Option<RawWheel>,
+        /// "Not connected" was logged.
+        told: bool,
+    }
+
+    /// The pedals, shifter and handbrake devices that are not the wheel: opened shared, input only, and looked for
+    /// again every 3 s while one is missing. With no device setting it does nothing at all. Same thread as [`Wheel`].
+    #[derive(Default)]
+    pub struct Aux {
+        di: Option<IDirectInput8W>,
+        slots: Vec<Slot>,
+        next_scan: Option<Instant>,
+        /// The wheel the slots were resolved against.
+        wheel: Option<GUID>,
+    }
+
+    impl Aux {
+        pub fn new() -> Aux {
+            Aux::default()
+        }
+
+        /// One tick, after `wheel.poll` (`wheel_raw` is what it returned): the reads for each role.
+        pub fn poll(&mut self, s: &Settings, hwnd: Option<HWND>, focused: bool, wheel: &Wheel, wheel_raw: Option<&RawWheel>) -> Extra {
+            let roles = [&s.pedals_device, &s.shifter_device, &s.handbrake_device].map(|r| r.trim().to_owned());
+            let mut wanted: Vec<String> = Vec::new();
+            for r in &roles {
+                if !r.is_empty() && !wanted.contains(r) {
+                    wanted.push(r.clone());
+                }
+            }
+            let same = wanted.len() == self.slots.len() && self.slots.iter().zip(&wanted).all(|(a, b)| &a.wanted == b);
+            if !same || self.wheel != wheel.instance() {
+                self.close();
+                self.wheel = wheel.instance();
+                self.slots = wanted
+                    .into_iter()
+                    .map(|wanted| Slot { wanted, open: None, is_wheel: false, raw: None, told: false })
+                    .collect();
+                self.next_scan = None;
+            }
+            if self.slots.is_empty() {
+                return Extra::default();
+            }
+            let (Some(hwnd), true) = (hwnd, focused) else {
+                for slot in &mut self.slots {
+                    slot.raw = None;
+                    if let Some(o) = slot.open.as_mut().filter(|o| o.acquired) {
+                        // SAFETY: our device; unacquiring is always allowed.
+                        let _ = unsafe { o.device.Unacquire() };
+                        o.acquired = false;
+                    }
+                }
+                return Extra::default();
+            };
+            if self.slots.iter().any(|x| x.open.is_none() && !x.is_wheel) {
+                self.discover(s, hwnd);
+            }
+            for slot in &mut self.slots {
+                slot.raw = if slot.is_wheel { wheel_raw.copied() } else { read_slot(slot, s) };
+            }
+            let get = |r: &String| {
+                if r.is_empty() {
+                    wheel_raw.copied()
+                } else {
+                    self.slots.iter().find(|x| &x.wanted == r).and_then(|x| x.raw)
+                }
+            };
+            let [p, sh, hb] = &roles;
+            Extra { pedals: get(p), shifter: get(sh), handbrake: get(hb) }
+        }
+
+        fn discover(&mut self, s: &Settings, hwnd: HWND) {
+            let now = Instant::now();
+            if self.next_scan.is_some_and(|t| now < t) {
+                return;
+            }
+            self.next_scan = Some(now + RETRY);
+            if self.di.is_none() {
+                self.di = create_di().ok();
+            }
+            let Some(di) = self.di.clone() else { return };
+            let Ok(found) = enumerate(&di) else { return };
+            let devs: Vec<Dev> = found.iter().map(|f| f.dev.clone()).collect();
+            // The opened wheel, else the one discovery would open: a role naming it must not wait for it.
+            let wheel = match self.wheel {
+                Some(g) => found.iter().position(|f| f.guid == g),
+                None => pick(&devs, &s.device),
+            };
+            for slot in self.slots.iter_mut().filter(|x| x.open.is_none() && !x.is_wheel) {
+                let Some((i, f)) = pick_aux(&devs, &slot.wanted, wheel).and_then(|i| Some((i, found.get(i)?))) else {
+                    if !slot.told {
+                        slot.told = true;
+                        let names: Vec<&str> = devs.iter().map(|d| d.name.as_str()).collect();
+                        log::line(format!(
+                            "devices: nothing connected matches {:?} (connected: {names:?}), retrying every 3 s",
+                            slot.wanted
+                        ));
+                    }
+                    continue;
+                };
+                if Some(i) == wheel {
+                    slot.is_wheel = self.wheel.is_some();
+                    if slot.is_wheel {
+                        log::line(format!("devices: {:?} is the wheel ({})", slot.wanted, f.dev.name));
+                    }
+                    continue;
+                }
+                match open(&di, f, hwnd, s, true) {
+                    Ok(o) => {
+                        log::line(format!("devices: {:?} -> {}", slot.wanted, o.name));
+                        slot.told = false;
+                        slot.open = Some(o);
+                    }
+                    Err(e) => {
+                        if !slot.told {
+                            slot.told = true;
+                            log::line(format!("devices: cannot open {} ({e}), retrying every 3 s", f.dev.name));
+                        }
+                    }
+                }
+            }
+        }
+
+        fn close(&mut self) {
+            for slot in &mut self.slots {
+                if let Some(o) = slot.open.take() {
+                    if o.acquired {
+                        // SAFETY: our device; unacquiring is always allowed.
+                        let _ = unsafe { o.device.Unacquire() };
+                    }
+                }
+            }
+            self.slots.clear();
+        }
+    }
+
+    impl Drop for Aux {
+        fn drop(&mut self) {
+            self.close();
+        }
+    }
+
+    /// One read of a slot's device; a device that keeps failing is dropped and looked for again.
+    fn read_slot(slot: &mut Slot, s: &Settings) -> Option<RawWheel> {
+        let o = slot.open.as_mut()?;
+        let mut st = DIJOYSTATE2::default();
+        // SAFETY: our device with its data format and cooperative level set; `st` is the size given in the format.
+        let r = unsafe {
+            let acquired = if o.acquired { Ok(()) } else { o.device.Acquire() };
+            acquired.and_then(|()| {
+                o.acquired = true;
+                o.device.Poll()?;
+                o.device.GetDeviceState(size_of::<DIJOYSTATE2>() as u32, (&mut st as *mut DIJOYSTATE2).cast())
+            })
+        };
+        match r {
+            Ok(()) => {
+                o.failing_since = None;
+                let raw = to_raw(&st);
+                if s.probe {
+                    let ms = o.epoch.elapsed().as_millis() as u64;
+                    for l in o.probe.update(&raw, ms) {
+                        log::line(format!("probe: [{}] {l}", o.name));
+                    }
+                }
+                Some(raw)
+            }
+            Err(e) => {
+                let code = e.code();
+                if is_lost(code) {
+                    o.acquired = false;
+                }
+                let since = *o.failing_since.get_or_insert_with(Instant::now);
+                if code.0 == DIERR_UNPLUGGED || since.elapsed() >= LOST_AFTER {
+                    log::line(format!("devices: {} lost, looking again", o.name));
+                    slot.open = None;
+                }
+                None
+            }
         }
     }
 }

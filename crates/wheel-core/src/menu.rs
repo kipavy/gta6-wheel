@@ -805,8 +805,8 @@ pub fn input_mask(open: bool, pad_combo_held: bool, s: &Settings) -> Mask {
     if !open {
         return Mask { pad: if pad_combo_held { XI_VIEW | XI_MENU } else { 0 }, ..Mask::default() };
     }
-    let driving = s
-        .shifter
+    let on_wheel: &[u8] = if s.shifter_device.trim().is_empty() { &s.shifter } else { &[] };
+    let driving = on_wheel
         .iter()
         .chain([&s.paddle_up, &s.paddle_down])
         .chain(&s.mode_combo)

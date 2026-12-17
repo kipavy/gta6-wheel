@@ -81,6 +81,12 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `gas` | Y | Axe de l'accélérateur |
 | `brake` | Rz | Axe du frein |
 | `clutch` | Slider0 | Axe de l'embrayage |
+| `pedals_device` | vide | Pédalier branché à part : nom (ou morceau du nom) du périphérique, ou `VID_xxxx&PID_xxxx` ; `gas`, `brake` et `clutch` y sont lus. Vide = le volant. `probe = 1` liste les périphériques branchés dans le journal |
+| `shifter_device` | vide | Levier en H branché à part (même écriture) : les boutons de `shifter` y sont lus ; les palettes et les autres boutons restent ceux du volant. Vide = le volant |
+| `handbrake_device` | vide | Frein à main branché à part (même écriture) : `handbrake` et `handbrake_button` y sont lus. Vide = le volant |
+| `handbrake` | None | Axe d'un frein à main analogique (mêmes noms que `steer`, `-` inverse) ; `None` = pas d'axe. Tiré au-delà de `handbrake_threshold`, il serre le frein à main du jeu (tout ou rien) |
+| `handbrake_threshold` | 0.5 | 0.1 à 0.95 : course à partir de laquelle le frein à main est serré |
+| `handbrake_button` | 0 | Bouton d'un frein à main numérique sur `handbrake_device` (0 = aucun) |
 | `pedal_deadzone` | 0.03 | 0 à 0.3 : zone morte au repos des pédales (bruit des capteurs à effet Hall) |
 | `clutch_threshold` | 0.6 | 0.1 à 0.95 : enfoncement de l'embrayage à partir duquel le moteur est libéré |
 | `shifter` | 0,0,0,0,0,0,0 | Boutons du volant pour R,1,2,3,4,5,6 (0 = aucun) |
@@ -244,6 +250,12 @@ To start, only touch `probe`; everything else has defaults.
 | `gas` | Y | Throttle axis |
 | `brake` | Rz | Brake axis |
 | `clutch` | Slider0 | Clutch axis |
+| `pedals_device` | empty | Pedals on their own USB port: the device's name (or part of it), or `VID_xxxx&PID_xxxx`; `gas`, `brake` and `clutch` are read from it. Empty = the wheel. `probe = 1` lists the connected devices in the log |
+| `shifter_device` | empty | H-shifter on its own USB port (same syntax): the `shifter` buttons are read from it; paddles and every other button stay the wheel's. Empty = the wheel |
+| `handbrake_device` | empty | Handbrake on its own USB port (same syntax): `handbrake` and `handbrake_button` are read from it. Empty = the wheel |
+| `handbrake` | None | Axis of an analog handbrake (same names as `steer`, `-` inverts); `None` = no axis. Pulled past `handbrake_threshold` it applies the game's handbrake (on/off) |
+| `handbrake_threshold` | 0.5 | 0.1 to 0.95: how far the lever must be pulled |
+| `handbrake_button` | 0 | Button of a digital handbrake on `handbrake_device` (0 = none) |
 | `pedal_deadzone` | 0.03 | 0 to 0.3: resting dead zone of the pedals (Hall-sensor noise) |
 | `clutch_threshold` | 0.6 | 0.1 to 0.95: how far the clutch must be pressed to free the engine |
 | `shifter` | 0,0,0,0,0,0,0 | Wheel buttons for R,1,2,3,4,5,6 (0 = none) |
