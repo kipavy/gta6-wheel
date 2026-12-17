@@ -2252,10 +2252,6 @@ mod tests {
         assert_eq!(k.update(false, &esc), none, "a new press is the game's");
     }
 
-    fn tick(m: &mut Menu, nav: Nav, t: u64, s: &mut Settings) -> Vec<Event> {
-        m.update(&nav, t, s)
-    }
-
     #[test]
     fn closed_menu_ignores_navigation_and_the_pad_combo_toggles_it() {
         let mut s = Settings::default();
