@@ -124,7 +124,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 46] = [
+pub const ITEMS: [Item; 47] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -434,6 +434,16 @@ pub const ITEMS: [Item; 46] = [
         hint: ("Automatique, séquentielle ou grille en H", "Automatic, sequential or H-pattern"),
     },
     Item {
+        key: "shift_leds",
+        group: Group::Gearbox,
+        kind: Kind::Toggle,
+        label: ("LED de régime", "Rev shift LEDs"),
+        hint: (
+            "LED du volant selon le régime (Logitech G27/G29/G923, MOZA sans Pit House)",
+            "The wheel's LEDs follow the revs (Logitech G27/G29/G923, MOZA without Pit House)",
+        ),
+    },
+    Item {
         key: "stall",
         group: Group::Gearbox,
         kind: Kind::Toggle,
@@ -537,6 +547,7 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "gear_grind" => Bool(s.gear_grind),
         "hud" => Bool(s.hud),
         "hud_mph" => Bool(s.hud_mph),
+        "shift_leds" => Bool(s.shift_leds),
         _ => return None,
     })
 }
@@ -1277,6 +1288,7 @@ mod tests {
                 "hud",
                 "hud_mph",
                 "default_mode",
+                "shift_leds",
                 "stall",
                 "clutch_bite",
                 "clutch_bite_point",

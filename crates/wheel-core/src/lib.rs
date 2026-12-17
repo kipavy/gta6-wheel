@@ -9,6 +9,7 @@ pub mod takeover;
 pub mod ffb;
 pub mod hud;
 pub mod impact;
+pub mod leds;
 pub mod log;
 pub mod menu;
 pub mod pedals;

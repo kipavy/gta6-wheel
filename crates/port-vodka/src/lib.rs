@@ -7,6 +7,7 @@ mod drive;
 mod fakewheel;
 mod hud;
 mod iat;
+mod leds;
 mod menu;
 mod overlay;
 mod probe;

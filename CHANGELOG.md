@@ -81,6 +81,14 @@ release notes (the release fails if the section is missing). French first, then 
 - Driving HUD, off by default (`hud = 1` or the in-game menu): gear, speed (km/h or mph), revs with a shift light,
   pedals, the force sent to the wheel with clipping, a G-meter. Not tried in game yet.
 
+**Français**
+- LED de régime sur le volant, désactivées par défaut (`shift_leds = 1` ou le menu en jeu) : Logitech G27, G29, G923 et
+  bases MOZA (Pit House fermé). Pas encore essayé sur du matériel.
+
+**English**
+- Rev shift LEDs on the wheel, off by default (`shift_leds = 1` or the in-game menu): Logitech G27, G29, G923 and MOZA
+  bases (Pit House closed). Not tested on hardware yet.
+
 ## v0.7.0 — 2026-12-17
 
 **Français**

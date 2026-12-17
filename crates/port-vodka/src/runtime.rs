@@ -22,7 +22,7 @@ use crate::fakewheel::{self, FakeWheel};
 use crate::menu::{self as menu_rt, MenuRt};
 use crate::sdl_hook::{Health, HealthNews};
 use crate::xinput_hook::{CallNews, CallWatch};
-use crate::{probe, sdl_hook, window, xinput_hook};
+use crate::{leds, probe, sdl_hook, window, xinput_hook};
 
 const TICK: Duration = Duration::from_millis(4);
 const HOOK_CHECK: Duration = Duration::from_secs(2);
@@ -1355,6 +1355,13 @@ pub fn run(dir: &Path) {
             car: car.as_ref(),
             effects: ffb_out,
         });
+
+        // Rev shift LEDs (`shift_leds = 1`): atomics only, the devices are handled on their own thread.
+        leds::update(
+            user.shift_leds,
+            car.filter(|c| in_car && focused && c.top_rpm > 1.0).map(|c| c.rpm / c.top_rpm),
+            started.elapsed().as_millis() as u64,
+        );
 
         game::drain_log(|l| log::line(l));
 

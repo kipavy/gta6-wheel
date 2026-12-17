@@ -187,6 +187,8 @@ pub struct Settings {
     /// The driving HUD (off by default), and its speed in mph instead of km/h.
     pub hud: bool,
     pub hud_mph: bool,
+    /// Rev shift LEDs on supported Logitech and MOZA wheels (off by default).
+    pub shift_leds: bool,
     pub probe: bool,
     pub probe_env: bool,
     pub fake_wheel: bool,
@@ -303,6 +305,7 @@ fn builtin() -> Settings {
         boat_feel: 60,
         hud: false,
         hud_mph: false,
+        shift_leds: false,
         probe: false,
         probe_env: false,
         fake_wheel: false,
@@ -561,6 +564,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         }
         "hud" => s.hud = parse_bool(v)?,
         "hud_mph" => s.hud_mph = parse_bool(v)?,
+        "shift_leds" => s.shift_leds = parse_bool(v)?,
         "probe" => s.probe = parse_bool(v)?,
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
@@ -818,6 +822,12 @@ boat_feel = 60
 hud = 0
 # hud_mph = 1: the speed in mph instead of km/h.
 hud_mph = 0
+
+[leds]
+# shift_leds = 1: the rev LEDs on the wheel follow the engine and flash when it is time to shift. Logitech G27, G29,
+# G923 (PC / PlayStation model) and MOZA R3, R5, R9, R12, R16, R21 (close MOZA Pit House while playing: it holds the
+# serial port the LEDs use). Other devices are never written to. Not tested on hardware yet.
+shift_leds = 0
 
 [debug]
 probe = 0
@@ -1376,6 +1386,13 @@ mod tests {
         assert!(!d.hud && !d.hud_mph);
         let (s, w) = Settings::parse("hud = 1\nhud_mph = 1");
         assert!(s.hud && s.hud_mph && w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn shift_leds_are_off_by_default_and_parse() {
+        assert!(!Settings::default().shift_leds);
+        let (s, w) = Settings::parse("shift_leds = 1");
+        assert!(s.shift_leds && w.is_empty(), "{w:?}");
     }
 
     #[test]

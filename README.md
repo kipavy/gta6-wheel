@@ -162,6 +162,9 @@ Enjoying the mod? A coffee helps keep it going:
 - [VODKA](https://github.com/skuza-oss/vodka) and the VIctory family of runtimes; the player-vehicle detection is
   ported from VODKA's seat detection (GPL-3.0).
 - ikt's *Manual Transmission & Steering Wheel Support* for GTA V, as the model for force feedback.
+- Rev shift LEDs: Logitech report from the Linux kernel's `hid-lg4ff` and
+  [new-lg4ff](https://github.com/berarma/new-lg4ff); MOZA messages ported from Wheel Bridge (GPL-3.0), which credits
+  [Monocoque](https://github.com/Spacefreak18/monocoque) and [Boxflat](https://github.com/Lawstorant/boxflat).
 
 ## License
 
