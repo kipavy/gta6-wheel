@@ -122,7 +122,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 41] = [
+pub const ITEMS: [Item; 44] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -425,6 +425,27 @@ pub const ITEMS: [Item; 41] = [
         ),
     },
     Item {
+        key: "clutch_bite",
+        group: Group::Gearbox,
+        kind: Kind::Toggle,
+        label: ("Point de patinage", "Clutch bite point"),
+        hint: ("L'embrayage patine progressivement au lieu de couper d'un coup", "The clutch slips progressively instead of switching"),
+    },
+    Item {
+        key: "clutch_bite_point",
+        group: Group::Gearbox,
+        kind: Kind::Number { range: (10.0, 90.0), step: 5.0, unit: Unit::Pct },
+        label: ("Position du patinage", "Bite position"),
+        hint: ("Milieu de la zone de patinage, en % de la course de la pédale", "Middle of the slip zone, % of the pedal's travel"),
+    },
+    Item {
+        key: "gear_grind",
+        group: Group::Gearbox,
+        kind: Kind::Toggle,
+        label: ("Craquement des vitesses", "Gear grinding"),
+        hint: ("Grille en H : sans embrayage, ça craque et la vitesse ne passe pas", "H-pattern: without the clutch it grinds and the gear stays out"),
+    },
+    Item {
         key: "require_clutch",
         group: Group::Gearbox,
         kind: Kind::Toggle,
@@ -492,6 +513,9 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "default_mode" => Mode(s.default_mode),
         "require_clutch" => Bool(s.require_clutch),
         "stall" => Bool(s.stall),
+        "clutch_bite" => Bool(s.clutch_bite),
+        "clutch_bite_point" => Num(s.clutch_bite_point as f32),
+        "gear_grind" => Bool(s.gear_grind),
         _ => return None,
     })
 }
@@ -1231,6 +1255,9 @@ mod tests {
                 "drift_assist",
                 "default_mode",
                 "stall",
+                "clutch_bite",
+                "clutch_bite_point",
+                "gear_grind",
                 "require_clutch"
             ]
         );
