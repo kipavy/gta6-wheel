@@ -467,6 +467,11 @@ pub fn shake_period(magnitude: u32, period_us: u32, last: &mut u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    /// The defaults with the hard clamp: these tests assert exact sums (soft clipping has its own test).
+    fn hard_clip() -> Settings {
+        Settings { soft_clip: false, ..Settings::default() }
+    }
+
     use super::*;
 
     #[test]
@@ -530,7 +535,7 @@ mod tests {
     }
 
     fn d() -> Settings {
-        Settings::default()
+        hard_clip()
     }
     fn car(speed: f32) -> CarState {
         CarState { speed_fraction: speed, ..CarState::default() }

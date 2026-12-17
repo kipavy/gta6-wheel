@@ -528,7 +528,7 @@ mod tests {
 
     #[test]
     fn everything_off_changes_nothing() {
-        let s = Settings::default();
+        let s = Settings { cruise_control: false, speed_limiter: false, launch_control: false, ..Settings::default() };
         assert!(!any_enabled(&s));
         assert_eq!(consumed(&s), 0);
         let mut a = Assists::default();
