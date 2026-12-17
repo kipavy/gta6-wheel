@@ -6,6 +6,7 @@ mod autotest;
 mod drive;
 mod fakewheel;
 mod iat;
+mod leds;
 mod menu;
 mod overlay;
 mod probe;

@@ -115,6 +115,7 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `weather_feel` | 60 | Pluie, flaques, eau dans le volant : plus léger sur route mouillée, ça tire du côté de la roue dans l'eau et ça vibre (0 = désactivé) |
 | `boats` | 1 | Le volant barre les bateaux : accélérateur = en avant, frein = en arrière (0 = manette / clavier seulement) |
 | `boat_feel` | 60 | En bateau : vagues dans la barre, claque à la retombée, barre légère en l'air, grondement quand la coque racle le fond (0 = désactivé) |
+| `shift_leds` | 0 | 1 : les LED de régime du volant suivent le moteur et clignotent quand il faut passer le rapport. Logitech G27, G29, G923 (modèle PC / PlayStation) et MOZA R3, R5, R9, R12, R16, R21 (fermer MOZA Pit House : il occupe le port série des LED). Aucun autre périphérique n'est touché. Pas encore essayé sur du matériel |
 | `probe` | 0 | 1 : journalise chaque axe et bouton (mode sonde) |
 | `probe_env` | 0 | 1 : sonde d'environnement (développement) |
 | `fake_wheel` | 0 | 1 : faux volant pour tester sans volant (manette + clavier). Conduite au clavier (en voiture) : U accélère, N freine, Y / O braquent à gauche / à droite (40 %) ; sans manette, relâcher les touches rend la direction au chemin d'origine du jeu (retour au centre à la vitesse du jeu, sans à-coup). Les chocs (`impacts`) y sont détectés et journalisés (lignes « impact: »), jamais ressentis |
@@ -267,6 +268,7 @@ To start, only touch `probe`; everything else has defaults.
 | `weather_feel` | 60 | Rain, puddles, water in the wheel: lighter on a wet road, a tug toward the wheel in the water and a shake (0 = off) |
 | `boats` | 1 | The wheel steers boats: throttle = ahead, brake = astern (0 = pad / keyboard only) |
 | `boat_feel` | 60 | In a boat: waves in the helm, a slam when the hull lands, a light helm in the air, a rumble when the hull scrapes the bottom (0 = off) |
+| `shift_leds` | 0 | 1: the wheel's rev LEDs follow the engine and flash when it is time to shift. Logitech G27, G29, G923 (PC / PlayStation model) and MOZA R3, R5, R9, R12, R16, R21 (close MOZA Pit House: it holds the LEDs' serial port). No other device is written to. Not tested on hardware yet |
 | `probe` | 0 | 1: log every axis and button (probe mode) |
 | `probe_env` | 0 | 1: environment probe (development) |
 | `fake_wheel` | 0 | 1: fake wheel to test without a wheel (pad + keyboard). Keyboard driving (in the car): U gas, N brake, Y / O steer left / right (40%); with no pad, releasing the keys hands the steering back to the game's own path (back to centre at the game's pace, no jolt). Impacts (`impacts`) are detected and logged ("impact:" lines), never felt |
