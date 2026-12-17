@@ -583,7 +583,7 @@ mod tests {
         let s = on();
         let mut a = Assists::default();
         step(&mut a, &s, 0.5, 0.0, LIMIT, 4, 80.0);
-        assert_eq!(step(&mut a, &s, 1.0, 0.0, 0, 3, 50.0).gas, 1.0, "well under: free");
+        assert_eq!(step(&mut a, &s, 1.0, 0.0, 0, 4, 50.0).gas, 1.0, "well under: free");
         let at_limit = step(&mut a, &s, 1.0, 0.0, 0, 4, 80.0).gas;
         assert!(at_limit < 0.35, "{at_limit}");
         assert_eq!(step(&mut a, &s, 1.0, 0.0, 0, 4, 95.0).gas, 0.0, "over: shut");
