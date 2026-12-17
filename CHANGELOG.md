@@ -5,6 +5,14 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+## v0.8.2 — 2026-12-17
+
+**Français**
+- Le menu en jeu s'affiche en haut à gauche (il était centré en hauteur).
+
+**English**
+- The in-game menu shows at the top left (it was vertically centred).
+
 ## v0.8.1 — 2026-12-17
 
 **Français**

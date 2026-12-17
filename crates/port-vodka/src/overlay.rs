@@ -535,8 +535,8 @@ impl Painter {
         let panel_h = (fixed_h + (end - first) as i32 * row_h)
             .min(h)
             .max(1);
-        // Where the panel sits in the client rect: the left third, vertically centred.
-        let (ox, oy) = (margin.min((w - panel_w).max(0)), ((h - panel_h) / 2).max(0));
+        // Where the panel sits in the client rect: top left, the same margin from both edges.
+        let (ox, oy) = (margin.min((w - panel_w).max(0)), margin.min((h - panel_h).max(0)));
         // From here on the surface is the panel: drawn from its own top left.
         let (w, h) = (panel_w, panel_h);
         let (px0, py0) = (0, 0);
