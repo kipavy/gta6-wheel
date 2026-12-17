@@ -184,6 +184,9 @@ pub struct Settings {
     pub boats: bool,
     /// Waves, slams and scraping through the wheel in a boat, 0..100.
     pub boat_feel: u32,
+    /// The driving HUD (off by default), and its speed in mph instead of km/h.
+    pub hud: bool,
+    pub hud_mph: bool,
     pub probe: bool,
     pub probe_env: bool,
     pub fake_wheel: bool,
@@ -298,6 +301,8 @@ fn builtin() -> Settings {
         weather_feel: 60,
         boats: true,
         boat_feel: 60,
+        hud: false,
+        hud_mph: false,
         probe: false,
         probe_env: false,
         fake_wheel: false,
@@ -554,6 +559,8 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
             let p = parse_f32(v, 0.0, PCT_MAX as f32)?;
             s.weather_feel = p.round() as u32;
         }
+        "hud" => s.hud = parse_bool(v)?,
+        "hud_mph" => s.hud_mph = parse_bool(v)?,
         "probe" => s.probe = parse_bool(v)?,
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
@@ -804,6 +811,13 @@ weather_feel = 60
 boats = 1
 # boat_feel 0..100: waves in the helm, a slam when the hull lands, a rumble when it scrapes the bottom (0 = off).
 boat_feel = 60
+
+[hud]
+# hud = 1: a driving display over the game, bottom right, while you drive a car (hidden while the menu is open): gear,
+# speed, revs with a shift light, the three pedals, the force sent to the wheel (red: clipping) and a G-meter.
+hud = 0
+# hud_mph = 1: the speed in mph instead of km/h.
+hud_mph = 0
 
 [debug]
 probe = 0
@@ -1354,6 +1368,14 @@ mod tests {
         for key in ["\ntyre_feel = 60\n", "\nsurface_feel = 50\n", "\ndamage_feel = 60\n"] {
             assert!(Settings::DEFAULT_INI.contains(key), "documented in the default ini: {key:?}");
         }
+    }
+
+    #[test]
+    fn hud_is_off_by_default_and_parses() {
+        let d = Settings::default();
+        assert!(!d.hud && !d.hud_mph);
+        let (s, w) = Settings::parse("hud = 1\nhud_mph = 1");
+        assert!(s.hud && s.hud_mph && w.is_empty(), "{w:?}");
     }
 
     #[test]

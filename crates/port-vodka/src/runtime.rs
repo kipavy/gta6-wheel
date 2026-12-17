@@ -422,6 +422,8 @@ pub fn run(dir: &Path) {
     // The road feel (`road_feel` > 0): the suspension's filters and each wheel's surface, fed every tick.
     let mut road_feel = wheel_core::road::RoadFeel::default();
     let mut next_tick = Instant::now();
+    // The driving HUD (`hud = 1`).
+    let mut hud_rt = crate::hud::HudRt::default();
     let mut boat_feel = wheel_core::boat::BoatFeel::default();
     let mut boat_at = Instant::now();
     let mut boat_told = None;
@@ -1200,6 +1202,8 @@ pub fn run(dir: &Path) {
                 format!("ffb: {what}")
             });
         }
+        // What the wheel was given this tick (the HUD's force bar).
+        let mut ffb_out = None;
         if !user.fake_wheel {
             let now = Instant::now();
             // A new jolt (each one once, only if fresh): played from when the game crate saw it.
@@ -1324,7 +1328,9 @@ pub fn run(dir: &Path) {
             if let Some(ev) = event {
                 log::line(drive::safety_line(ev, false));
             }
-            wheel.apply(&ffb::device_options(effects, servo, &s));
+            let sent = ffb::device_options(effects, servo, &s);
+            ffb_out = raw.map(|_| sent);
+            wheel.apply(&sent);
         } else {
             // The fake wheel: nothing applied; what the safety pass would do is logged.
             let (_, event) = safety.apply(
@@ -1340,6 +1346,15 @@ pub fn run(dir: &Path) {
                 log::line(drive::safety_line(ev, true));
             }
         }
+        hud_rt.tick(&crate::hud::Tick {
+            now_ms: started.elapsed().as_millis() as u64,
+            game: hwnd,
+            driving: in_car && focused && !menu.is_open(),
+            user: &user,
+            input: user_input.as_ref(),
+            car: car.as_ref(),
+            effects: ffb_out,
+        });
 
         game::drain_log(|l| log::line(l));
 

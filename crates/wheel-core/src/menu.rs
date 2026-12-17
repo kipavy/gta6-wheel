@@ -66,6 +66,7 @@ pub enum Group {
     Assists,
     Gearbox,
     Controls,
+    Hud,
 }
 
 impl Group {
@@ -81,6 +82,7 @@ impl Group {
                 Group::Assists => ("Aides à la conduite", "Driving assists"),
                 Group::Gearbox => ("Boîte", "Gearbox"),
                 Group::Controls => ("Commandes", "Controls"),
+                Group::Hud => ("Affichage", "Display"),
             },
         )
     }
@@ -122,7 +124,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 44] = [
+pub const ITEMS: [Item; 46] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -408,6 +410,23 @@ pub const ITEMS: [Item; 44] = [
         hint: ("Ajoute du contre-braquage quand l'arrière glisse (0 = désactivé)", "Adds counter-steer when the rear slides (0 = off)"),
     },
     Item {
+        key: "hud",
+        group: Group::Hud,
+        kind: Kind::Toggle,
+        label: ("Affichage de conduite", "Driving HUD"),
+        hint: (
+            "Rapport, vitesse, régime, pédales, force au volant et G, en bas à droite",
+            "Gear, speed, revs, pedals, wheel force and G, bottom right",
+        ),
+    },
+    Item {
+        key: "hud_mph",
+        group: Group::Hud,
+        kind: Kind::Toggle,
+        label: ("Vitesse en mph", "Speed in mph"),
+        hint: ("mph au lieu de km/h sur l'affichage", "mph instead of km/h on the HUD"),
+    },
+    Item {
         key: "default_mode",
         group: Group::Gearbox,
         kind: Kind::Mode,
@@ -516,6 +535,8 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "clutch_bite" => Bool(s.clutch_bite),
         "clutch_bite_point" => Num(s.clutch_bite_point as f32),
         "gear_grind" => Bool(s.gear_grind),
+        "hud" => Bool(s.hud),
+        "hud_mph" => Bool(s.hud_mph),
         _ => return None,
     })
 }
@@ -1253,6 +1274,8 @@ mod tests {
                 "auto_blip",
                 "ignition_cut",
                 "drift_assist",
+                "hud",
+                "hud_mph",
                 "default_mode",
                 "stall",
                 "clutch_bite",
@@ -1266,7 +1289,7 @@ mod tests {
         seen.dedup();
         assert_eq!(
             seen,
-            [Group::Ffb, Group::Impacts, Group::Tyres, Group::Steering, Group::Autodrive, Group::Assists, Group::Gearbox],
+            [Group::Ffb, Group::Impacts, Group::Tyres, Group::Steering, Group::Autodrive, Group::Assists, Group::Hud, Group::Gearbox],
             "contiguous groups"
         );
         assert_eq!(Group::Ffb.title(Lang::Fr), "Retour de force");

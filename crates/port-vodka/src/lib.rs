@@ -5,6 +5,7 @@
 mod autotest;
 mod drive;
 mod fakewheel;
+mod hud;
 mod iat;
 mod menu;
 mod overlay;

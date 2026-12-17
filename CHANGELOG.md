@@ -73,6 +73,14 @@ release notes (the release fails if the section is missing). French first, then 
 - Clutch: an adjustable progressive bite point (`clutch_bite`, experimental), and gear grinding when the H-shifter goes
   into gear without the clutch (`gear_grind`). Both off by default, both in the in-game menu.
 
+**Français**
+- Affichage de conduite, désactivé par défaut (`hud = 1` ou le menu en jeu) : rapport, vitesse (km/h ou mph), compte-tours
+  avec témoin de passage, pédales, force envoyée au volant avec saturation, G-mètre. Pas encore essayé en jeu.
+
+**English**
+- Driving HUD, off by default (`hud = 1` or the in-game menu): gear, speed (km/h or mph), revs with a shift light,
+  pedals, the force sent to the wheel with clipping, a G-meter. Not tried in game yet.
+
 ## v0.7.0 — 2026-12-17
 
 **Français**
