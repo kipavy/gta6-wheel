@@ -42,6 +42,19 @@ pub(crate) fn impacts_wanted(state: SeatState, fake_wheel: bool, wheel_read: boo
     (on, on || (fake_wheel && s.impacts && seated))
 }
 
+/// The log line for what the force feedback's safety pass did (`fake`: fake-wheel mode, nothing applied).
+pub(crate) fn safety_line(ev: wheel_core::safety::SafetyEvent, fake: bool) -> &'static str {
+    use wheel_core::safety::SafetyEvent::{FadeIn, Runaway};
+    match (ev, fake) {
+        (FadeIn, false) => "ffb: wheel taken: the forces come in over 1 s",
+        (FadeIn, true) => "ffb: fake wheel (not applied): wheel taken: the forces would come in over 1 s",
+        (Runaway, _) => {
+            "ffb: the wheel ran away from the centre under force: constant force cut for 2 s (if it happens driving \
+             straight, make impact_strength negative)"
+        }
+    }
+}
+
 /// Where the speed the pedals are routed by comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpeedSource {
@@ -101,6 +114,15 @@ pub(crate) struct DriveOut {
 
 /// The pad's A: the game's handbrake in a car (GTA VI; RB held in a stopped car is a gesture, not the handbrake).
 pub(crate) const XI_HANDBRAKE: u16 = 0x1000;
+
+/// The pad with the player's handbrake lever on it: pulled, the game's handbrake is pressed with whatever else is.
+pub(crate) fn with_handbrake(pad: PadOut, pulled: bool) -> PadOut {
+    if pulled {
+        PadOut { buttons: pad.buttons | XI_HANDBRAKE, ..pad }
+    } else {
+        pad
+    }
+}
 
 /// A value's changes for the log, at most one line per `every_ms`: a change back within that time is never told
 /// (run 5: the pedal source line flapped many times a second).
@@ -242,6 +264,20 @@ pub(crate) fn direct_target(a: &DirectAsk) -> Option<(f32, f32)> {
     }
     let s = shaping::steer_from_wheel(shaping::wheel_deg(input, a.s), v.lock_deg, v.ratio, a.s.wheel_range_deg);
     Some((s, v.lock_deg))
+}
+
+/// `input` with the drift assist's counter-steer (`offset`, -1..1 of the game's full lock, right positive) added to
+/// the wheel's angle, for the virtual pad's stick (direct steering adds it to its target).
+pub(crate) fn with_counter_steer(input: &WheelInput, offset: f32, steer: Option<VehicleSteer>, s: &Settings) -> WheelInput {
+    let half = s.wheel_range_deg / 2.0;
+    if offset == 0.0 || !offset.is_finite() || !(half > 0.0) {
+        return *input;
+    }
+    let full = match steer {
+        Some(v) => full_lock_wheel_deg(v.lock_deg, v.ratio, s.wheel_range_deg),
+        None => s.steer_lock_deg,
+    };
+    WheelInput { steer: (input.steer + offset * full / half).clamp(-1.0, 1.0), ..*input }
 }
 
 /// The cabin wheel's angle (`wheel_anim = 1`): the wheel's angle from the centre (degrees, right positive,
@@ -905,6 +941,13 @@ mod tests {
     }
 
     #[test]
+    fn the_handbrake_lever_adds_the_games_handbrake_and_nothing_else() {
+        let pad = PadOut { buttons: XI_B, lt: 3, rt: 4, lx: 5, ..PadOut::default() };
+        assert_eq!(with_handbrake(pad, false), pad);
+        assert_eq!(with_handbrake(pad, true), PadOut { buttons: XI_B | XI_A, ..pad });
+    }
+
+    #[test]
     fn the_play_clock_counts_only_focused_play() {
         let mut c = PlayClock::default();
         assert_eq!(c.tick(true, 1000), 0);
@@ -1057,6 +1100,19 @@ mod tests {
         // A heavy vehicle: the heavy ratio (25 x 22 = 550 > 450: the full lock at the wheel's own stop).
         let heavy = direct_target(&DirectAsk { mass_kg: Some(10_000.0), ..ask(&s, Some(&i)) }).map(|x| x.0);
         assert!(heavy.is_some_and(|t| (t - 187.5 / 450.0).abs() < 1e-4), "{heavy:?}");
+    }
+
+    #[test]
+    fn counter_steer_adds_to_the_wheels_angle() {
+        let s = Settings::default();
+        let mut i = input(0.0, 0.0);
+        i.steer = 0.1;
+        assert_eq!(with_counter_steer(&i, 0.0, None, &s), i);
+        // 25 deg x 15: full lock at 375 of 450 wheel degrees; a fifth of it is 75 deg.
+        let v = Some(VehicleSteer { lock_deg: 25.0, ratio: 15.0 });
+        assert!((with_counter_steer(&i, 0.2, v, &s).steer - (0.1 + 75.0 / 450.0)).abs() < 1e-5);
+        // Phase 1: of steer_lock_deg.
+        assert!((with_counter_steer(&i, -0.2, None, &s).steer - 0.0).abs() < 1e-5);
     }
 
     #[test]

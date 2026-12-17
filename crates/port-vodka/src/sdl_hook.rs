@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use wheel_core::takeover::PadDrive;
 use wheel_core::types::PadOut;
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{
@@ -378,6 +379,14 @@ impl Wrap {
     /// The buttons held on any real pad VODKA has open, raw (before masking), as XInput bits.
     pub(crate) fn real_buttons(&self) -> u16 {
         self.pads.iter().filter(|e| e.handle.load(Relaxed) != 0).fold(0, |m, e| m | e.pad().buttons)
+    }
+
+    /// `acc` with the driving inputs of every real pad VODKA has open, raw (before masking).
+    pub(crate) fn real_drive(&self, acc: PadDrive) -> PadDrive {
+        self.pads.iter().filter(|e| e.handle.load(Relaxed) != 0).fold(acc, |a, e| {
+            let p = e.pad();
+            a.with(p.lx, p.lt, p.rt)
+        })
     }
 
     /// VODKA has our pad open and the runtime presents it: only then is the wheel in the game.
@@ -932,6 +941,11 @@ pub fn set_menu_mask(buttons: u16) {
 /// The buttons held on any real SDL pad, raw (for the in-game menu).
 pub fn real_buttons() -> u16 {
     WRAP.real_buttons()
+}
+
+/// `acc` with the driving inputs of every real SDL pad, raw (for the gamepad takeover).
+pub fn real_drive(acc: PadDrive) -> PadDrive {
+    WRAP.real_drive(acc)
 }
 
 /// VODKA has the wheel's SDL gamepad open (and it is presented).

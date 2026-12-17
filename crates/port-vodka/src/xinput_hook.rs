@@ -659,6 +659,28 @@ pub fn check(focused: bool) {
     }
 }
 
+/// The driving inputs of every real XInput pad, raw (for the gamepad takeover). The slots with a pad are looked for
+/// again every 2 s: reading an empty slot is slow.
+pub fn real_drive(acc: wheel_core::takeover::PadDrive) -> wheel_core::takeover::PadDrive {
+    static SLOTS_SEEN: Mutex<(Option<Instant>, [bool; 4])> = Mutex::new((None, [false; 4]));
+    let mut seen = SLOTS_SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    if seen.0.is_none_or(|t| now >= t) {
+        *seen = (Some(now + std::time::Duration::from_secs(2)), connected());
+    }
+    let virt = virtual_slot();
+    let mut out = acc;
+    for (i, &on) in seen.1.iter().enumerate() {
+        let slot = i as u32;
+        if on && Some(slot) != virt {
+            if let Some(st) = real_state(slot) {
+                out = out.with(st.lx, st.lt, st.rt);
+            }
+        }
+    }
+    out
+}
+
 /// The virtual pad's slot, if it has one.
 pub fn virtual_slot() -> Option<u32> {
     slot_atomic(&VIRTUAL)

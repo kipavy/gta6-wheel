@@ -14,8 +14,8 @@ trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul f
   jusqu'à l'arrêt n'enclenche jamais la marche arrière du jeu ; à l'arrêt, le frein tient la voiture avec le frein à
   main (pente, feu rouge) jusqu'à ce que vous relâchiez le frein ou accélériez.
 - Retour de force : rappel au centre selon la vitesse, amortissement, vibrations sur les chocs et les bordures ;
-  ressenti des pneus (le volant s'allège quand l'avant glisse), texture hors de la route, crevaisons (section « Pneus
-  et route » du menu).
+  ressenti des pneus (le volant s'allège quand l'avant glisse), texture hors de la route, crevaisons (catégorie « Route
+  et pneus » du menu).
 - Le volant n'est actif que lorsque vous êtes assis **au volant** d'une voiture, camionnette, camion, bus ou quad. À
   pied, en passager, en moto ou en avion, il n'envoie rien et la manette / le clavier fonctionnent comme
   d'habitude (en passager, seuls les chocs se ressentent : `passenger_impacts`).
@@ -26,12 +26,30 @@ trois pédales, levier en H avec embrayage, palettes, retour de force. Un seul f
 ![Menu](https://raw.githubusercontent.com/kipavy/gta6-wheel/main/docs/menu.png)
 
 Appuyez sur **Origine** (`menu_key`, touche Home), maintenez **Affichage + Menu** une demi-seconde sur une manette
-Xbox, ou appuyez sur les boutons du volant de `menu_combo` pour ouvrir le menu en jeu ; la même chose ou **B** le ferme.
-Haut/bas (flèches, croix ou chapeau du volant) choisissent un réglage, gauche/droite le changent (maintenir pour
-répéter), **A** ou **Entrée** bascule. Chaque changement est écrit dans `gta6_wheel.ini` et appliqué en moins d'une
+Xbox, ou appuyez sur les boutons du volant de `menu_combo` pour ouvrir le menu en jeu ; la même chose le ferme.
+Les réglages sont rangés par catégorie (retour de force, route et pneus, chocs, direction, boîte et embrayage, aides à
+la conduite, affichage et LED, commandes et périphériques). Haut/bas (flèches, croix ou chapeau du volant) choisissent,
+**A** ou **Entrée** ouvre une catégorie, **B**, **Échap** ou **Retour arrière** revient (et ferme depuis la première
+page). Dans une catégorie, gauche/droite changent le réglage (maintenir pour répéter), **A** ou **Entrée** bascule. Le
+menu se rouvre sur la dernière catégorie utilisée.
+
+**Recherche** : menu ouvert, tapez au clavier (« frein », « grass »...) pour filtrer tous les réglages par nom et
+description, en français ou en anglais, sans tenir compte des accents ni des majuscules. Retour arrière efface, Échap
+quitte la recherche. À la manette ou au volant seuls, passez par les catégories.
+
+Chaque changement est écrit dans `gta6_wheel.ini` et appliqué en moins d'une
 seconde, comme si vous aviez modifié le fichier. Menu ouvert, la croix, A, B, Affichage et Menu (et le chapeau du
-volant et ses boutons associés à ceux-ci) n'arrivent pas au jeu ; direction et pédales continuent de marcher. Les
-touches du clavier arrivent quand même au jeu.
+volant et ses boutons associés à ceux-ci) n'arrivent pas au jeu ; direction et pédales continuent de marcher. Les touches
+du clavier non plus (sauf Maj, Ctrl, Alt et F1 à F12). Si le mod n'arrive pas à les cacher au jeu (voir le journal), la
+recherche, Échap et Retour arrière sont désactivés.
+
+### Assigner les commandes
+
+Dans « Commandes et périphériques », dernière ligne « Assigner les commandes » (**A**) : choisissez une commande, **A**, puis bougez-la (volant vers
+la droite, pédale à fond, frein à main tiré, vitesse engagée, palette pressée). Le périphérique et l'axe ou le bouton
+sont écrits dans `gta6_wheel.ini`. **Gauche** efface l'assignation, **B** revient aux réglages ; pendant l'attente, la
+touche du menu ou B sur une manette annule. Les trois pédales partagent un périphérique, les vitesses aussi. Faites-le
+voiture à l'arrêt.
 
 ## Installation
 
@@ -81,6 +99,13 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `gas` | Y | Axe de l'accélérateur |
 | `brake` | Rz | Axe du frein |
 | `clutch` | Slider0 | Axe de l'embrayage |
+| `pedals_device` | vide | Pédalier branché à part : nom (ou morceau du nom) du périphérique, ou `VID_xxxx&PID_xxxx` ; `gas`, `brake` et `clutch` y sont lus. Vide = le volant. `probe = 1` liste les périphériques branchés dans le journal |
+| `shifter_device` | vide | Levier en H branché à part (même écriture) : les boutons de `shifter` y sont lus ; les palettes et les autres boutons restent ceux du volant. Vide = le volant |
+| `handbrake_device` | vide | Frein à main branché à part (même écriture) : `handbrake` et `handbrake_button` y sont lus. Vide = le volant |
+| `handbrake` | None | Axe d'un frein à main analogique (mêmes noms que `steer`, `-` inverse) ; `None` = pas d'axe. Tiré au-delà de `handbrake_threshold`, il serre le frein à main du jeu (tout ou rien) |
+| `handbrake_threshold` | 0.5 | 0.1 à 0.95 : course à partir de laquelle le frein à main est serré |
+| `handbrake_button` | 0 | Bouton d'un frein à main numérique sur `handbrake_device` (0 = aucun) |
+| `wheel_profile` | 1 | 1 : un volant connu (Logitech G920) reçoit ses axes `gas`, `brake` et `clutch` (`Y-`, `Rz-`, `Slider0-`), écrits dans le `.ini` la première fois qu'il est trouvé, seulement si `steer`, `gas`, `brake` et `clutch` sont encore ceux par défaut et `pedals_device` vide ; la clé passe ensuite à 0. 0 = jamais. Après un changement de volant, réassigner les pédales |
 | `pedal_deadzone` | 0.03 | 0 à 0.3 : zone morte au repos des pédales (bruit des capteurs à effet Hall) |
 | `clutch_threshold` | 0.6 | 0.1 à 0.95 : enfoncement de l'embrayage à partir duquel le moteur est libéré |
 | `shifter` | 0,0,0,0,0,0,0 | Boutons du volant pour R,1,2,3,4,5,6 (0 = aucun) |
@@ -90,14 +115,39 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `default_mode` | hpattern | Mode au démarrage : `automatic`, `sequential` ou `hpattern` |
 | `require_clutch` | 0 | 1 : pas d'embrayage, pas de vitesse |
 | `stall` | 1 | 1 : grille en H, le moteur cale si tu lâches l'embrayage sans assez de gaz ou si tu freines jusqu'à l'arrêt en prise. Pour redémarrer : embrayage (ou point mort) + un coup de gaz |
+| `cruise_control` | 1 | 1 : régulateur de vitesse, sans effet tant que `cruise_button` vaut 0. `cruise_button` à partir de 20 km/h tient la vitesse du moment ; le même bouton, le frein, l'embrayage, le point mort, quitter le siège, la pause ou la conduite auto du jeu l'annulent. Faux volant : touche J |
+| `cruise_button` | 0 | Bouton du volant du régulateur (0 = aucun) |
+| `speed_limiter` | 1 | 1 : limiteur de vitesse, sans effet tant que `limiter_button` vaut 0. `limiter_button` plafonne les gaz à la vitesse du moment (30 km/h au moins) ; le même bouton ou le frein l'enlève (les gaz reviennent en douceur). Faux volant : touche K |
+| `limiter_button` | 0 | Bouton du volant du limiteur (0 = aucun) |
+| `launch_control` | 1 | 1 : départ lancé, sans effet tant que `launch_button` vaut 0. À l'arrêt, en marche avant, tenir `launch_button` et les gaz : le moteur tient ses tours sans entraîner les roues ; lâcher le bouton gaz enfoncés pour partir. Le frein annule. Faux volant : touche L |
+| `launch_button` | 0 | Bouton du volant du départ lancé, à maintenir (0 = aucun) |
+| `auto_blip` | 0 | 1 : coup de gaz automatique au rétrogradage (levier en H ou séquentiel, au-dessus de 15 km/h), roues débrayées 0,2 s |
+| `ignition_cut` | 0 | 1 : gaz coupés 0,12 s en montant un rapport pied au plancher (levier en H ou séquentiel) |
+| `drift_assist` | 0 | 0 à 100 : contre-braquage ajouté par le mod quand l'arrière glisse (0 = désactivé). Le volant lui-même ne bouge pas |
+| `clutch_bite` | 0 | 1 : point de patinage (levier en H ou séquentiel) : l'embrayage transmet le couple progressivement autour de `clutch_bite_point` au lieu de couper d'un coup à `clutch_threshold` (qui reste le seuil pour passer une vitesse). Le calage suit : il ne menace qu'une fois l'embrayage assez remonté. Faux volant : touche B = pédale à mi-course |
+| `clutch_bite_point` | 45 | 10 à 90 : milieu de la zone de patinage, en % de la course de la pédale (0 = pédale relevée) |
+| `clutch_bite_width` | 25 | 5 à 80 : largeur de la zone de patinage, en % de la course |
+| `gear_grind` | 0 | 1 : grille en H, une vitesse passée sans embrayage craque (le volant vibre) et ne rentre pas tant que le levier n'est pas revenu au point mort. Différent de `require_clutch`, qui attend en silence et passe la vitesse dès qu'on débraye |
 | `buttons` | vide | Bouton du volant vers bouton de manette, ex. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
 | `input_path` | auto | Comment le volant arrive au jeu. `auto` : VODKA garde SDL3 (toutes les manettes marchent, DualSense compris) ; le volant devient une manette SDL de plus pendant la conduite, et le stick gauche X, les gâchettes et l'axe vertical du stick gauche avec un vrai volant de vos manettes sont coupés pendant ce temps (sauf une manette PlayStation lue par VODKA lui-même, qui ne peut pas être coupée : n'y touchez pas en conduisant) ; si VODKA passe par XInput, les crochets XInput prennent le relais. `sdl` : la voie SDL3 seule. `xinput` : comme dans les premières versions, VODKA forcé sur XInput. Lu au démarrage seulement |
+| `pad_takeover` | 1 | 1 : relais manette. En conduisant, prendre une manette (gâchette au-delà de 30 % ou stick gauche à mi-course) met le volant en pause : ni direction, ni pédales, ni forces. Tourner le volant de 20°, appuyer sur une pédale ou sur un bouton du volant le reprend. Sans effet en `fake_wheel`. Une manette PlayStation est par défaut lue par VODKA lui-même, hors de vue du mod : elle ne met pas le volant en pause et ses entrées s'ajoutent à celles du volant (réglage du lanceur « PlayStation : SDL » pour qu'elle soit vue). 0 = le volant garde la voiture |
 | `keep_sdl` | — | Obsolète (phase 1) : `keep_sdl = 1` équivaut à `input_path = auto` ; `keep_sdl = 0` ne fait plus rien |
 | `ffb` | 1 | 1 : retour de force activé |
 | `spring` | 30 | 0 à 100 : force de rappel au centre |
 | `spring_speed` | 40 | 0 à 100 : renforcement du rappel avec la vitesse |
 | `damper` | 15 | 0 à 100 : amortissement (plus fort à l'arrêt) |
 | `rumble` | 50 | 0 à 100 : vibrations des chocs et bordures |
+| `ffb_fade_in` | 1 | Les forces montent en une seconde quand vous prenez le volant (0 = tout de suite) |
+| `ffb_guard` | 1 | Garde anti-emballement : si une force forte fait filer le volant loin du centre, elle est coupée 2 s (0 = désactivé) |
+| `ffb_invert` | 0 | 1 : inverse les forces constantes (chocs, pneus, route, suivi de la conduite auto), pour un volant qui les joue à l'envers |
+| `min_force` | 0 | 0 à 40 : remonte les petites forces à environ ce pourcentage au moins, pour les volants à courroie ou à engrenages (0 = désactivé) |
+| `soft_clip` | 1 | 1 : compresse les forces les plus fortes au lieu de les écrêter |
+| `abs_feel` | 40 | 0 à 100 : pulsation de l'ABS au freinage appuyé, au-dessus de 30 km/h (0 = désactivé) |
+| `shift_feel` | 40 | 0 à 100 : coup bref dans le volant quand une vitesse passe (0 = désactivé) |
+| `engine_feel` | 15 | 0 à 100 : vibration du moteur dans le volant, selon le régime et l'accélérateur (0 = désactivé) |
+| `stall_feel` | 50 | 0 à 100 : le volant tremble quand le moteur broute avant de caler, et pulse avec le démarreur au redémarrage (0 = désactivé) |
+| `air_feel` | 60 | 0 à 100 : volant léger quand la voiture est en l'air, choc sourd à la retombée, dont la force suit ce réglage (0 = désactivé) |
+| `feel_preset` | off | Ressenti de conduite : `off`, `sport`, `drift`, `city`, `muscle`, `supercar`, `rally`, `suv`. Module vos propres réglages (rappel, amortissement, pneus, route, vibrations, démultiplication) sans les modifier |
 | `weight_by_mass` | 1 | 1 : volant plus lourd selon la masse du véhicule (vrai volant) : rappel et amortissement × (masse / 1400 kg)^0,5, au moins 0,6 et au plus `weight_max`, toujours plus forts à l'arrêt ; tant que la masse n'est pas lue : × 1. 0 = désactivé |
 | `weight_max` | 2 | 1 à 4 : facteur maximal de masse (un bus de 10 t l'atteint ; une voiture de 1,6 t est à environ 1,06) ; le rappel ainsi alourdi plafonne à 80 % pour laisser sentir la butée et les chocs |
 | `impacts` | 1 | 1 : chocs directionnels (vrai volant) : quand la voiture est poussée (choc latéral, choc arrière, bordure), le volant donne un bref coup dans le sens où la voiture est poussée (choc sur son flanc gauche → coup vers la droite) ; un choc avant ou arrière et une bordure donnent un bref aller-retour. Détectés d'après le changement de vitesse de la voiture (position lue toutes les 4 ms environ). Pendant les ralentis du jeu (roue des armes, visée, caméra d'accident), les secousses sont jouées au ralenti ; les fausses secousses dues au changement de vitesse du temps sont filtrées. 0 = désactivé (retour de force exactement comme avant) |
@@ -115,6 +165,9 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `weather_feel` | 60 | Pluie, flaques, eau dans le volant : plus léger sur route mouillée, ça tire du côté de la roue dans l'eau et ça vibre (0 = désactivé) |
 | `boats` | 1 | Le volant barre les bateaux : accélérateur = en avant, frein = en arrière (0 = manette / clavier seulement) |
 | `boat_feel` | 60 | En bateau : vagues dans la barre, claque à la retombée, barre légère en l'air, grondement quand la coque racle le fond (0 = désactivé) |
+| `hud` | 0 | 1 : affichage de conduite en bas à droite, en voiture (masqué quand le menu est ouvert) : rapport, vitesse, compte-tours avec témoin de passage, les trois pédales, force envoyée au volant (rouge : saturation) et G-mètre |
+| `hud_mph` | 0 | 1 : la vitesse de l'affichage en mph au lieu de km/h |
+| `shift_leds` | 0 | 1 : les LED de régime du volant suivent le moteur et clignotent quand il faut passer le rapport. Logitech G27, G29, G923 (modèle PC / PlayStation) et MOZA R3, R5, R9, R12, R16, R21 (fermer MOZA Pit House : il occupe le port série des LED). Aucun autre périphérique n'est touché |
 | `probe` | 0 | 1 : journalise chaque axe et bouton (mode sonde) |
 | `probe_env` | 0 | 1 : sonde d'environnement (développement) |
 | `fake_wheel` | 0 | 1 : faux volant pour tester sans volant (manette + clavier). Conduite au clavier (en voiture) : U accélère, N freine, Y / O braquent à gauche / à droite (40 %) ; sans manette, relâcher les touches rend la direction au chemin d'origine du jeu (retour au centre à la vitesse du jeu, sans à-coup). Les chocs (`impacts`) y sont détectés et journalisés (lignes « impact: »), jamais ressentis |
@@ -169,7 +222,7 @@ with clutch, paddles, force feedback. One file to copy.
   engages the game's reverse; at a stop the brake holds the car with the handbrake (slopes, lights) until you
   release the brake or press the throttle.
 - Force feedback: centring spring that grows with speed, damping, shakes on impacts and kerbs; tyre feel (the wheel
-  goes light when the front slides), a texture off the road, flat tyres (the menu's "Tyres & road" section).
+  goes light when the front slides), a texture off the road, flat tyres (the menu's "Road & tyres" category).
 - The wheel is active only while you are the **seated driver** of a car, van, truck, bus or quad. On foot, as a
   passenger, on a bike or aircraft it sends nothing and your pad / keyboard work as usual (as a passenger only
   the jolts are felt: `passenger_impacts`).
@@ -180,11 +233,28 @@ with clutch, paddles, force feedback. One file to copy.
 ![Menu](https://raw.githubusercontent.com/kipavy/gta6-wheel/main/docs/menu.png)
 
 Press **Home** (`menu_key`), hold **View + Menu** for half a second on an Xbox pad, or press the wheel buttons of
-`menu_combo` to open the in-game menu; the same again or **B** closes it. Up/down (arrows, D-pad or the
-wheel's hat) choose a setting, left/right change it (hold to repeat), **A** or **Enter** toggles. Each change is
+`menu_combo` to open the in-game menu; the same again closes it.
+The settings are in categories (force feedback, road & tyres, impacts, steering, gearbox & clutch, driving assists,
+HUD & LEDs, controls & devices). Up/down (arrows, D-pad or the wheel's hat) choose, **A** or **Enter** opens a category,
+**B**, **Esc** or **Backspace** goes back (and closes from the first page). Inside a category, left/right change the
+setting (hold to repeat), **A** or **Enter** toggles. The menu reopens on the category last used.
+
+**Search**: with the menu open, type on the keyboard ("brake", "herbe"...) to filter every setting by name and
+description, in French or English, ignoring accents and case. Backspace deletes, Esc leaves the search. With only a
+pad or a wheel, use the categories.
+
+Each change is
 written to `gta6_wheel.ini` and applied within a second, as if you had edited the file. While the menu is open the
 D-pad, A, B, View and Menu (and the wheel's hat and its buttons mapped to them) do not reach the game; steering and
-pedals keep working. The keyboard keys still reach the game.
+pedals keep working. Neither do the keyboard keys (except Shift, Ctrl, Alt and F1 to F12). If the mod cannot hide them
+from the game (see the log), the search, Esc and Backspace are off.
+
+### Assigning controls
+
+In "Controls & devices", last row "Assign controls" (**A**): pick a control, press **A**, then move it (wheel to the right, pedal
+fully down, handbrake pulled, gear selected, paddle pressed). The device and the axis or button are written to
+`gta6_wheel.ini`. **Left** clears the assignment, **B** goes back to the settings; while it waits, the menu key or B on
+a pad cancels. The three pedals share one device, and so do the gears. Do it with the car stopped.
 
 ## Install
 
@@ -233,6 +303,13 @@ To start, only touch `probe`; everything else has defaults.
 | `gas` | Y | Throttle axis |
 | `brake` | Rz | Brake axis |
 | `clutch` | Slider0 | Clutch axis |
+| `pedals_device` | empty | Pedals on their own USB port: the device's name (or part of it), or `VID_xxxx&PID_xxxx`; `gas`, `brake` and `clutch` are read from it. Empty = the wheel. `probe = 1` lists the connected devices in the log |
+| `shifter_device` | empty | H-shifter on its own USB port (same syntax): the `shifter` buttons are read from it; paddles and every other button stay the wheel's. Empty = the wheel |
+| `handbrake_device` | empty | Handbrake on its own USB port (same syntax): `handbrake` and `handbrake_button` are read from it. Empty = the wheel |
+| `handbrake` | None | Axis of an analog handbrake (same names as `steer`, `-` inverts); `None` = no axis. Pulled past `handbrake_threshold` it applies the game's handbrake (on/off) |
+| `handbrake_threshold` | 0.5 | 0.1 to 0.95: how far the lever must be pulled |
+| `handbrake_button` | 0 | Button of a digital handbrake on `handbrake_device` (0 = none) |
+| `wheel_profile` | 1 | 1: a known wheel (Logitech G920) gets its own `gas`, `brake` and `clutch` axes (`Y-`, `Rz-`, `Slider0-`), written to the `.ini` the first time it is found, only while `steer`, `gas`, `brake` and `clutch` are still the defaults and `pedals_device` is empty; the key then turns to 0. 0 = never. After changing wheels, assign the pedals again |
 | `pedal_deadzone` | 0.03 | 0 to 0.3: resting dead zone of the pedals (Hall-sensor noise) |
 | `clutch_threshold` | 0.6 | 0.1 to 0.95: how far the clutch must be pressed to free the engine |
 | `shifter` | 0,0,0,0,0,0,0 | Wheel buttons for R,1,2,3,4,5,6 (0 = none) |
@@ -242,14 +319,39 @@ To start, only touch `probe`; everything else has defaults.
 | `default_mode` | hpattern | Mode at start: `automatic`, `sequential` or `hpattern` |
 | `require_clutch` | 0 | 1: no clutch, no gear |
 | `stall` | 1 | 1: H-pattern, the engine stalls if you let the clutch out without enough throttle or brake to a stop in gear. To restart: clutch (or neutral) and a touch of throttle |
+| `cruise_control` | 1 | 1: cruise control, does nothing while `cruise_button` is 0. `cruise_button` from 20 km/h holds the current speed; the same button, the brake, the clutch, neutral, leaving the seat, pause or the game's auto-drive cancel it. Fake wheel: key J |
+| `cruise_button` | 0 | Cruise control's wheel button (0 = none) |
+| `speed_limiter` | 1 | 1: speed limiter, does nothing while `limiter_button` is 0. `limiter_button` caps the throttle at the current speed (30 km/h at least); the same button or the brake turns it off (the throttle comes back gradually). Fake wheel: key K |
+| `limiter_button` | 0 | The speed limiter's wheel button (0 = none) |
+| `launch_control` | 1 | 1: launch control, does nothing while `launch_button` is 0. Stopped, in a forward gear, hold `launch_button` and the throttle: the engine holds its revs without driving the wheels; let go of the button with the throttle down to launch. The brake cancels. Fake wheel: key L |
+| `launch_button` | 0 | Launch control's wheel button, held (0 = none) |
+| `auto_blip` | 0 | 1: automatic throttle blip on a downshift (H-pattern or sequential, over 15 km/h), drive cut for 0.2 s |
+| `ignition_cut` | 0 | 1: throttle cut for 0.12 s on an upshift with the pedal down (H-pattern or sequential) |
+| `drift_assist` | 0 | 0 to 100: counter-steer added by the mod when the rear slides (0 = off). The wheel itself does not move |
+| `clutch_bite` | 0 | 1: clutch bite point (H-pattern or sequential): the clutch passes the torque progressively around `clutch_bite_point` instead of cutting at once at `clutch_threshold` (which stays the threshold for changing gear). The stall follows it: it only threatens once the clutch is out far enough. Fake wheel: key B = pedal part-way |
+| `clutch_bite_point` | 45 | 10 to 90: the middle of the slip zone, % of the pedal's travel (0 = pedal up) |
+| `clutch_bite_width` | 25 | 5 to 80: the width of the slip zone, % of the travel |
+| `gear_grind` | 0 | 1: H-pattern, a gear put in without the clutch grinds (the wheel shakes) and stays out until the lever is back in neutral. Unlike `require_clutch`, which waits silently and puts the gear in as soon as you declutch |
 | `buttons` | empty | Wheel button to pad button, e.g. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
 | `input_path` | auto | How the wheel reaches the game. `auto`: VODKA keeps SDL3 (every pad works, DualSense too); the wheel is one more SDL gamepad while you drive, and your pads' left stick X and triggers (and left stick Y with a real wheel) are muted then (except a PlayStation pad read by VODKA itself, which cannot be muted: leave it alone while driving); if VODKA ends up on XInput, the XInput hooks take over. `sdl`: the SDL3 way only. `xinput`: as in the first versions, VODKA forced onto XInput. Read at start only |
+| `pad_takeover` | 1 | 1: gamepad takeover. While driving, picking up a gamepad (a trigger past 30% or the left stick past half) pauses the wheel: no steering, pedals or forces. Turning the wheel 20°, pressing a pedal or a wheel button takes over again. No effect with `fake_wheel`. A PlayStation pad is by default read by VODKA itself, out of the mod's sight: it does not pause the wheel and its input adds to the wheel's (set the launcher's PlayStation input to "SDL" for the mod to see it). 0 = the wheel keeps the car |
 | `keep_sdl` | — | Deprecated (phase 1): `keep_sdl = 1` is `input_path = auto`; `keep_sdl = 0` does nothing any more |
 | `ffb` | 1 | 1: force feedback on |
 | `spring` | 30 | 0 to 100: centring spring strength |
 | `spring_speed` | 40 | 0 to 100: how much the spring grows with speed |
 | `damper` | 15 | 0 to 100: damping (heavier when parked) |
 | `rumble` | 50 | 0 to 100: shakes from impacts and kerbs |
+| `ffb_fade_in` | 1 | The forces come in over one second when you take the wheel (0 = at once) |
+| `ffb_guard` | 1 | Runaway guard: if a strong force spins the wheel away from the centre, that force is cut for 2 s (0 = off) |
+| `ffb_invert` | 0 | 1: turns the constant forces round (impacts, tyres, road, auto-drive follow), for a wheel that plays them backwards |
+| `min_force` | 0 | 0 to 40: lifts small forces to at least about this percentage, for belt and gear wheels (0 = off) |
+| `soft_clip` | 1 | 1: compresses the strongest forces instead of clipping them |
+| `abs_feel` | 40 | 0 to 100: the ABS pulse under hard braking, above 30 km/h (0 = off) |
+| `shift_feel` | 40 | 0 to 100: a short kick in the wheel when a gear engages (0 = off) |
+| `engine_feel` | 15 | 0 to 100: the engine's vibration in the wheel, with the revs and the throttle (0 = off) |
+| `stall_feel` | 50 | 0 to 100: the wheel shudders as the engine lugs before a stall, and pulses with the starter on the restart (0 = off) |
+| `air_feel` | 60 | 0 to 100: a light wheel while the car is in the air, a thump when it lands, as strong as this setting (0 = off) |
+| `feel_preset` | off | Driving feel: `off`, `sport`, `drift`, `city`, `muscle`, `supercar`, `rally`, `suv`. Scales your own settings (spring, damper, tyres, road, vibrations, steering ratio) without changing them |
 | `weight_by_mass` | 1 | 1: heavier wheel by vehicle mass (real wheel): spring and damper × (mass / 1400 kg)^0.5, at least 0.6 and at most `weight_max`, still stronger when parked; while the mass is not read: × 1. 0 = off |
 | `weight_max` | 2 | 1 to 4: the largest mass factor (a 10 t bus reaches it; a 1.6 t car is about 1.06); the spring it makes heavier stops at 80% so the end stop and impacts are still felt |
 | `impacts` | 1 | 1: directional impacts (real wheel): when the car is shoved (side hit, rear-end, kerb) the wheel gives a short kick the way the car is shoved (hit on its left side → kick to the right); a front or rear hit and a kerb give a short back-and-forth. Found from the car's velocity change (its position read about every 4 ms). During the game's slow-motion (weapon wheel, aiming, crash camera) jolts play slowed; false jolts from the time-scale change are filtered. 0 = off (force feedback exactly as before) |
@@ -267,6 +369,9 @@ To start, only touch `probe`; everything else has defaults.
 | `weather_feel` | 60 | Rain, puddles, water in the wheel: lighter on a wet road, a tug toward the wheel in the water and a shake (0 = off) |
 | `boats` | 1 | The wheel steers boats: throttle = ahead, brake = astern (0 = pad / keyboard only) |
 | `boat_feel` | 60 | In a boat: waves in the helm, a slam when the hull lands, a light helm in the air, a rumble when the hull scrapes the bottom (0 = off) |
+| `hud` | 0 | 1: driving HUD, bottom right, in a car (hidden while the menu is open): gear, speed, revs with a shift light, the three pedals, the force sent to the wheel (red: clipping) and a G-meter |
+| `hud_mph` | 0 | 1: the HUD's speed in mph instead of km/h |
+| `shift_leds` | 0 | 1: the wheel's rev LEDs follow the engine and flash when it is time to shift. Logitech G27, G29, G923 (PC / PlayStation model) and MOZA R3, R5, R9, R12, R16, R21 (close MOZA Pit House: it holds the LEDs' serial port). No other device is written to |
 | `probe` | 0 | 1: log every axis and button (probe mode) |
 | `probe_env` | 0 | 1: environment probe (development) |
 | `fake_wheel` | 0 | 1: fake wheel to test without a wheel (pad + keyboard). Keyboard driving (in the car): U gas, N brake, Y / O steer left / right (40%); with no pad, releasing the keys hands the steering back to the game's own path (back to centre at the game's pace, no jolt). Impacts (`impacts`) are detected and logged ("impact:" lines), never felt |

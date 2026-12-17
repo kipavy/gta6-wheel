@@ -35,8 +35,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub struct Frame {
     pub lang: Lang,
     pub selected: usize,
-    /// `menu_key` (named in the footer: it closes the menu).
-    pub menu_key: u8,
+    /// The page's heading (empty: none).
+    pub heading: String,
+    /// The footer line (the keys of the page shown).
+    pub footer: String,
     pub rows: Vec<Row>,
 }
 
@@ -89,7 +91,7 @@ pub fn set(game: usize, frame: Option<Frame>) {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
@@ -170,7 +172,7 @@ fn run() {
 }
 
 /// The game window's client rect on screen: x, y, width, height (`None`: gone or empty).
-fn client_rect(game: HWND) -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn client_rect(game: HWND) -> Option<(i32, i32, i32, i32)> {
     let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     let mut pt = POINT { x: 0, y: 0 };
     // SAFETY: plain queries with valid out pointers; a stale handle only makes them fail.
@@ -180,19 +182,19 @@ fn client_rect(game: HWND) -> Option<(i32, i32, i32, i32)> {
 }
 
 /// A 32-bit top-down DIB section selected into its own memory DC.
-struct Surface {
-    dc: HDC,
+pub(crate) struct Surface {
+    pub(crate) dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
     /// The DC's own font, selected back before any of ours is deleted.
     font0: HGDIOBJ,
     bits: *mut u32,
-    w: i32,
-    h: i32,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
 }
 
 impl Surface {
-    fn new(w: i32, h: i32) -> Option<Surface> {
+    pub(crate) fn new(w: i32, h: i32) -> Option<Surface> {
         // SAFETY: GDI object creation with valid arguments; every object is released on failure or in Drop.
         unsafe {
             let screen = GetDC(core::ptr::null_mut());
@@ -223,14 +225,14 @@ impl Surface {
         }
     }
 
-    fn pixels(&mut self) -> &mut [u32] {
+    pub(crate) fn pixels(&mut self) -> &mut [u32] {
         let n = (self.w.max(0) as usize) * (self.h.max(0) as usize);
         // SAFETY: the DIB section holds w * h 32-bit pixels for as long as the bitmap lives (as long as self).
         unsafe { core::slice::from_raw_parts_mut(self.bits, n) }
     }
 
     /// Selects the DC's own font back (none of ours stays selected in it).
-    fn restore_font(&self) {
+    pub(crate) fn restore_font(&self) {
         if !self.font0.is_null() {
             // SAFETY: our DC and the font it was created with.
             unsafe { SelectObject(self.dc, self.font0) };
@@ -260,7 +262,7 @@ struct Fonts {
     value: HFONT,
 }
 
-fn font(px: i32, weight: i32) -> HFONT {
+pub(crate) fn font(px: i32, weight: i32) -> HFONT {
     // SAFETY: a zeroed LOGFONTW is valid; the face name fits its 32 units.
     unsafe {
         let mut lf: LOGFONTW = core::mem::zeroed();
@@ -310,10 +312,10 @@ const PINK: u32 = 0xFF2E88;
 const TEAL: u32 = 0x2EE6D6;
 
 /// Premultiplied-alpha pixels to draw on.
-struct Canvas<'a> {
-    px: &'a mut [u32],
-    w: i32,
-    h: i32,
+pub(crate) struct Canvas<'a> {
+    pub(crate) px: &'a mut [u32],
+    pub(crate) w: i32,
+    pub(crate) h: i32,
 }
 
 impl Canvas<'_> {
@@ -333,7 +335,7 @@ impl Canvas<'_> {
     }
 
     /// A rounded rectangle, antialiased edges.
-    fn round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, rgb: u32, a: u32) {
+    pub(crate) fn round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, rgb: u32, a: u32) {
         let (x0, y0, x1, y1) = (x as f32, y as f32, (x + w) as f32, (y + h) as f32);
         let r = r.min(w as f32 / 2.0).min(h as f32 / 2.0).max(0.0);
         for py in y.max(0)..(y + h).min(self.h) {
@@ -370,7 +372,7 @@ impl Canvas<'_> {
     }
 
     /// The scratch's text coverage (`mask`, `mw` pixels wide; w x h from its top left) drawn at (x, y).
-    fn coverage(&mut self, mask: &[u32], mw: i32, w: i32, h: i32, x: i32, y: i32, rgb: u32) {
+    pub(crate) fn coverage(&mut self, mask: &[u32], mw: i32, w: i32, h: i32, x: i32, y: i32, rgb: u32) {
         for j in 0..h {
             for i in 0..w {
                 let Some(&m) = mask.get(j as usize * mw.max(0) as usize + i as usize) else { continue };
@@ -516,13 +518,16 @@ impl Painter {
         let pad = s(28.0);
         let header_h = s(26.0) + s(40.0) + s(14.0);
         let line_h = s(3.0);
-        // Six groups and 20 rows fit a 1080p client area (about 1030 px tall).
-        let group_h = s(30.0);
-        let row_h = s(34.0);
+        // Rows that do not all fit scroll with the selection; a search result has its category under it.
+        let group_h = if f.heading.is_empty() { 0 } else { s(36.0) };
+        let sub_h = if f.rows.iter().any(|r| r.sub.is_some()) { s(16.0) } else { 0 };
+        let row_h = s(34.0) + sub_h;
+        let line1 = s(34.0);
         let hint_h = s(22.0);
         let footer_h = s(16.0) + s(40.0);
-        let groups = 1 + f.rows.windows(2).filter(|p| p.first().map(|a| a.group) != p.get(1).map(|b| b.group)).count() as i32;
-        let panel_h = (header_h + line_h + s(8.0) + groups * group_h + f.rows.len() as i32 * row_h + hint_h + footer_h)
+        let fixed_h = header_h + line_h + s(8.0) + group_h + hint_h + footer_h;
+        let (first, end) = menu::visible_rows(f.rows.len(), f.selected, h - fixed_h, row_h);
+        let panel_h = (fixed_h + (end - first) as i32 * row_h)
             .min(h)
             .max(1);
         // Where the panel sits in the client rect: the left third, vertically centred.
@@ -575,15 +580,11 @@ impl Painter {
         }
         yy += line_h + s(8.0);
 
-        // Rows, grouped.
-        let mut last_group = None;
-        for (i, row) in f.rows.iter().enumerate() {
-            if last_group != Some(row.group) {
-                last_group = Some(row.group);
-                let title = row.group.title(f.lang).to_uppercase();
-                self.text(&title, f_group, GREY, (cx0, yy + s(10.0), content_w, group_h - s(10.0)));
-                yy += group_h;
-            }
+        if !f.heading.is_empty() {
+            self.text(&f.heading, f_value, TEAL, (cx0, yy, content_w, group_h - s(4.0)));
+            yy += group_h;
+        }
+        for (i, row) in f.rows.iter().enumerate().take(end).skip(first) {
             let selected = i == f.selected;
             let this_h = if selected { row_h + hint_h } else { row_h };
             if selected {
@@ -597,16 +598,23 @@ impl Painter {
                 Tone::On => TEAL,
                 Tone::Off => DIM,
                 Tone::Plain => WHITE,
+                Tone::Link => GREY,
             };
+            let changes = selected && row.tone != Tone::Link;
             let vw = self.measure(&row.value, f_value);
-            let arrows = if selected { s(22.0) } else { 0 };
+            let arrows = if changes { s(22.0) } else { 0 };
             let vx = cx1 - arrows - vw;
-            self.text(row.label, f_label, WHITE, (cx0, yy, (vx - cx0 - s(12.0)).max(1), row_h));
-            self.text(&row.value, f_value, value_rgb, (vx, yy, vw + 2, row_h));
-            if selected {
+            self.text(row.label, f_label, WHITE, (cx0, yy, (vx - cx0 - s(12.0)).max(1), line1));
+            if let Some(sub) = row.sub {
+                self.text(&sub.to_uppercase(), f_group, DIM, (cx0, yy + line1 - s(7.0), content_w, sub_h + s(2.0)));
+            }
+            self.text(&row.value, f_value, value_rgb, (vx, yy, vw + 2, line1));
+            if changes {
                 let aw = self.measure("‹", f_value);
-                self.text("‹", f_value, PINK, (vx - s(10.0) - aw, yy, aw + 2, row_h));
-                self.text("›", f_value, PINK, (cx1 - aw, yy, aw + 2, row_h));
+                self.text("‹", f_value, PINK, (vx - s(10.0) - aw, yy, aw + 2, line1));
+                self.text("›", f_value, PINK, (cx1 - aw, yy, aw + 2, line1));
+            }
+            if selected {
                 self.text(row.hint, f_small, GREY, (cx0, yy + row_h - s(6.0), content_w, hint_h));
             }
             yy += this_h;
@@ -622,7 +630,7 @@ impl Painter {
             c.round_rect(cx0, yy, content_w, s(1.0).max(1), 0.0, 0xFFFFFF, 30);
         }
         yy += s(4.0);
-        self.text(&menu::footer(f.lang, f.menu_key), f_small, GREY, (cx0, yy, content_w, s(40.0)));
+        self.text(&f.footer, f_small, GREY, (cx0, yy, content_w, s(40.0)));
 
         // On screen.
         let Some(sf) = self.surface.as_ref() else { return false };

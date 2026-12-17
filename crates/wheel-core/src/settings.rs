@@ -80,6 +80,17 @@ pub struct Settings {
     pub axis_gas: AxisMap,
     pub axis_brake: AxisMap,
     pub axis_clutch: AxisMap,
+    /// The opened wheel's built-in pedal axes may be written in, once, over untouched defaults ([`crate::profiles`]).
+    pub wheel_profile: bool,
+    /// The device the pedals, the H-shifter's positions and the handbrake are read from; empty = the wheel.
+    pub pedals_device: String,
+    pub shifter_device: String,
+    pub handbrake_device: String,
+    /// The handbrake lever's axis (None = no axis) and the travel from which it is pulled.
+    pub axis_handbrake: AxisMap,
+    pub handbrake_threshold: f32,
+    /// The handbrake's button on `handbrake_device` (0 = none).
+    pub handbrake_button: u8,
     pub pedal_deadzone: f32,
     pub clutch_threshold: f32,
     /// Buttons for R,1..6; 0 = none.
@@ -91,6 +102,26 @@ pub struct Settings {
     pub require_clutch: bool,
     /// H-pattern: letting the clutch out without enough throttle, or braking to a stop in gear, stalls the engine.
     pub stall: bool,
+    /// Picking up a gamepad pauses the wheel; touching the wheel takes over again.
+    pub pad_takeover: bool,
+    /// Driving assists (cruise, limiter and launch on but inert until a button is bound; the rest off), and the wheel buttons of those that need one (0 = none).
+    pub cruise_control: bool,
+    pub cruise_button: u8,
+    pub speed_limiter: bool,
+    pub limiter_button: u8,
+    pub launch_control: bool,
+    pub launch_button: u8,
+    pub auto_blip: bool,
+    pub ignition_cut: bool,
+    /// Counter-steer added in a slide, 0..100.
+    pub drift_assist: u32,
+    /// The clutch slips progressively around the bite point instead of switching at `clutch_threshold`.
+    pub clutch_bite: bool,
+    /// The middle of the bite zone and its width, % of the pedal's travel.
+    pub clutch_bite_point: u32,
+    pub clutch_bite_width: u32,
+    /// H-pattern: a gear entered without the clutch grinds and stays out.
+    pub gear_grind: bool,
     /// Wheel button -> XInput bit.
     pub buttons: Vec<(u8, u16)>,
     pub ffb: bool,
@@ -98,6 +129,28 @@ pub struct Settings {
     pub spring_speed: u32,
     pub damper: u32,
     pub rumble: u32,
+    /// The forces fade in over a second when the wheel is taken.
+    pub ffb_fade_in: bool,
+    /// The constant force is cut for 2 s when it spins the rim away from the centre.
+    pub ffb_guard: bool,
+    /// The constant force turned round, for a device that plays it backwards.
+    pub ffb_invert: bool,
+    /// 0..40 (%): the constant force's smallest size, for belt and gear wheels that swallow small forces; 0 = off.
+    pub min_force: u32,
+    /// The strongest constant forces are compressed into the room left instead of clipped.
+    pub soft_clip: bool,
+    /// ABS pulse under hard braking at speed, 0..100.
+    pub abs_feel: u32,
+    /// A short kick when a gear engages, 0..100.
+    pub shift_feel: u32,
+    /// The engine's vibration with the revs, 0..100.
+    pub engine_feel: u32,
+    /// A shudder before the engine stalls and the starter when it is restarted, 0..100.
+    pub stall_feel: u32,
+    /// A light wheel while a car is in the air and a thump when it lands, 0..100.
+    pub air_feel: u32,
+    /// Driving-feel preset: scales the force feedback and the steering ratio above and below, at run time only.
+    pub feel_preset: crate::preset::FeelPreset,
     /// The spring and damper grow with the vehicle's mass (real wheel, once the mass is read); 0 = off (as before).
     pub weight_by_mass: bool,
     /// The largest mass weight factor (1..4).
@@ -133,6 +186,11 @@ pub struct Settings {
     pub boats: bool,
     /// Waves, slams and scraping through the wheel in a boat, 0..100.
     pub boat_feel: u32,
+    /// The driving HUD (off by default), and its speed in mph instead of km/h.
+    pub hud: bool,
+    pub hud_mph: bool,
+    /// Rev shift LEDs on supported Logitech and MOZA wheels (off by default).
+    pub shift_leds: bool,
     pub probe: bool,
     pub probe_env: bool,
     pub fake_wheel: bool,
@@ -184,6 +242,13 @@ fn builtin() -> Settings {
         axis_gas: am(Axis::Y),
         axis_brake: am(Axis::Rz),
         axis_clutch: am(Axis::Slider0),
+        wheel_profile: true,
+        pedals_device: String::new(),
+        shifter_device: String::new(),
+        handbrake_device: String::new(),
+        axis_handbrake: am(Axis::None),
+        handbrake_threshold: 0.5,
+        handbrake_button: 0,
         pedal_deadzone: 0.03,
         clutch_threshold: 0.6,
         shifter: [0; 7],
@@ -193,12 +258,37 @@ fn builtin() -> Settings {
         default_mode: GearMode::HPattern,
         require_clutch: false,
         stall: true,
+        pad_takeover: true,
+        cruise_control: true,
+        cruise_button: 0,
+        speed_limiter: true,
+        limiter_button: 0,
+        launch_control: true,
+        launch_button: 0,
+        auto_blip: false,
+        ignition_cut: false,
+        drift_assist: 0,
+        clutch_bite: false,
+        clutch_bite_point: 45,
+        clutch_bite_width: 25,
+        gear_grind: false,
         buttons: Vec::new(),
         ffb: true,
         spring: 30,
         spring_speed: 40,
         damper: 15,
         rumble: 50,
+        ffb_fade_in: true,
+        ffb_guard: true,
+        ffb_invert: false,
+        min_force: 0,
+        soft_clip: true,
+        abs_feel: 40,
+        shift_feel: 40,
+        engine_feel: 15,
+        stall_feel: 50,
+        air_feel: 60,
+        feel_preset: crate::preset::FeelPreset::Off,
         weight_by_mass: true,
         weight_max: 2.0,
         impacts: true,
@@ -216,6 +306,9 @@ fn builtin() -> Settings {
         weather_feel: 60,
         boats: true,
         boat_feel: 60,
+        hud: false,
+        hud_mph: false,
+        shift_leds: false,
         probe: false,
         probe_env: false,
         fake_wheel: false,
@@ -404,6 +497,13 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "gas" => s.axis_gas = parse_axis(v)?,
         "brake" => s.axis_brake = parse_axis(v)?,
         "clutch" => s.axis_clutch = parse_axis(v)?,
+        "wheel_profile" => s.wheel_profile = parse_bool(v)?,
+        "pedals_device" => s.pedals_device = v.to_string(),
+        "shifter_device" => s.shifter_device = v.to_string(),
+        "handbrake_device" => s.handbrake_device = v.to_string(),
+        "handbrake" => s.axis_handbrake = parse_axis(v)?,
+        "handbrake_threshold" => s.handbrake_threshold = parse_f32(v, 0.1, 0.95)?,
+        "handbrake_button" => s.handbrake_button = parse_u8(v)?,
         "pedal_deadzone" => s.pedal_deadzone = parse_f32(v, 0.0, 0.3)?,
         "clutch_threshold" => s.clutch_threshold = parse_f32(v, 0.1, 0.95)?,
         "shifter" => s.shifter = parse_shifter(v)?,
@@ -413,12 +513,37 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "default_mode" => s.default_mode = parse_mode(v)?,
         "require_clutch" => s.require_clutch = parse_bool(v)?,
         "stall" => s.stall = parse_bool(v)?,
+        "cruise_control" => s.cruise_control = parse_bool(v)?,
+        "cruise_button" => s.cruise_button = parse_u8(v)?,
+        "speed_limiter" => s.speed_limiter = parse_bool(v)?,
+        "limiter_button" => s.limiter_button = parse_u8(v)?,
+        "launch_control" => s.launch_control = parse_bool(v)?,
+        "launch_button" => s.launch_button = parse_u8(v)?,
+        "auto_blip" => s.auto_blip = parse_bool(v)?,
+        "ignition_cut" => s.ignition_cut = parse_bool(v)?,
+        "drift_assist" => s.drift_assist = parse_pct(v)?,
+        "clutch_bite" => s.clutch_bite = parse_bool(v)?,
+        "clutch_bite_point" => s.clutch_bite_point = parse_f32(v, 10.0, 90.0)?.round() as u32,
+        "clutch_bite_width" => s.clutch_bite_width = parse_f32(v, 5.0, 80.0)?.round() as u32,
+        "gear_grind" => s.gear_grind = parse_bool(v)?,
         "buttons" => s.buttons = parse_buttons(v)?,
+        "pad_takeover" => s.pad_takeover = parse_bool(v)?,
         "ffb" => s.ffb = parse_bool(v)?,
         "spring" => s.spring = parse_pct(v)?,
         "spring_speed" => s.spring_speed = parse_pct(v)?,
         "damper" => s.damper = parse_pct(v)?,
         "rumble" => s.rumble = parse_pct(v)?,
+        "ffb_fade_in" => s.ffb_fade_in = parse_bool(v)?,
+        "ffb_guard" => s.ffb_guard = parse_bool(v)?,
+        "ffb_invert" => s.ffb_invert = parse_bool(v)?,
+        "min_force" => s.min_force = parse_f32(v, 0.0, 40.0)?.round() as u32,
+        "soft_clip" => s.soft_clip = parse_bool(v)?,
+        "abs_feel" => s.abs_feel = parse_pct(v)?,
+        "shift_feel" => s.shift_feel = parse_pct(v)?,
+        "engine_feel" => s.engine_feel = parse_pct(v)?,
+        "stall_feel" => s.stall_feel = parse_pct(v)?,
+        "air_feel" => s.air_feel = parse_pct(v)?,
+        "feel_preset" => s.feel_preset = crate::preset::FeelPreset::parse(v)?,
         "weight_by_mass" => s.weight_by_mass = parse_bool(v)?,
         "weight_max" => s.weight_max = parse_f32(v, 1.0, 4.0)?,
         "impacts" => s.impacts = parse_bool(v)?,
@@ -441,6 +566,9 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
             let p = parse_f32(v, 0.0, PCT_MAX as f32)?;
             s.weather_feel = p.round() as u32;
         }
+        "hud" => s.hud = parse_bool(v)?,
+        "hud_mph" => s.hud_mph = parse_bool(v)?,
+        "shift_leds" => s.shift_leds = parse_bool(v)?,
         "probe" => s.probe = parse_bool(v)?,
         "probe_env" => s.probe_env = parse_bool(v)?,
         "fake_wheel" => s.fake_wheel = parse_bool(v)?,
@@ -534,10 +662,27 @@ steer = X
 gas = Y
 brake = Rz
 clutch = Slider0
+# 1: a wheel the mod knows (Logitech G920) gets its own gas, brake and clutch axes written above the first time it is
+# found, only while steer, gas, brake and clutch are still the defaults; this line then turns to 0. 0 = never.
+wheel_profile = 1
 # 0..0.3
 pedal_deadzone = 0.03
 # 0.1..0.95
 clutch_threshold = 0.6
+
+[devices]
+# Pedals, an H-shifter or a handbrake plugged in on their own USB port: the device's name (part of it is enough) or
+# VID_xxxx&PID_xxxx; empty = the wheel itself. probe = 1 lists the connected devices in gta6_wheel.log.
+# pedals_device: gas, brake and clutch above are read from it. shifter_device: the shifter buttons below are read from
+# it (paddles and every other button stay on the wheel).
+pedals_device =
+shifter_device =
+handbrake_device =
+# The handbrake lever: its axis (same names as above, None = no axis) and how far it must be pulled (0.1..0.95), and/or
+# a button on handbrake_device (0 = none). Pulled = the game's handbrake (pad A).
+handbrake = None
+handbrake_threshold = 0.5
+handbrake_button = 0
 
 [gearbox]
 # Wheel buttons for R,1,2,3,4,5,6 (0 = none)
@@ -552,6 +697,36 @@ require_clutch = 0
 # stall = 1 (H-pattern only): the engine stalls if you let the clutch out without enough throttle or brake to a
 # stop in gear. To restart: clutch in (or neutral) and a touch of throttle.
 stall = 1
+# clutch_bite = 1: the clutch slips progressively around the bite point (manual modes) instead of switching at
+# clutch_threshold. clutch_bite_point 10..90 is the middle of the slip zone and clutch_bite_width 5..80 its width, both
+# in % of the pedal's travel (0 = pedal up).
+clutch_bite = 0
+clutch_bite_point = 45
+clutch_bite_width = 25
+# gear_grind = 1 (H-pattern only): a gear put in without the clutch grinds and stays out until the lever is back in
+# neutral. (require_clutch waits silently and puts the gear in once you press the clutch.)
+gear_grind = 0
+
+[assists]
+# Driving assists. Cruise control, the speed limiter and launch control are on but do nothing until you give them a
+# wheel button (*_button); auto_blip, ignition_cut and drift_assist are off. They let go at once when you leave the seat, pause, leave the game window or
+# the game's auto-drive takes over; the brake cancels cruise control, the speed limiter and launch control.
+# cruise_control: press cruise_button from 20 km/h to hold the current speed; press again, brake or clutch to cancel.
+cruise_control = 1
+cruise_button = 0
+# speed_limiter: press limiter_button to cap the throttle at the current speed (at least 30 km/h); again or brake: off.
+speed_limiter = 1
+limiter_button = 0
+# launch_control: stopped in a forward gear, hold launch_button and the throttle: the drive is cut and the revs held;
+# let go of the button with the throttle down to launch.
+launch_control = 1
+launch_button = 0
+# auto_blip: a short throttle blip (drive cut meanwhile) on a downshift. ignition_cut: a short throttle cut on an
+# upshift under power. Manual modes only.
+auto_blip = 0
+ignition_cut = 0
+# 0..100 : counter-steer added by the mod when the rear slides (0 = off)
+drift_assist = 0
 
 [buttons]
 # Wheel button -> pad button, e.g. 1=A,2=B (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW)
@@ -565,6 +740,10 @@ buttons =
 # xinput = as phase 1: VODKA forced onto XInput (pads only SDL3 sees, e.g. Switch Pro, are then not seen).
 # (keep_sdl, from phase 1, is deprecated: keep_sdl = 1 means input_path = auto.)
 input_path = auto
+# 1 = picking up a gamepad (a trigger or the left stick) pauses the wheel: no steering, pedals or forces from it until
+# you turn the wheel, press a pedal or a wheel button. 0 = the wheel keeps the car. A PlayStation pad read by VODKA
+# itself is not seen by the mod and never pauses the wheel.
+pad_takeover = 1
 
 [ffb]
 ffb = 1
@@ -573,6 +752,29 @@ spring = 30
 spring_speed = 40
 damper = 15
 rumble = 50
+# Safety (real wheel). ffb_fade_in = 1: the forces come in over one second when you take the wheel.
+# ffb_guard = 1: if a strong force spins the wheel away from the centre and it keeps running, that force is cut for 2 s
+# (logged; if it happens while driving straight, make impact_strength negative).
+ffb_fade_in = 1
+ffb_guard = 1
+# ffb_invert = 1: turns the constant forces round (impacts, tyres, road, auto-drive follow), for a wheel that plays them
+# backwards. min_force 0..40: lifts small constant forces to at least about this %, for belt and gear wheels that
+# swallow them. soft_clip = 1: the strongest forces are compressed instead of clipped flat.
+ffb_invert = 0
+min_force = 0
+soft_clip = 1
+# Vibrations of the car itself, 0..100 each (0 = off). abs_feel: a pulse under hard braking above 30 km/h.
+# shift_feel: a short kick when a gear engages. engine_feel: the engine, faster with the revs.
+abs_feel = 40
+shift_feel = 40
+engine_feel = 15
+# stall_feel 0..100: the wheel shudders as the engine lugs before a stall, and pulses with the starter on the restart.
+# air_feel 0..100: a car in the air makes the wheel light (any value over 0), and landing gives a thump. 0 = off.
+stall_feel = 50
+air_feel = 60
+# Driving feel: off | sport | drift | city | muscle | supercar | rally | suv. Scales your own spring, damper, tyre,
+# road and vibration values and the steering ratio while selected; the values in this file are not changed.
+feel_preset = off
 # Heavier wheel by vehicle mass (real wheel): spring and damper x (mass / 1400 kg)^0.5, at least 0.6 and at most
 # weight_max (1..4), still stronger when parked as above. Until the mass is read: x1. 0 = off.
 weight_by_mass = 1
@@ -621,6 +823,19 @@ weather_feel = 60
 boats = 1
 # boat_feel 0..100: waves in the helm, a slam when the hull lands, a rumble when it scrapes the bottom (0 = off).
 boat_feel = 60
+
+[hud]
+# hud = 1: a driving display over the game, bottom right, while you drive a car (hidden while the menu is open): gear,
+# speed, revs with a shift light, the three pedals, the force sent to the wheel (red: clipping) and a G-meter.
+hud = 0
+# hud_mph = 1: the speed in mph instead of km/h.
+hud_mph = 0
+
+[leds]
+# shift_leds = 1: the rev LEDs on the wheel follow the engine and flash when it is time to shift. Logitech G27, G29,
+# G923 (PC / PlayStation model) and MOZA R3, R5, R9, R12, R16, R21 (close MOZA Pit House while playing: it holds the
+# serial port the LEDs use). Other devices are never written to.
+shift_leds = 0
 
 [debug]
 probe = 0
@@ -863,6 +1078,30 @@ mod tests {
         assert_eq!(s.spring, 30);
         assert_eq!(s.axis_steer.axis, Axis::X);
         assert_eq!(w.len(), 4);
+    }
+
+    #[test]
+    fn device_keys_are_off_by_default_and_parse() {
+        let d = Settings::default();
+        assert!(d.pedals_device.is_empty() && d.shifter_device.is_empty() && d.handbrake_device.is_empty());
+        assert_eq!((d.axis_handbrake.axis, d.handbrake_threshold, d.handbrake_button), (Axis::None, 0.5, 0));
+        let (s, w) = Settings::parse(
+            "pedals_device = VID_30B7&PID_1001\nshifter_device = TH8A\nhandbrake_device = hand brake\nhandbrake = Rx-\nhandbrake_threshold = 0.3\nhandbrake_button = 2",
+        );
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!((s.pedals_device.as_str(), s.shifter_device.as_str(), s.handbrake_device.as_str()), ("VID_30B7&PID_1001", "TH8A", "hand brake"));
+        assert_eq!((s.axis_handbrake, s.handbrake_threshold, s.handbrake_button), (AxisMap { axis: Axis::Rx, invert: true }, 0.3, 2));
+        let (s, w) = Settings::parse("handbrake = W\nhandbrake_threshold = 0\nhandbrake_button = x");
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn pad_takeover_is_on_by_default_and_parses() {
+        assert!(Settings::default().pad_takeover);
+        let (s, w) = Settings::parse("pad_takeover = 0");
+        assert!(!s.pad_takeover && w.is_empty(), "{w:?}");
+        assert!(Settings::DEFAULT_INI.contains("\npad_takeover = 1\n"), "documented in the default ini");
     }
 
     #[test]
@@ -1150,11 +1389,70 @@ mod tests {
     }
 
     #[test]
+    fn hud_is_off_by_default_and_parses() {
+        let d = Settings::default();
+        assert!(!d.hud && !d.hud_mph);
+        let (s, w) = Settings::parse("hud = 1\nhud_mph = 1");
+        assert!(s.hud && s.hud_mph && w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn shift_leds_are_off_by_default_and_parse() {
+        assert!(!Settings::default().shift_leds);
+        let (s, w) = Settings::parse("shift_leds = 1");
+        assert!(s.shift_leds && w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn integration_defaults_match_the_default_ini() {
+        let (s, w) = Settings::parse(Settings::DEFAULT_INI);
+        assert!(w.is_empty(), "{w:?}");
+        let d = Settings::default();
+        for x in [&s, &d] {
+            assert!(x.ffb_fade_in && x.ffb_guard && x.soft_clip && x.pad_takeover && x.stall);
+            assert_eq!((x.abs_feel, x.shift_feel, x.engine_feel, x.stall_feel, x.air_feel), (40, 40, 15, 50, 60));
+            assert!(x.cruise_control && x.speed_limiter && x.launch_control);
+            assert_eq!((x.cruise_button, x.limiter_button, x.launch_button), (0, 0, 0));
+            assert!(!x.auto_blip && !x.ignition_cut && !x.clutch_bite && !x.gear_grind);
+            assert!(!x.hud && !x.ffb_invert && !x.shift_leds);
+            assert_eq!((x.drift_assist, x.min_force), (0, 0));
+            assert_eq!(x.feel_preset, crate::preset::FeelPreset::Off);
+        }
+    }
+
+    #[test]
     fn stall_is_on_by_default_and_parses() {
         assert!(Settings::default().stall);
         let (s, w) = Settings::parse("stall = 0");
         assert!(!s.stall && w.is_empty(), "{w:?}");
         assert!(Settings::DEFAULT_INI.contains("\nstall = 1\n"), "documented in the default ini");
+    }
+
+    #[test]
+    fn assist_defaults_and_parse() {
+        let d = Settings::default();
+        assert!(d.cruise_control && d.speed_limiter && d.launch_control);
+        assert!(!d.auto_blip && !d.ignition_cut && d.drift_assist == 0);
+        assert_eq!(crate::assists::consumed(&d), 0);
+        assert_eq!((d.cruise_button, d.limiter_button, d.launch_button), (0, 0, 0));
+        let (s, w) = Settings::parse(
+            "cruise_control = 1\ncruise_button = 7\nspeed_limiter = 1\nlimiter_button = 8\nlaunch_control = 1\nlaunch_button = 9\nauto_blip = 1\nignition_cut = 1\ndrift_assist = 40",
+        );
+        assert!(w.is_empty(), "{w:?}");
+        assert!(s.cruise_control && s.speed_limiter && s.launch_control && s.auto_blip && s.ignition_cut);
+        assert_eq!((s.cruise_button, s.limiter_button, s.launch_button, s.drift_assist), (7, 8, 9, 40));
+    }
+
+    #[test]
+    fn clutch_bite_and_grind_are_off_by_default_and_parse_with_ranges() {
+        let d = Settings::default();
+        assert!(!d.clutch_bite && !d.gear_grind);
+        let (s, w) = Settings::parse("clutch_bite = 1\nclutch_bite_point = 60\nclutch_bite_width = 15\ngear_grind = 1");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!((s.clutch_bite, s.clutch_bite_point, s.clutch_bite_width, s.gear_grind), (true, 60, 15, true));
+        let (s, w) = Settings::parse("clutch_bite_point = 95\nclutch_bite_width = 0");
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert_eq!(s, Settings::default());
     }
 
     #[test]

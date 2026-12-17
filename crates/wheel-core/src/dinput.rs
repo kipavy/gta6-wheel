@@ -174,11 +174,13 @@ impl Probe {
 }
 
 #[cfg(windows)]
-pub use win::{Wheel, HWND};
+pub use win::{Aux, Scanner, Wheel, HWND};
 
 #[cfg(windows)]
 mod win {
-    use super::{choose, Choice, Dev, Probe};
+    use super::{choose, is_xbox_pad, pick, Choice, Dev, Probe};
+    use crate::bind::Source;
+    use crate::devices::{pick_aux, Extra};
     use crate::ffb::{shake_period, Paced, DEFAULT_SHAKE_PERIOD_US};
     use crate::log;
     use crate::settings::{Axis, Settings};
@@ -407,6 +409,16 @@ mod win {
     /// The constant-force "created" line is logged once per session, not on every device reopen.
     static CONSTANT_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+    /// "Second periodic effect created / refused" is logged once per session.
+    static ROAD_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ROAD_REFUSED_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    fn road_refused(what: &str, e: &Error) {
+        if !ROAD_REFUSED_TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::line(format!("ffb: second sine effect {what} ({e}): the road texture shares the vibration effect"));
+        }
+    }
+
     /// The force-feedback effects (each one optional: a device may refuse one).
     struct Fx {
         spring: Option<IDirectInputEffect>,
@@ -424,6 +436,12 @@ mod win {
         constant: Option<IDirectInputEffect>,
         constant_tried: bool,
         constant_sent: Paced<i32>,
+        /// The road texture's own sine: created the first time it is wanted (never with `road_feel = 0`), tried once
+        /// per opened device; None with `road_tried`: the device refused it, the texture shares `shake`.
+        road: Option<IDirectInputEffect>,
+        road_tried: bool,
+        road_sent: Paced<(u32, u32)>,
+        road_period: u32,
         /// The steering axis the effects are on (an offset in our data format).
         axis_ofs: u32,
         /// Time origin of the pacing.
@@ -432,7 +450,38 @@ mod win {
 
     impl Fx {
         fn all(&self) -> impl Iterator<Item = &IDirectInputEffect> {
-            self.spring.iter().chain(self.damper.iter()).chain(self.shake.iter()).chain(self.constant.iter())
+            self.spring.iter().chain(self.damper.iter()).chain(self.shake.iter()).chain(self.constant.iter()).chain(self.road.iter())
+        }
+
+        /// Whether the road texture has its own effect, creating it (at zero) and starting it the first time it is
+        /// `wanted`. The constant force is created first: on a device short of effect slots it matters more.
+        fn road(&mut self, device: &IDirectInputDevice8W, wanted: bool) -> bool {
+            if wanted && !self.road_tried && self.shake.is_some() {
+                self.constant(device);
+                let mut p = periodic(0, DEFAULT_SHAKE_PERIOD_US);
+                let size = size_of::<DIPERIODIC>() as u32;
+                let made = create_effect(device, &GUID_Sine, self.axis_ofs, (&mut p as *mut DIPERIODIC).cast(), size)
+                    // SAFETY: an effect of our device, which is acquired (checked by the caller). A device out of
+                    // slots may only say so here.
+                    .and_then(|e| unsafe { e.Start(1, 0) }.map(|()| e));
+                match made {
+                    Ok(e) => {
+                        self.road_tried = true;
+                        self.road_sent.reset();
+                        self.road = Some(e);
+                        if !ROAD_TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            log::line("ffb: second sine effect created: the road texture has its own vibration effect");
+                        }
+                    }
+                    // Focus lost this instant: tried again once reacquired.
+                    Err(e) if is_lost(e.code()) => {}
+                    Err(e) => {
+                        self.road_tried = true;
+                        road_refused("refused", &e);
+                    }
+                }
+            }
+            self.road.is_some()
         }
 
         /// The constant-force effect, created (at zero) and started the first time it is needed.
@@ -461,10 +510,18 @@ mod win {
         }
 
         fn start(&mut self) {
+            // SAFETY: an effect of our device, which has just been acquired.
+            if let Some(Err(e)) = self.road.as_ref().map(|x| unsafe { x.Start(1, 0) }) {
+                if !is_lost(e.code()) {
+                    self.road = None;
+                    road_refused("not restarted", &e);
+                }
+            }
             for e in self.all() {
                 // SAFETY: an effect of our device, which has just been acquired.
                 let _ = unsafe { e.Start(1, 0) };
             }
+            self.road_sent.reset();
             self.spring_sent.reset();
             self.damper_sent.reset();
             self.shake_sent.reset();
@@ -507,6 +564,10 @@ mod win {
             constant: None,
             constant_tried: false,
             constant_sent: Paced::default(),
+            road: None,
+            road_tried: false,
+            road_sent: Paced::default(),
+            road_period: DEFAULT_SHAKE_PERIOD_US,
             axis_ofs,
             epoch: Instant::now(),
         }
@@ -717,6 +778,26 @@ mod win {
                 log::line(&msg);
                 self.last_note = msg;
             }
+        }
+
+        /// The opened wheel's instance (never an input-only probe device).
+        fn instance(&self) -> Option<GUID> {
+            self.open.as_ref().filter(|o| !o.probe_only).map(|o| o.guid)
+        }
+
+        /// The opened wheel's USB vendor and product ids.
+        pub fn vidpid(&self) -> Option<(u16, u16)> {
+            self.listed().map(|d| d.vidpid)
+        }
+
+        /// The opened wheel as discovery listed it.
+        fn listed(&self) -> Option<Dev> {
+            let o = self.open.as_ref().filter(|o| !o.probe_only)?;
+            Some(self.seen.iter().find(|d| d.name == o.name).cloned().unwrap_or(Dev {
+                name: o.name.clone(),
+                ffb: true,
+                vidpid: (0, 0),
+            }))
         }
 
         /// One tick: discovery while no device, else read it. `None` while there is no
@@ -961,6 +1042,16 @@ mod win {
                 fx.shake_sent.record(shake, r.is_ok(), now);
                 errors.extend(r.err());
             }
+            let mut period = fx.road_period;
+            let road = (e.road_magnitude, shake_period(e.road_magnitude, e.road_period_us, &mut period));
+            if let Some(x) = fx.road.as_ref().filter(|_| fx.road_sent.due(road, now)) {
+                let r = set_params(x, &mut periodic(road.0, road.1));
+                if r.is_ok() {
+                    fx.road_period = period;
+                }
+                fx.road_sent.record(road, r.is_ok(), now);
+                errors.extend(r.err());
+            }
             // The constant force (impacts): untouched (not even created) until a jolt asks for a force, then paced
             // like the others (a jolt's start, flip and end are each at least 20 ms apart). A positive magnitude on
             // the steering axis is taken to push the wheel toward the axis's higher values (right); a wheel that
@@ -981,6 +1072,15 @@ mod win {
             }
         }
 
+        /// Whether the road texture plays on a periodic effect of its own, to be asked before computing the effects.
+        /// `wanted`: the road feel is on (the effect is only created then). False without an acquired device, or when
+        /// the device refused a second periodic effect.
+        pub fn road_channel(&mut self, wanted: bool) -> bool {
+            let Some(o) = self.open.as_mut().filter(|o| o.acquired) else { return false };
+            let Open { fx, device, .. } = o;
+            fx.as_mut().is_some_and(|fx| fx.road(device, wanted))
+        }
+
         /// Stop the effects and unacquire. Safe to call repeatedly.
         pub fn release(&mut self) {
             let Some(o) = self.open.as_mut() else { return };
@@ -993,6 +1093,258 @@ mod win {
             // SAFETY: our device; unacquiring is always allowed.
             let _ = unsafe { o.device.Unacquire() };
             o.acquired = false;
+        }
+    }
+
+    /// One device named by a role setting.
+    struct Slot {
+        wanted: String,
+        /// Opened shared, for input only. None: not connected, or it is the wheel (`is_wheel`).
+        open: Option<Open>,
+        is_wheel: bool,
+        raw: Option<RawWheel>,
+        /// "Not connected" was logged.
+        told: bool,
+    }
+
+    /// The pedals, shifter and handbrake devices that are not the wheel: opened shared, input only, and looked for
+    /// again every 3 s while one is missing. With no device setting it does nothing at all. Same thread as [`Wheel`].
+    #[derive(Default)]
+    pub struct Aux {
+        di: Option<IDirectInput8W>,
+        slots: Vec<Slot>,
+        next_scan: Option<Instant>,
+        /// The wheel the slots were resolved against.
+        wheel: Option<GUID>,
+    }
+
+    impl Aux {
+        pub fn new() -> Aux {
+            Aux::default()
+        }
+
+        /// One tick, after `wheel.poll` (`wheel_raw` is what it returned): the reads for each role.
+        pub fn poll(&mut self, s: &Settings, hwnd: Option<HWND>, focused: bool, wheel: &Wheel, wheel_raw: Option<&RawWheel>) -> Extra {
+            let roles = [&s.pedals_device, &s.shifter_device, &s.handbrake_device].map(|r| r.trim().to_owned());
+            let mut wanted: Vec<String> = Vec::new();
+            for r in &roles {
+                if !r.is_empty() && !wanted.contains(r) {
+                    wanted.push(r.clone());
+                }
+            }
+            let same = wanted.len() == self.slots.len() && self.slots.iter().zip(&wanted).all(|(a, b)| &a.wanted == b);
+            if !same || self.wheel != wheel.instance() {
+                self.close();
+                self.wheel = wheel.instance();
+                self.slots = wanted
+                    .into_iter()
+                    .map(|wanted| Slot { wanted, open: None, is_wheel: false, raw: None, told: false })
+                    .collect();
+                self.next_scan = None;
+            }
+            if self.slots.is_empty() {
+                return Extra::default();
+            }
+            let (Some(hwnd), true) = (hwnd, focused) else {
+                for slot in &mut self.slots {
+                    slot.raw = None;
+                    if let Some(o) = slot.open.as_mut().filter(|o| o.acquired) {
+                        // SAFETY: our device; unacquiring is always allowed.
+                        let _ = unsafe { o.device.Unacquire() };
+                        o.acquired = false;
+                    }
+                }
+                return Extra::default();
+            };
+            if self.slots.iter().any(|x| x.open.is_none() && !x.is_wheel) {
+                self.discover(s, hwnd);
+            }
+            for slot in &mut self.slots {
+                slot.raw = if slot.is_wheel { wheel_raw.copied() } else { read_slot(slot, s) };
+            }
+            let get = |r: &String| {
+                if r.is_empty() {
+                    wheel_raw.copied()
+                } else {
+                    self.slots.iter().find(|x| &x.wanted == r).and_then(|x| x.raw)
+                }
+            };
+            let [p, sh, hb] = &roles;
+            Extra { pedals: get(p), shifter: get(sh), handbrake: get(hb) }
+        }
+
+        fn discover(&mut self, s: &Settings, hwnd: HWND) {
+            let now = Instant::now();
+            if self.next_scan.is_some_and(|t| now < t) {
+                return;
+            }
+            self.next_scan = Some(now + RETRY);
+            if self.di.is_none() {
+                self.di = create_di().ok();
+            }
+            let Some(di) = self.di.clone() else { return };
+            let Ok(found) = enumerate(&di) else { return };
+            let devs: Vec<Dev> = found.iter().map(|f| f.dev.clone()).collect();
+            // The opened wheel, else the one discovery would open: a role naming it must not wait for it.
+            let wheel = match self.wheel {
+                Some(g) => found.iter().position(|f| f.guid == g),
+                None => pick(&devs, &s.device),
+            };
+            for slot in self.slots.iter_mut().filter(|x| x.open.is_none() && !x.is_wheel) {
+                let Some((i, f)) = pick_aux(&devs, &slot.wanted, wheel).and_then(|i| Some((i, found.get(i)?))) else {
+                    if !slot.told {
+                        slot.told = true;
+                        let names: Vec<&str> = devs.iter().map(|d| d.name.as_str()).collect();
+                        log::line(format!(
+                            "devices: nothing connected matches {:?} (connected: {names:?}), retrying every 3 s",
+                            slot.wanted
+                        ));
+                    }
+                    continue;
+                };
+                if Some(i) == wheel {
+                    slot.is_wheel = self.wheel.is_some();
+                    if slot.is_wheel {
+                        log::line(format!("devices: {:?} is the wheel ({})", slot.wanted, f.dev.name));
+                    }
+                    continue;
+                }
+                match open(&di, f, hwnd, s, true) {
+                    Ok(o) => {
+                        log::line(format!("devices: {:?} -> {}", slot.wanted, o.name));
+                        slot.told = false;
+                        slot.open = Some(o);
+                    }
+                    Err(e) => {
+                        if !slot.told {
+                            slot.told = true;
+                            log::line(format!("devices: cannot open {} ({e}), retrying every 3 s", f.dev.name));
+                        }
+                    }
+                }
+            }
+        }
+
+        fn close(&mut self) {
+            for slot in &mut self.slots {
+                if let Some(o) = slot.open.take() {
+                    if o.acquired {
+                        // SAFETY: our device; unacquiring is always allowed.
+                        let _ = unsafe { o.device.Unacquire() };
+                    }
+                }
+            }
+            self.slots.clear();
+        }
+    }
+
+    impl Drop for Aux {
+        fn drop(&mut self) {
+            self.close();
+        }
+    }
+
+    /// Every connected controller read at once, for press-to-bind: opened shared and input only while an assignment
+    /// is under way, closed otherwise. Xbox pads are left out. Same thread as [`Wheel`].
+    #[derive(Default)]
+    pub struct Scanner {
+        di: Option<IDirectInput8W>,
+        slots: Vec<(Dev, Slot)>,
+        scanned: bool,
+    }
+
+    impl Scanner {
+        pub fn new() -> Scanner {
+            Scanner::default()
+        }
+
+        /// One tick after `wheel.poll`. `on = false` closes everything and returns nothing.
+        pub fn poll(&mut self, on: bool, s: &Settings, hwnd: Option<HWND>, wheel: &Wheel, wheel_raw: Option<&RawWheel>) -> Vec<Source> {
+            let (Some(hwnd), true) = (hwnd, on) else {
+                self.close();
+                return Vec::new();
+            };
+            if !self.scanned {
+                self.scanned = true;
+                if self.di.is_none() {
+                    self.di = create_di().ok();
+                }
+                if let Some(di) = self.di.clone() {
+                    for f in enumerate(&di).unwrap_or_default() {
+                        if Some(f.guid) == wheel.instance() || is_xbox_pad(&f.dev.name) {
+                            continue;
+                        }
+                        match open(&di, &f, hwnd, s, true) {
+                            Ok(o) => {
+                                let slot = Slot { wanted: String::new(), open: Some(o), is_wheel: false, raw: None, told: false };
+                                self.slots.push((f.dev.clone(), slot));
+                            }
+                            Err(e) => log::line(format!("bind: cannot read {} ({e})", f.dev.name)),
+                        }
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            if let (Some(dev), Some(raw)) = (wheel.listed(), wheel_raw) {
+                out.push(Source { dev, wheel: true, raw: *raw });
+            }
+            for (dev, slot) in &mut self.slots {
+                if let Some(raw) = read_slot(slot, s) {
+                    out.push(Source { dev: dev.clone(), wheel: false, raw });
+                }
+            }
+            out
+        }
+
+        fn close(&mut self) {
+            for (_, slot) in &mut self.slots {
+                if let Some(o) = slot.open.take().filter(|o| o.acquired) {
+                    // SAFETY: our device; unacquiring is always allowed.
+                    let _ = unsafe { o.device.Unacquire() };
+                }
+            }
+            self.slots.clear();
+            self.scanned = false;
+        }
+    }
+
+    /// One read of a slot's device; a device that keeps failing is dropped and looked for again.
+    fn read_slot(slot: &mut Slot, s: &Settings) -> Option<RawWheel> {
+        let o = slot.open.as_mut()?;
+        let mut st = DIJOYSTATE2::default();
+        // SAFETY: our device with its data format and cooperative level set; `st` is the size given in the format.
+        let r = unsafe {
+            let acquired = if o.acquired { Ok(()) } else { o.device.Acquire() };
+            acquired.and_then(|()| {
+                o.acquired = true;
+                o.device.Poll()?;
+                o.device.GetDeviceState(size_of::<DIJOYSTATE2>() as u32, (&mut st as *mut DIJOYSTATE2).cast())
+            })
+        };
+        match r {
+            Ok(()) => {
+                o.failing_since = None;
+                let raw = to_raw(&st);
+                if s.probe {
+                    let ms = o.epoch.elapsed().as_millis() as u64;
+                    for l in o.probe.update(&raw, ms) {
+                        log::line(format!("probe: [{}] {l}", o.name));
+                    }
+                }
+                Some(raw)
+            }
+            Err(e) => {
+                let code = e.code();
+                if is_lost(code) {
+                    o.acquired = false;
+                }
+                let since = *o.failing_since.get_or_insert_with(Instant::now);
+                if code.0 == DIERR_UNPLUGGED || since.elapsed() >= LOST_AFTER {
+                    log::line(format!("devices: {} lost, looking again", o.name));
+                    slot.open = None;
+                }
+                None
+            }
         }
     }
 }

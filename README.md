@@ -10,11 +10,14 @@ three pedals, H-shifter with clutch. One DLL, no VODKA fork.
 ## Features
 
 - **Steering**: direct 1:1, lock adapted to each vehicle, the wheel in the cabin turns with yours.
-- **Gearbox**: H-shifter with clutch (and stalling), paddles or automatic, on the game's own gearbox.
-- **Force feedback**: tyres, road and suspension, surfaces, rain and puddles, impacts, flat tyres, weight by vehicle.
+- **Gearbox**: H-shifter with clutch (stalling, optional bite point and gear grinding), paddles or automatic, on the game's own gearbox.
+- **Force feedback**: tyres, road and suspension, surfaces, rain and puddles, impacts, flat tyres, ABS, gear changes, engine, jumps. Driving-feel presets from city car to rally.
+- **Your hardware**: pedals, shifter and handbrake on separate USB devices, controls assigned by pressing them, rev LEDs on Logitech and MOZA wheels.
+- **Driving assists**: cruise control, speed limiter, launch control, auto-blip, drift counter-steer.
+- **HUD** (optional): gear, speed, revs, pedals, force feedback, G-meter.
 - **Boats**: steering, waves in the helm, slams, scraping the bottom.
-- **In-game menu** (Home) in English and French, or a `.ini` re-read while you play.
-- Stays out of the way on foot, as a passenger, on bikes and in aircraft: your pad and keyboard work as usual.
+- **In-game menu** (Home) with categories and search, in English and French, or a `.ini` re-read while you play.
+- Stays out of the way on foot, as a passenger, on bikes and in aircraft, and pauses when you pick up a pad.
 
 ## Install
 
@@ -64,10 +67,13 @@ Mod volant pour **GTA VI (mode histoire)** sur VODKA : retour de force, trois p�
 Une seule DLL.
 
 - **Direction** 1:1, braquage adapté à chaque véhicule, le volant de l'habitacle tourne avec le vôtre.
-- **Boîte** : levier en H avec embrayage (et calage), palettes ou automatique.
-- **Retour de force** : pneus, route et suspension, terrains, pluie et flaques, chocs, crevaisons, poids du véhicule.
+- **Boîte** : levier en H avec embrayage (calage, point de patinage et craquement en option), palettes ou automatique.
+- **Retour de force** : pneus, route et suspension, terrains, pluie et flaques, chocs, crevaisons, ABS, passages de vitesse, moteur, sauts. Ressentis de la citadine au rallye.
+- **Votre matériel** : pédalier, levier et frein à main en USB séparés, assignation en appuyant dessus, LED de régime Logitech et MOZA.
+- **Aides à la conduite** : régulateur, limiteur, launch control, coup de gaz au rétrogradage, contre-braquage.
+- **Affichage** (en option) : rapport, vitesse, compte-tours, pédales, retour de force, G.
 - **Bateaux** : direction, houle dans la barre, retombées, coque qui racle le fond.
-- **Menu en jeu** (touche Origine), ou un fichier `.ini` relu pendant que vous jouez.
+- **Menu en jeu** (touche Origine) par catégories avec recherche, ou un fichier `.ini` relu pendant que vous jouez.
 
 **Installer** : mettez `gta6_wheel.dll` ([dernière release](https://github.com/kipavy/gta6-wheel/releases/latest)) dans
 `VODKA\mods`, lancez le jeu, touche **Origine** pour les réglages. Tous les réglages :

@@ -5,6 +5,84 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+## v0.8.0 — 2026-12-17
+
+**Français**
+- Retour de force : la texture de la route (grain et chocs sourds) a sa propre vibration et n'est plus masquée par les
+  autres (vibrations du jeu, ABS, moteur...). Si le volant refuse un deuxième effet, elle reste mélangée comme avant.
+- Menu en jeu rangé par catégories, avec une recherche : tapez au clavier, menu ouvert, pour trouver un réglage par son
+  nom ou sa description (français ou anglais, sans accents). Le menu se rouvre sur la dernière catégorie utilisée, et
+  menu ouvert les touches du clavier n'arrivent plus au jeu.
+- Réglages par défaut par volant : un Logitech G920 reçoit ses axes de pédales (`gas = Y-`, `brake = Rz-`,
+  `clutch = Slider0-`) la première fois qu'il est détecté. Seulement si les axes n'ont jamais été modifiés ;
+  `wheel_profile = 0` pour l'enlever.
+- Ressentis de conduite (`feel_preset`, aussi dans le menu en jeu) : sport, drift, citadine, muscle car, supercar, rallye,
+  SUV. Ils modulent vos propres réglages sans les modifier.
+- Retour de force : le volant tremble quand le moteur broute avant de caler et pulse avec le démarreur (`stall_feel`) ;
+  volant léger quand la voiture est en l'air et choc sourd à la retombée (`air_feel`).
+- Retour de force : pulsation de l'ABS au freinage appuyé (`abs_feel`), coup bref au passage d'une vitesse (`shift_feel`),
+  et vibration du moteur selon le régime (`engine_feel`, légère par défaut : 15).
+- Options de retour de force : les forces les plus fortes sont compressées au lieu d'être écrêtées (`soft_clip`, activé
+  par défaut) ; `ffb_invert` (volant qui joue les forces à l'envers) et `min_force` (volants à courroie ou engrenages)
+  sont désactivés par défaut.
+- Sécurité du retour de force : les forces montent en une seconde quand on prend le volant (`ffb_fade_in`), et une garde
+  coupe 2 s une force qui fait filer le volant loin du centre (`ffb_guard`). Le menu en jeu défile quand il ne tient pas
+  à l'écran.
+- Périphériques séparés : pédalier, levier en H et frein à main peuvent être branchés chacun sur son propre port USB
+  (`pedals_device`, `shifter_device`, `handbrake_device`), avec un frein à main analogique (`handbrake`,
+  `handbrake_threshold`, `handbrake_button`). Rien ne change sans ces clés.
+- Assignation en jeu : « Assigner les commandes », en bas du menu. Choisir une commande, A, puis bouger l'axe ou appuyer
+  sur le bouton : le périphérique et l'axe (ou le bouton) sont écrits dans le `.ini`.
+- Relais manette : prendre une manette en conduisant (gâchette ou stick gauche) met le volant en pause (ni direction, ni
+  pédales, ni forces) ; tourner le volant, appuyer sur une pédale ou un bouton du volant le reprend. `pad_takeover = 0`
+  ou le menu pour l'enlever. Une manette PlayStation lue par VODKA lui-même n'est pas détectée.
+- Aides à la conduite (menu en jeu, catégorie « Aides à la conduite ») : régulateur de vitesse, limiteur de vitesse et
+  départ lancé, sans effet tant qu'aucun bouton ne leur est donné dans l'ini (`cruise_button`, `limiter_button`,
+  `launch_button`) ; coup de gaz au rétrogradage, coupure des gaz en montant un rapport et aide au contre-braquage,
+  désactivés par défaut.
+- Embrayage : point de patinage progressif, réglable (`clutch_bite`, expérimental), et craquement des vitesses passées
+  sans débrayer en grille en H (`gear_grind`). Les deux sont désactivés par défaut et dans le menu en jeu.
+- Affichage de conduite, désactivé par défaut (`hud = 1` ou le menu en jeu) : rapport, vitesse (km/h ou mph), compte-tours
+  avec témoin de passage, pédales, force envoyée au volant avec saturation, G-mètre.
+- LED de régime sur le volant, désactivées par défaut (`shift_leds = 1` ou le menu en jeu) : Logitech G27, G29, G923 et
+  bases MOZA (Pit House fermé).
+
+**English**
+- Force feedback: the road texture (grain and thuds) has its own vibration and is no longer masked by the others
+  (game rumble, ABS, engine...). If the wheel refuses a second effect, it stays mixed in as before.
+- The in-game menu is in categories, with a search: type on the keyboard while it is open to find a setting by its name
+  or description (French or English, accents ignored). It reopens on the category last used, and while it is open the
+  keyboard keys no longer reach the game.
+- Per-wheel default settings: a Logitech G920 gets its pedal axes (`gas = Y-`, `brake = Rz-`, `clutch = Slider0-`) the
+  first time it is detected. Only if the axes were never changed; `wheel_profile = 0` turns this off.
+- Driving-feel presets (`feel_preset`, also in the in-game menu): sport, drift, city, muscle, supercar, rally, SUV. They
+  scale your own settings without changing them.
+- Force feedback: a shudder as the engine lugs before a stall and a pulse with the starter (`stall_feel`); a light wheel
+  while the car is in the air and a thump when it lands (`air_feel`).
+- Force feedback: an ABS pulse under hard braking (`abs_feel`), a kick on gear changes (`shift_feel`), and the engine's
+  vibration with the revs (`engine_feel`, light by default: 15).
+- Force-feedback options: the strongest forces are compressed instead of clipped (`soft_clip`, on by default);
+  `ffb_invert` (a wheel that plays the forces backwards) and `min_force` (belt and gear wheels) are off by default.
+- Force-feedback safety: the forces come in over a second when you take the wheel (`ffb_fade_in`), and a guard cuts for
+  2 s a force that spins the wheel away from the centre (`ffb_guard`). The in-game menu scrolls when it does not fit.
+- Separate devices: pedals, an H-shifter and a handbrake can each be on their own USB port (`pedals_device`,
+  `shifter_device`, `handbrake_device`), with an analog handbrake (`handbrake`, `handbrake_threshold`,
+  `handbrake_button`). Nothing changes without these keys.
+- Press-to-bind: "Assign controls", at the bottom of the in-game menu. Pick a control, press A, then move the axis or
+  press the button: the device and the axis (or button) are written to the `.ini`.
+- Gamepad takeover: picking up a gamepad while driving (a trigger or the left stick) pauses the wheel (no steering,
+  pedals or forces); turning the wheel, pressing a pedal or a wheel button takes over again. `pad_takeover = 0` or the
+  menu to turn it off. A PlayStation pad read by VODKA itself is not detected.
+- Driving assists (in-game menu, "Driving assists"): cruise control, speed limiter and launch control, which do nothing
+  until you bind their buttons in the ini (`cruise_button`, `limiter_button`, `launch_button`); auto-blip on a
+  downshift, throttle cut on an upshift and drift counter-steer, off by default.
+- Clutch: an adjustable progressive bite point (`clutch_bite`, experimental), and gear grinding when the H-shifter goes
+  into gear without the clutch (`gear_grind`). Both off by default, both in the in-game menu.
+- Driving HUD, off by default (`hud = 1` or the in-game menu): gear, speed (km/h or mph), revs with a shift light,
+  pedals, the force sent to the wheel with clipping, a G-meter.
+- Rev shift LEDs on the wheel, off by default (`shift_leds = 1` or the in-game menu): Logitech G27, G29, G923 and MOZA
+  bases (Pit House closed).
+
 ## v0.7.0 — 2026-12-17
 
 **Français**

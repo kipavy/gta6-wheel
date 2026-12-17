@@ -61,6 +61,10 @@ pub const BTN_GEAR0: u8 = 10;
 pub const BTN_PADDLE_UP: u8 = 17;
 pub const BTN_PADDLE_DOWN: u8 = 18;
 pub const BTN_MODE: u8 = 19;
+/// The driving assists' buttons: keys J (cruise control), K (speed limiter) and L (launch control, held).
+pub const BTN_CRUISE: u8 = 20;
+pub const BTN_LIMITER: u8 = 21;
+pub const BTN_LAUNCH: u8 = 22;
 
 const VK_PRIOR: i32 = 0x21;
 const VK_NEXT: i32 = 0x22;
@@ -69,6 +73,9 @@ const VK_NUMPAD0: i32 = 0x60;
 /// Keyboard driving (in the car): gas, brake, steer left, steer right.
 /// The clutch from the keyboard (End), with LB.
 const VK_CLUTCH: i32 = 0x23;
+/// The clutch held part-way (B, in the car), at the default bite point: to try `clutch_bite` without a pedal.
+const VK_HALF_CLUTCH: i32 = b'B' as i32;
+const HALF_CLUTCH: i32 = 30_500;
 const VK_GAS: i32 = b'U' as i32;
 const VK_BRAKE: i32 = b'N' as i32;
 const VK_LEFT: i32 = b'Y' as i32;
@@ -121,6 +128,12 @@ pub fn settings(user: &Settings) -> Settings {
     s.axis_gas = am(Axis::Y);
     s.axis_brake = am(Axis::Rz);
     s.axis_clutch = am(Axis::Slider0);
+    // The pad is every device at once.
+    s.pedals_device = String::new();
+    s.shifter_device = String::new();
+    s.handbrake_device = String::new();
+    s.axis_handbrake = am(Axis::None);
+    s.handbrake_button = 0;
     s.shifter = [
         BTN_REVERSE,
         BTN_GEAR0 + 1,
@@ -133,6 +146,9 @@ pub fn settings(user: &Settings) -> Settings {
     s.paddle_up = BTN_PADDLE_UP;
     s.paddle_down = BTN_PADDLE_DOWN;
     s.mode_combo = vec![BTN_MODE];
+    s.cruise_button = BTN_CRUISE;
+    s.limiter_button = BTN_LIMITER;
+    s.launch_button = BTN_LAUNCH;
     s.buttons = PASS.iter().map(|&(xi, n)| (n, xi)).collect();
     s
 }
@@ -293,7 +309,12 @@ impl FakeWheel {
                 buttons |= bit(n);
             }
         }
-        let clutch = if pad.buttons & XI_LB != 0 || (self.in_car && key_down(VK_CLUTCH)) { 65535 } else { 0 };
+        for (key, n) in [(b'J', BTN_CRUISE), (b'K', BTN_LIMITER), (b'L', BTN_LAUNCH)] {
+            if self.in_car && key_down(i32::from(key)) {
+                buttons |= bit(n);
+            }
+        }
+        let clutch = if pad.buttons & XI_LB != 0 || (self.in_car && key_down(VK_CLUTCH)) { 65535 } else if self.in_car && key_down(VK_HALF_CLUTCH) { HALF_CLUTCH } else { 0 };
         // Keyboard driving, in the car only: full gas / brake (max with the triggers), steering keys over the stick.
         let drive_key = |vk: i32| self.in_car && key_down(vk);
         let (gas_key, brake_key, left, right) =

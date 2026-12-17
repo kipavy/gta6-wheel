@@ -5,14 +5,15 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use game_gta6_xbox_1021 as game;
-use wheel_core::dinput::{Wheel, HWND as DiHwnd};
+use wheel_core::devices;
+use wheel_core::dinput::{Aux, Scanner, Wheel, HWND as DiHwnd};
 use wheel_core::pedals::{self, MatrixTrust};
 use wheel_core::settings::{InputPath, Settings, Watcher};
-use wheel_core::shaping::{self, to_input};
+use wheel_core::shaping;
 use wheel_core::shifter::Shifter;
 use wheel_core::types::{GearCommand, GearMode, PadOut, ShifterOut};
 use wheel_core::impact::Jolt;
-use wheel_core::{ffb, log};
+use wheel_core::{ffb, log, takeover};
 use windows_sys::Win32::Foundation::HWND;
 
 use crate::autotest::{self, AfterPilot, Pilot, Watch};
@@ -21,7 +22,7 @@ use crate::fakewheel::{self, FakeWheel};
 use crate::menu::{self as menu_rt, MenuRt};
 use crate::sdl_hook::{Health, HealthNews};
 use crate::xinput_hook::{CallNews, CallWatch};
-use crate::{probe, sdl_hook, window, xinput_hook};
+use crate::{leds, probe, sdl_hook, window, xinput_hook};
 
 const TICK: Duration = Duration::from_millis(4);
 const HOOK_CHECK: Duration = Duration::from_secs(2);
@@ -110,11 +111,9 @@ impl GameWindow {
 
 /// The settings the wheel code runs with: the user's, or the fake wheel's overlay on them.
 fn active(s: &Settings) -> Settings {
-    if s.fake_wheel {
-        fakewheel::settings(s)
-    } else {
-        s.clone()
-    }
+    let mut out = if s.fake_wheel { fakewheel::settings(s) } else { s.clone() };
+    wheel_core::preset::apply(&mut out);
+    out
 }
 
 fn log_mode(s: &Settings) {
@@ -355,7 +354,14 @@ pub fn run(dir: &Path) {
     let mut s = active(&user);
     let mut shifter = Shifter::new(s.default_mode);
     let mut wheel = Wheel::new();
+    // Pedals, shifter and handbrake on devices of their own (nothing without the device settings).
+    let mut aux = Aux::new();
+    // Every controller, read only while the menu waits for a control to assign.
+    let mut scanner = Scanner::new();
+    let mut handbrake_pulled = false;
     let mut fake = FakeWheel::new();
+    // A gamepad picked up while driving pauses the wheel (`pad_takeover = 1`).
+    let mut pad_takeover = takeover::Takeover::default();
     let mut win = GameWindow::new();
     let mut was_focused = false;
     let mut was_in_car = false;
@@ -416,12 +422,23 @@ pub fn run(dir: &Path) {
     // The road feel (`road_feel` > 0): the suspension's filters and each wheel's surface, fed every tick.
     let mut road_feel = wheel_core::road::RoadFeel::default();
     let mut next_tick = Instant::now();
+    // The driving HUD (`hud = 1`).
+    let mut hud_rt = crate::hud::HudRt::default();
     let mut boat_feel = wheel_core::boat::BoatFeel::default();
     let mut boat_at = Instant::now();
     let mut boat_told = None;
+    let mut safety = wheel_core::safety::Safety::default();
+    let mut car_feel = wheel_core::feel::Feel::default();
     // The clutch stall (`stall = 1`, H-pattern), and when it last ticked.
     let mut stall = wheel_core::stall::Stall::default();
     let mut stall_at = Instant::now();
+    // The driving assists, when they last ticked, and the drift counter-steer they asked for last tick.
+    let mut assists = wheel_core::assists::Assists::default();
+    let mut assists_at = Instant::now();
+    let mut counter_steer = 0.0f32;
+    // Gear grinding (`gear_grind = 1`, H-pattern), and when it last ticked.
+    let mut grind = wheel_core::clutch::Grind::default();
+    let mut grind_at = Instant::now();
 
     loop {
         if let Some(n) = watcher.poll() {
@@ -453,6 +470,13 @@ pub fn run(dir: &Path) {
                 } else {
                     log_speed_reduction(&n);
                 }
+            }
+            if n.feel_preset != user.feel_preset {
+                log::line(format!(
+                    "ffb: driving feel preset {}{}",
+                    n.feel_preset.key(),
+                    if n.fake_wheel { " (fake wheel: forces not applied)" } else { "" }
+                ));
             }
             if n.steer_direct != user.steer_direct {
                 log::line(direct_change_line(n.steer_direct, game::direct_installed()));
@@ -487,6 +511,11 @@ pub fn run(dir: &Path) {
             tyre_ramp.reset();
             road_feel.reset();
             stall.reset();
+            for l in assists.reset("seat changed") {
+                log::line(l);
+            }
+            counter_steer = 0.0;
+            grind = wheel_core::clutch::Grind::default();
             handbrake_held = pedals::HoldState::default();
             after_pilot.clear();
             play.reset();
@@ -501,7 +530,10 @@ pub fn run(dir: &Path) {
         }
         // Driving (`seat.wheel()`), riding as a passenger (input idle, only the impact jolts felt:
         // `passenger_impacts = 1`), or idle.
-        let state = drive::seat_state(seat, &s);
+        let seated = drive::seat_state(seat, &s);
+        // While a gamepad has the car, everything below runs as if nobody sat at the wheel.
+        let paused = pad_takeover.paused();
+        let state = if paused { drive::SeatState::Idle } else { seated };
         let in_car = state == drive::SeatState::Driving;
         // A boat takes the wheel's steering and pedals (stock: throttle RT, brake / astern LT), nothing of the car's.
         let in_boat = state == drive::SeatState::Boat;
@@ -531,15 +563,70 @@ pub fn run(dir: &Path) {
             // On the SDL path the real pad is the first SDL pad (raw, before masking); else XInput slot 0.
             let sdl_pad = if sdl_live { sdl_hook::real_pad() } else { None };
             Some(match sdl_pad {
-                Some(p) => fake.read_pad(p, focused, user.fake_mode_key),
-                None => fake.read(FAKE_SLOT, focused, user.fake_mode_key),
+                Some(p) => fake.read_pad(p, focused && !menu.is_open(), user.fake_mode_key),
+                None => fake.read(FAKE_SLOT, focused && !menu.is_open(), user.fake_mode_key),
             })
         } else {
             wheel.poll(&user, hwnd.map(DiHwnd), focused)
         };
+        // A wheel with built-in pedal axes, found with the axes still untouched: applied now and written to the ini.
+        if raw.is_some() && user.wheel_profile {
+            if let Some(p) = wheel.vidpid().and_then(|id| wheel_core::profiles::pending(id, &user)) {
+                let how = match wheel_core::settings::write_keys(&dir.join("gta6_wheel.ini"), &p.edits()) {
+                    Ok(()) => "written to the ini".to_owned(),
+                    Err(e) => format!("for this session only, cannot write the ini: {e}"),
+                };
+                log::line(format!(
+                    "wheel profile: {} ({:04x}:{:04x}): gas = {}, brake = {}, clutch = {} ({how})",
+                    p.name, p.vidpid.0, p.vidpid.1, p.gas, p.brake, p.clutch
+                ));
+                p.apply(&mut user);
+                s = active(&user);
+                menu.reloaded(&user);
+            }
+        }
+        let extra = if user.fake_wheel {
+            devices::Extra::default()
+        } else {
+            aux.poll(&user, hwnd.map(DiHwnd), focused, &wheel, raw.as_ref())
+        };
+        let binding = menu.capturing();
+        let sources = scanner.poll(binding && focused && !user.fake_wheel, &user, hwnd.map(DiHwnd), &wheel, raw.as_ref());
+        handbrake_pulled = !binding && raw.as_ref().is_some_and(|r| devices::handbrake(r, &extra, &s, handbrake_pulled));
         if raw.is_some() != had_input {
             had_input = raw.is_some();
             log::line(if had_input { "wheel input: on" } else { "wheel input: off (no wheel or not focused)" });
+        }
+        let takeover_on = user.pad_takeover && !user.fake_wheel && !pilot.active();
+        let helm = matches!(seated, drive::SeatState::Driving | drive::SeatState::Boat);
+        let pads = if takeover_on && helm {
+            let mut p = takeover::PadDrive::default();
+            if sdl_on {
+                p = sdl_hook::real_drive(p);
+            }
+            if hooked {
+                p = xinput_hook::real_drive(p);
+            }
+            p
+        } else {
+            takeover::PadDrive::default()
+        };
+        let wheel_in = raw.as_ref().map(|r| devices::input(r, &extra, &s));
+        match pad_takeover.update(&takeover::Tick {
+            now_ms: started.elapsed().as_millis() as u64,
+            enabled: takeover_on,
+            seated: helm,
+            listening: focused && !menu.is_open(),
+            autodrive: was_autodrive,
+            pads,
+            wheel: wheel_in.as_ref(),
+            wheel_range_deg: s.wheel_range_deg,
+        }) {
+            Some(takeover::Change::ToPad) => {
+                log::line("takeover: gamepad picked up: the wheel is paused until it, a pedal or a wheel button is touched");
+            }
+            Some(takeover::Change::ToWheel) => log::line("takeover: the wheel drives again"),
+            None => {}
         }
         // The input source actually read this tick (the real wheel; in fake-wheel mode the pad on the slot in use).
         let source_read = drive::source_read(user.fake_wheel, raw.is_some(), fake.pad_read());
@@ -607,14 +694,19 @@ pub fn run(dir: &Path) {
             xinput_hooked: hooked,
             now_ms: started.elapsed().as_millis() as u64,
             direct_installed: game::direct_installed(),
+            sources: &sources,
         });
         // The research build's step marker (mark_key, or View + Up held on a pad): `mark: <n>` in both logs.
         if menu.take_mark() {
             game::research_mark();
         }
-        let user_input = raw.map(|r| {
-            let mut i = to_input(&r, &s);
+        let user_input = raw.filter(|_| !paused).map(|r| {
+            let mut i = devices::input(&r, &extra, &s);
             mask.input(&mut i);
+            if binding {
+                // The control being assigned drives nothing.
+                (i.steer, i.gas, i.brake, i.clutch, i.buttons) = (0.0, 0.0, 0.0, 0.0, 0);
+            }
             i
         });
         // The vehicle's steering lock (real wheel only; read by the game crate's poller): None keeps the phase-1
@@ -681,7 +773,8 @@ pub fn run(dir: &Path) {
             raw_lock: if in_car { game::player_steer_lock() } else { None },
             mass_kg: if in_car { game::player_mass() } else { None },
             s: &s,
-        }));
+        })
+        .map(|(t, lock)| ((t + counter_steer).clamp(-1.0, 1.0), lock)));
         // The cabin wheel (`wheel_anim = 1`, hook installed): the wheel's whole angle, every tick (dropped by the hook
         // after 100 ms; None: the game's own animation at once).
         game::set_wheel_angle(drive::cabin_wheel_deg(
@@ -692,9 +785,11 @@ pub fn run(dir: &Path) {
             &s,
         ));
 
+        // The driver restarted a stalled engine this tick (for the starter's pulse).
+        let mut restarted = false;
         let pad = match user_input {
             Some(user_in) => {
-                let mut out = shifter.update(&user_in, &s);
+                let mut out = shifter.update_with(&user_in, devices::lever_buttons(&extra, &s), &s);
                 if out.mode_changed {
                     log::line(format!("gear mode: {:?}", out.mode));
                 }
@@ -720,6 +815,26 @@ pub fn run(dir: &Path) {
                         (user_in, command)
                     }
                 };
+                // Gear grinding: a gear put in without the clutch is held in neutral, the wheel shaking.
+                let grind_dt = grind_at.elapsed().as_secs_f32();
+                grind_at = Instant::now();
+                let ground = grind.update(
+                    user.gear_grind
+                        && in_car
+                        && !autodrive
+                        && pilot_controls.is_none()
+                        && out.mode == GearMode::HPattern,
+                    command,
+                    out.clutch_disengaged,
+                    grind_dt,
+                );
+                if let Some(l) = &ground.line {
+                    log::line(l);
+                }
+                if ground.grinding {
+                    refused_until = Some(Instant::now() + REFUSED_SHAKE);
+                }
+                let command = ground.command;
                 // The game's auto-drive drives: no steering (the pedals pass: they set its speed), the game's own gear
                 // choice (a held H-pattern gear or neutral would fight the AI); the buttons pass, to take back control.
                 let ad_neutral = autodrive && pilot_controls.is_none();
@@ -754,6 +869,58 @@ pub fn run(dir: &Path) {
                 if in_boat {
                     (out.mode, out.consumed) = (GearMode::Automatic, 0);
                 }
+                // The driving assists (all off by default: the input then passes as it is).
+                let driver_gas = input.gas;
+                let assist_dt = assists_at.elapsed().as_secs_f32();
+                assists_at = Instant::now();
+                let assists_on = wheel_core::assists::any_enabled(&s);
+                let drift_on = assists_on && in_car && s.drift_assist > 0;
+                let assist = assists.tick(
+                    &wheel_core::assists::AssistIn {
+                        input: &input,
+                        safe: in_car
+                            && focused
+                            && source_read
+                            && !ad_neutral
+                            && pilot_controls.is_none()
+                            && !stall.stalled()
+                            && game::game_in_play(),
+                        gear: match command {
+                            GearCommand::Hold(n) => Some(n),
+                            GearCommand::Sequential(_) => car.map(|c| c.seq_held.unwrap_or(c.gear)),
+                            GearCommand::Automatic => car.map(|c| c.gear),
+                        },
+                        manual: command != GearCommand::Automatic,
+                        clutch_in: out.clutch_disengaged,
+                        gearbox: car.is_some(),
+                        revs: car.filter(|c| c.top_rpm > 0.0).map(|c| c.rpm / c.top_rpm),
+                        motion: matrix,
+                        lock_deg: if drift_on {
+                            game::player_steer_lock().and_then(|raw| {
+                                let (deg, unit) = shaping::game_lock_deg(raw, s.steer_lock_default_deg);
+                                (unit != shaping::LockUnit::Default).then_some(deg)
+                            })
+                        } else {
+                            None
+                        },
+                        tyres: if drift_on { game::tyre_state() } else { None },
+                        dt_s: assist_dt,
+                    },
+                    &s,
+                );
+                for l in &assist.lines {
+                    log::line(l);
+                }
+                counter_steer = assist.steer;
+                if in_car {
+                    out.consumed |= wheel_core::assists::consumed(&s);
+                }
+                let input = drive::with_counter_steer(
+                    &wheel_core::types::WheelInput { gas: assist.gas, ..input },
+                    counter_steer,
+                    steer,
+                    &s,
+                );
                 let d = drive::drive_pad(&drive::Driving {
                     input: &input,
                     s: &s,
@@ -790,6 +957,14 @@ pub fn run(dir: &Path) {
                 if let Some(l) = pilot.stop_trace(started.elapsed().as_millis() as u64, d.handbrake, d.cut, matrix.map(|m| m.0)) {
                     log::line(l);
                 }
+                // The clutch: the switch at clutch_threshold, or with `clutch_bite = 1` the pedal's bite zone.
+                let bite = user.clutch_bite
+                    && in_car
+                    && !ad_neutral
+                    && pilot_controls.is_none()
+                    && out.mode != GearMode::Automatic
+                    && command != GearCommand::Automatic;
+                let clutch_drive = wheel_core::clutch::drive(bite, input.clutch, out.clutch_disengaged, &s);
                 // R13 in a forward gear or neutral cuts the drive as the clutch does (the engaged gear kept).
                 // The clutch stall: from the driver's own pedals, not while the pilot or the auto-drive drives.
                 let stall_dt = stall_at.elapsed().as_secs_f32();
@@ -802,8 +977,8 @@ pub fn run(dir: &Path) {
                 let event = match command {
                     GearCommand::Hold(gear) if may_stall => stall.update(&wheel_core::stall::StallIn {
                         gear,
-                        clutch_in: out.clutch_disengaged,
-                        gas: input.gas,
+                        clutch_in: clutch_drive.stall_free || assist.cut,
+                        gas: driver_gas,
                         brake: input.brake,
                         speed_kmh: matrix.map(|m| m.0),
                         dt_s: stall_dt,
@@ -815,17 +990,21 @@ pub fn run(dir: &Path) {
                         log::line(format!(
                             "stall: engine stalled ({command:?}, {:.1} km/h, throttle {:.2}, brake {:.2})",
                             matrix.map_or(0.0, |m| m.0),
-                            input.gas,
+                            driver_gas,
                             input.brake
                         ));
                         // The jolt in the wheel: the same shake as a refused gear.
                         refused_until = Some(Instant::now() + REFUSED_SHAKE);
                     }
-                    Some(wheel_core::stall::StallEvent::Restart) => log::line("stall: restarting the engine"),
+                    Some(wheel_core::stall::StallEvent::Restart) => {
+                        restarted = may_stall;
+                        log::line("stall: restarting the engine");
+                    }
                     None => {}
                 }
                 game::set_stalled(user.stall, stall.stalled());
-                let clutch = (out.clutch_disengaged || d.cut || stall.stalled()) && !ad_neutral;
+                let clutch = (clutch_drive.cut || d.cut || stall.stalled() || assist.cut) && !ad_neutral;
+                game::set_clutch_slip(clutch_drive.partial.filter(|_| !clutch));
                 // After auto-drive: the held gear refused by the over-rev guard (the lever left too low), told once.
                 if !ad_neutral {
                     let refused = car.is_some_and(|c| c.refused);
@@ -837,13 +1016,26 @@ pub fn run(dir: &Path) {
                 d.pad
             }
             None => {
+                for l in assists.reset("no wheel input") {
+                    log::line(l);
+                }
+                counter_steer = 0.0;
+                grind = wheel_core::clutch::Grind::default();
+                game::set_clutch_slip(None);
                 handbrake_held = pedals::HoldState::default();
+                if paused {
+                    // A stalled engine is not left stalled for the gamepad.
+                    stall.reset();
+                    game::set_stalled(user.stall, false);
+                }
                 game::set_driver(0.0, 0.0, GearCommand::Automatic, false, None);
                 PadOut::default()
             }
         };
         // The menu's navigation buttons, hidden from the virtual pad and every real pad while it is open.
         let pad = PadOut { buttons: mask.pad_buttons(pad.buttons), ..pad };
+        // The player's own handbrake lever, after the menu's mask (its A is not a menu press).
+        let pad = drive::with_handbrake(pad, handbrake_pulled && in_car && user_input.is_some() && !pilot.active());
         if hooked {
             xinput_hook::set_menu_mask(mask.pad);
         }
@@ -1001,6 +1193,33 @@ pub fn run(dir: &Path) {
                 }
             }
         }
+        // The car's own effects (ABS, gear changes, the engine): computed in both modes, applied with a real wheel.
+        let feel_out = car_feel.tick(
+            &wheel_core::feel::FeelIn {
+                now_ms: started.elapsed().as_millis() as u64,
+                active: in_car && !autodrive && user_input.is_some() && game::game_in_play(),
+                car,
+                gas: user_input.map_or(0.0, |i| i.gas),
+                brake: user_input.map_or(0.0, |i| i.brake),
+                kmh: motion.map(|m| m.0),
+                stalled: stall.stalled(),
+                lugging: stall.lugging(),
+                restarted,
+                grounded: state
+                    .filter(|t| t.wheels.iter().all(Option::is_some))
+                    .map(|t| t.wheels.iter().flatten().any(|w| w.on)),
+            },
+            &s,
+        );
+        for what in &feel_out.started {
+            log::line(if user.fake_wheel {
+                format!("ffb: fake wheel (not applied): {what}")
+            } else {
+                format!("ffb: {what}")
+            });
+        }
+        // What the wheel was given this tick (the HUD's force bar).
+        let mut ffb_out = None;
         if !user.fake_wheel {
             let now = Instant::now();
             // A new jolt (each one once, only if fresh): played from when the game crate saw it.
@@ -1055,6 +1274,7 @@ pub fn run(dir: &Path) {
                 c.tyres = feel;
                 // (Muted by a kerb jolt found this tick: its torque already left out.)
                 c.road = road.map(|r| if road_feel.muted() { wheel_core::road::RoadOut { torque: 0.0, ..r } } else { r });
+                c.road_channel = wheel.road_channel(c.road.is_some() && s.ffb);
             }
             // The title's rumble request: from the SDL pads (any of them, VODKA routes it to the last pad used) on
             // the SDL path, else from the XInput virtual pad.
@@ -1106,8 +1326,60 @@ pub fn run(dir: &Path) {
             if let Some(b) = boat_out {
                 effects = wheel_core::boat::apply(effects, &b, &s);
             }
-            wheel.apply(&effects);
+            let servo = matches!(mode, drive::FollowMode::Servo { .. } | drive::FollowMode::Hold);
+            effects = feel_out.apply(effects, jolt_now.is_some() && s.impacts, &s);
+            if paused {
+                effects = wheel_core::types::Effects::default();
+            }
+            effects = ffb::min_force(effects, servo, &s);
+            let (effects, event) = safety.apply(
+                effects,
+                &wheel_core::safety::SafetyIn {
+                    now_ms,
+                    helm: at_helm && user_input.is_some(),
+                    wheel_deg: user_input.map(|i| shaping::wheel_deg(&i, &s)),
+                    servo,
+                    sliding: feel.and_then(|f| f.state.alpha_r_deg).is_some_and(|a| a.abs() >= 8.0),
+                },
+                &s,
+            );
+            if let Some(ev) = event {
+                log::line(drive::safety_line(ev, false));
+            }
+            let sent = ffb::invert(effects, &s);
+            ffb_out = raw.map(|_| sent);
+            wheel.apply(&sent);
+        } else {
+            // The fake wheel: nothing applied; what the safety pass would do is logged.
+            let (_, event) = safety.apply(
+                wheel_core::types::Effects::default(),
+                &wheel_core::safety::SafetyIn {
+                    now_ms: started.elapsed().as_millis() as u64,
+                    helm: at_helm && user_input.is_some(),
+                    ..Default::default()
+                },
+                &s,
+            );
+            if let Some(ev) = event {
+                log::line(drive::safety_line(ev, true));
+            }
         }
+        hud_rt.tick(&crate::hud::Tick {
+            now_ms: started.elapsed().as_millis() as u64,
+            game: hwnd,
+            driving: in_car && focused && !menu.is_open(),
+            user: &user,
+            input: user_input.as_ref(),
+            car: car.as_ref(),
+            effects: ffb_out,
+        });
+
+        // Rev shift LEDs (`shift_leds = 1`): atomics only, the devices are handled on their own thread.
+        leds::update(
+            user.shift_leds,
+            car.filter(|c| in_car && focused && c.top_rpm > 1.0).map(|c| c.rpm / c.top_rpm),
+            started.elapsed().as_millis() as u64,
+        );
 
         game::drain_log(|l| log::line(l));
 

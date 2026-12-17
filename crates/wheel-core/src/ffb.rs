@@ -72,7 +72,8 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
         }
     }
 
-    // The tyres' periodic effects ride the shake channel with the game's rumble: summed, at the loudest one's period.
+    let (mut road_magnitude, mut road_period_us) = (0, 0);
+    // The tyres' periodic effects (but the road texture on a device with a channel for it) ride the shake channel with the game's rumble: summed, at the loudest one's period.
     // Their frequencies run in game time (slowed in slow motion, as the jolts are).
     if let Some((t, factor)) = tyre {
         let factor = if factor.is_finite() { factor.clamp(TIME_FACTOR_MIN, 1.0) } else { 1.0 };
@@ -91,7 +92,14 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
             let hz = (hz * factor).round().max(1.0);
             (mag, if hz.is_finite() && hz > 0.0 { (1e6 / hz).round().min(u32::MAX as f32) as u32 } else { 0 })
         };
-        for (share, hz) in [t.texture, t.flat_vib].into_iter().flatten() {
+        let own = road.is_some() && car.road_channel;
+        if let Some((share, hz)) = t.texture.filter(|_| own) {
+            let (m, p) = periodic(share, hz);
+            if m > 0 && p > 0 {
+                (road_magnitude, road_period_us) = (m.min(10_000), p);
+            }
+        }
+        for (share, hz) in [t.texture.filter(|_| !own), t.flat_vib].into_iter().flatten() {
             let (m, p) = periodic(share, hz);
             add(m, p);
         }
@@ -118,9 +126,10 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
     // stays). While a jolt plays the shakes are silenced (the kick is felt clean).
     let room = (10_000 - spring_coeff).max(0);
     if jolt.clamp(-room, room) != 0 {
-        shake_magnitude = 0;
+        (shake_magnitude, road_magnitude) = (0, 0);
     }
-    let constant = jolt.saturating_add(tyre_force).clamp(-room, room);
+    let sum = jolt.saturating_add(tyre_force);
+    let constant = if s.soft_clip { soft_clip(sum, room) } else { sum.clamp(-room, room) };
 
     Effects {
         spring_coeff,
@@ -128,8 +137,51 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
         damper_coeff,
         shake_magnitude: shake_magnitude.min(10_000),
         shake_period_us,
+        road_magnitude,
+        road_period_us,
         constant,
     }
+}
+
+/// `force` within ±`room`: unchanged up to 80% of the room, what is over it compressed (tanh) into the last 20%.
+pub fn soft_clip(force: i32, room: i32) -> i32 {
+    if room <= 0 {
+        return 0;
+    }
+    let x = force.unsigned_abs() as f32 / room as f32;
+    if x <= 0.8 {
+        return force;
+    }
+    let y = 0.8 + 0.2 * ((x - 0.8) / 0.2).tanh();
+    ((y * room as f32).round() as i32).min(room) * force.signum()
+}
+
+/// `min_force` and `ffb_invert`, on the effects about to be sent (after everything else). `servo`: the constant force
+/// is the auto-drive's position servo, which gets no minimum (it would hunt around its target). Both settings off:
+/// unchanged.
+pub fn device_options(e: Effects, servo: bool, s: &Settings) -> Effects {
+    invert(min_force(e, servo, s), s)
+}
+
+/// `ffb_invert`: the very last step, after the safety pass (which reasons about the intended direction).
+pub fn invert(mut e: Effects, s: &Settings) -> Effects {
+    if s.ffb_invert {
+        e.constant = -e.constant;
+    }
+    e
+}
+
+/// `min_force`: applied before the safety pass, so that the fade-in also covers the lifted force.
+pub fn min_force(mut e: Effects, servo: bool, s: &Settings) -> Effects {
+    let min = s.min_force.min(40) as f32 / 100.0;
+    if min > 0.0 && !servo && e.constant != 0 {
+        let x = (e.constant.unsigned_abs() as f32 / 10_000.0).min(1.0);
+        // The minimum comes in over the first 3% of force: no jump around zero.
+        let t = (x / 0.03).min(1.0);
+        let y = x + min * (1.0 - x) * t * t * (3.0 - 2.0 * t);
+        e.constant = (y * 100.0).round() as i32 * 100 * e.constant.signum();
+    }
+    e
 }
 
 /// The effects while riding as a passenger (`passenger_impacts = 1`): the damper (as parked, weight 1) so the rim does
@@ -425,6 +477,11 @@ pub fn shake_period(magnitude: u32, period_us: u32, last: &mut u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    /// The defaults with the hard clamp: these tests assert exact sums (soft clipping has its own test).
+    fn hard_clip() -> Settings {
+        Settings { soft_clip: false, ..Settings::default() }
+    }
+
     use super::*;
 
     #[test]
@@ -488,7 +545,7 @@ mod tests {
     }
 
     fn d() -> Settings {
-        Settings::default()
+        hard_clip()
     }
     fn car(speed: f32) -> CarState {
         CarState { speed_fraction: speed, ..CarState::default() }
@@ -1342,11 +1399,96 @@ mod tests {
     }
 
     #[test]
+    fn the_road_texture_has_its_own_channel_where_the_device_has_one() {
+        use crate::road::RoadOut;
+        let s = ts();
+        let car_with = |channel: bool, t: TyreState| CarState {
+            road: Some(RoadOut { torque: 0.0, texture: Some((0.02, 15.0)) }),
+            road_channel: channel,
+            ..tyred(1.0, t)
+        };
+        let plain = test_state(80.0, 0.0);
+        // Alone: on its channel, nothing on the shake.
+        let e = compute(Some(&car_with(true, plain)), (0, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us, e.road_magnitude, e.road_period_us), (0, 0, 200, 66_667));
+        // With the game's rumble: no longer masked, each at its own period.
+        let e = compute(Some(&car_with(true, plain)), (65_535, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us, e.road_magnitude, e.road_period_us), (5000, 60_000, 200, 66_667));
+        // No second effect: merged exactly as before.
+        let e = compute(Some(&car_with(false, plain)), (65_535, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us, e.road_magnitude, e.road_period_us), (5200, 60_000, 0, 0));
+        // The other tyre vibrations stay on the shake.
+        let burnout = TyreState { burnout: true, ..plain };
+        let e = compute(Some(&car_with(true, burnout)), (0, 0), &s);
+        assert_eq!((e.shake_magnitude, e.shake_period_us, e.road_magnitude), (1000, SPIN_PERIOD_US, 200));
+        // Game time, as the shake.
+        let mut slow = car_with(true, plain);
+        if let Some(t) = slow.tyres.as_mut() {
+            t.time_factor = 0.2;
+        }
+        assert_eq!(compute(Some(&slow), (0, 0), &s).road_period_us, 333_333);
+        // A jolt silences it too.
+        let hit = CarState { jolt: Some((jolt(1.0, 1.0, 100, false), 10)), ..car_with(true, plain) };
+        assert_eq!(compute(Some(&hit), (0, 0), &s).road_magnitude, 0);
+        // road_feel = 0: the channel changes nothing, the tyre texture stays on the shake.
+        let zero = Settings { road_feel: 0.0, ..s.clone() };
+        let mut off = plain;
+        if let Some(w) = off.wheels[0].as_mut() {
+            w.offroad = true;
+            w.material = 0x15;
+        }
+        let e = compute(Some(&car_with(true, off)), (0, 0), &zero);
+        assert_eq!(e, compute(Some(&car_with(false, off)), (0, 0), &zero));
+        assert!(e.shake_magnitude > 0 && e.road_magnitude == 0);
+        // Force feedback off, the follow, riding: nothing on it.
+        let none = Settings { ffb: false, ..s.clone() };
+        assert_eq!(compute(Some(&car_with(true, plain)), (0, 0), &none), Effects::default());
+        assert_eq!(compute_follow(Some(&car_with(true, plain)), (0, 0), 0, &s).road_magnitude, 0);
+        assert_eq!(compute_riding(None, &s).road_magnitude, 0);
+    }
+
+    #[test]
     fn the_follow_and_riding_get_no_tyre_effects() {
         let s = ts();
         let t = tyred(1.0, test_state(80.0, PEAK));
         assert_eq!(compute_follow(Some(&t), (0, 0), 1200, &s), compute_follow(Some(&car(1.0)), (0, 0), 1200, &s));
         assert_eq!(compute_follow(Some(&t), (0, 0), 1200, &s).constant, 1200);
+    }
+
+    #[test]
+    fn soft_clip_compresses_only_the_top_of_the_room() {
+        assert_eq!(soft_clip(2400, 3000), 2400);
+        assert_eq!(soft_clip(-1000, 3000), -1000);
+        let (a, b) = (soft_clip(3000, 3000), soft_clip(4500, 3000));
+        assert!(a > 2400 && a < 3000 && b > a && b <= 3000, "{a} {b}");
+        assert_eq!(soft_clip(-4500, 3000), -b);
+        assert_eq!(soft_clip(500, 0), 0);
+        // In the model: the same jolt, clipped flat without the setting, under the room with it.
+        let mut s = Settings { ffb: true, spring: 30, spring_speed: 40, ..d() };
+        let hit = CarState { jolt: Some((jolt(1.0, 0.45, 100, false), 10)), ..car(1.0) };
+        assert_eq!(compute(Some(&hit), (0, 0), &s).constant, 3000);
+        s.soft_clip = true;
+        let soft = compute(Some(&hit), (0, 0), &s).constant;
+        assert!((2500..3000).contains(&soft), "{soft}");
+    }
+
+    #[test]
+    fn minimum_force_and_invert() {
+        let e = |c: i32| Effects { constant: c, spring_coeff: 3000, ..Effects::default() };
+        for c in [0, 100, 1000, -7000, 10_000] {
+            assert_eq!(device_options(e(c), false, &d()), e(c), "both off");
+        }
+        let min = Settings { min_force: 20, ..d() };
+        assert_eq!(device_options(e(1000), false, &min), e(2800));
+        assert_eq!(device_options(e(-1000), false, &min), e(-2800));
+        assert_eq!(device_options(e(0), false, &min), e(0));
+        assert_eq!(device_options(e(10_000), false, &min), e(10_000));
+        let tiny = device_options(e(100), false, &min).constant;
+        assert!((100..1000).contains(&tiny), "eased in near zero: {tiny}");
+        assert_eq!(device_options(e(1000), true, &min), e(1000), "the servo gets no minimum");
+        let inv = Settings { ffb_invert: true, ..d() };
+        assert_eq!(device_options(e(4000), false, &inv), e(-4000));
+        assert_eq!(device_options(e(4000), true, &inv), e(-4000));
     }
 
     #[test]

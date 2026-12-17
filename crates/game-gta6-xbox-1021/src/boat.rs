@@ -18,3 +18,22 @@ pub fn boat_frame() -> Option<[[f32; 3]; 4]> {
 pub fn boat_frame() -> Option<[[f32; 3]; 4]> {
     None
 }
+
+/// The matrix of the car the player drives (for the HUD's G-meter); None otherwise.
+#[cfg(windows)]
+pub fn car_frame() -> Option<[[f32; 3]; 4]> {
+    use crate::player::{self, Stable};
+    let v = player::player_vehicle()?;
+    if !v.wheel() {
+        return None;
+    }
+    match player::read_matrix_stable(&player::read_guarded, v.ptr as u64) {
+        Stable::Read(Some(m)) if m.plausible() => Some(m.rows),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn car_frame() -> Option<[[f32; 3]; 4]> {
+    None
+}

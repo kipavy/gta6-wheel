@@ -62,7 +62,7 @@ pub fn pick(all: &[Candidate]) -> Option<(usize, Found)> {
         return Some((c.hwnd, Found::Class));
     }
     all.iter()
-        .filter(|c| c.visible && !c.owned && !c.tool && c.class != OVERLAY_CLASS && c.area() > 0)
+        .filter(|c| c.visible && !c.owned && !c.tool && c.class != OVERLAY_CLASS && c.class != crate::hud::CLASS && c.area() > 0)
         .max_by_key(|c| c.area())
         .map(|c| (c.hwnd, Found::Largest))
 }
