@@ -43,6 +43,8 @@ Build, layout and the in-game test pilot: [docs/development.md](docs/development
 - [wheel-support](https://github.com/ChuangHoward902/wheel-support) by ChuangHoward902: DirectInput force feedback (GPL-3.0).
 - [VODKA](https://github.com/skuza-oss/vodka) and the VIctory family of runtimes; seat detection ported from VODKA (GPL-3.0).
 - ikt, *Manual Transmission & Steering Wheel Support* for GTA V, as the model for force feedback.
+- [Wheel Bridge](https://github.com/maruyamajin/wheel-bridge) by maruyamajin (GPL-3.0): inspiration for several features (safety, effects, presets, HUD) and the MOZA shift-light protocol.
+- [WheelFFB](https://github.com/gorys4121/Larp-FFB-mod) by gorys4121: inspiration for several features (ABS pulse, driving assists, clutch bite point, HUD).
 
 GPL-3.0-or-later. Enjoying the mod? [A coffee helps](https://ko-fi.com/kipavy).
 
