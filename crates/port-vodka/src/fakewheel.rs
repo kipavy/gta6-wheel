@@ -61,6 +61,10 @@ pub const BTN_GEAR0: u8 = 10;
 pub const BTN_PADDLE_UP: u8 = 17;
 pub const BTN_PADDLE_DOWN: u8 = 18;
 pub const BTN_MODE: u8 = 19;
+/// The driving assists' buttons: keys J (cruise control), K (speed limiter) and L (launch control, held).
+pub const BTN_CRUISE: u8 = 20;
+pub const BTN_LIMITER: u8 = 21;
+pub const BTN_LAUNCH: u8 = 22;
 
 const VK_PRIOR: i32 = 0x21;
 const VK_NEXT: i32 = 0x22;
@@ -133,6 +137,9 @@ pub fn settings(user: &Settings) -> Settings {
     s.paddle_up = BTN_PADDLE_UP;
     s.paddle_down = BTN_PADDLE_DOWN;
     s.mode_combo = vec![BTN_MODE];
+    s.cruise_button = BTN_CRUISE;
+    s.limiter_button = BTN_LIMITER;
+    s.launch_button = BTN_LAUNCH;
     s.buttons = PASS.iter().map(|&(xi, n)| (n, xi)).collect();
     s
 }
@@ -290,6 +297,11 @@ impl FakeWheel {
         for (vk, n) in [(VK_PRIOR, BTN_PADDLE_UP), (VK_NEXT, BTN_PADDLE_DOWN), (i32::from(mode_key), BTN_MODE)] {
             // The mode key, like the digits, only while driving (on foot it is free for other mods).
             if key_down(vk) && (n != BTN_MODE || self.in_car) {
+                buttons |= bit(n);
+            }
+        }
+        for (key, n) in [(b'J', BTN_CRUISE), (b'K', BTN_LIMITER), (b'L', BTN_LAUNCH)] {
+            if self.in_car && key_down(i32::from(key)) {
                 buttons |= bit(n);
             }
         }

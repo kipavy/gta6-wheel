@@ -90,6 +90,15 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `default_mode` | hpattern | Mode au démarrage : `automatic`, `sequential` ou `hpattern` |
 | `require_clutch` | 0 | 1 : pas d'embrayage, pas de vitesse |
 | `stall` | 1 | 1 : grille en H, le moteur cale si tu lâches l'embrayage sans assez de gaz ou si tu freines jusqu'à l'arrêt en prise. Pour redémarrer : embrayage (ou point mort) + un coup de gaz |
+| `cruise_control` | 0 | 1 : régulateur de vitesse. `cruise_button` à partir de 20 km/h tient la vitesse du moment ; le même bouton, le frein, l'embrayage, le point mort, quitter le siège, la pause ou la conduite auto du jeu l'annulent. Faux volant : touche J |
+| `cruise_button` | 0 | Bouton du volant du régulateur (0 = aucun) |
+| `speed_limiter` | 0 | 1 : limiteur de vitesse. `limiter_button` plafonne les gaz à la vitesse du moment (30 km/h au moins) ; le même bouton ou le frein l'enlève (les gaz reviennent en douceur). Faux volant : touche K |
+| `limiter_button` | 0 | Bouton du volant du limiteur (0 = aucun) |
+| `launch_control` | 0 | 1 : départ lancé. À l'arrêt, en marche avant, tenir `launch_button` et les gaz : le moteur tient ses tours sans entraîner les roues ; lâcher le bouton gaz enfoncés pour partir. Le frein annule. Faux volant : touche L |
+| `launch_button` | 0 | Bouton du volant du départ lancé, à maintenir (0 = aucun) |
+| `auto_blip` | 0 | 1 : coup de gaz automatique au rétrogradage (levier en H ou séquentiel, au-dessus de 15 km/h), roues débrayées 0,2 s |
+| `ignition_cut` | 0 | 1 : gaz coupés 0,12 s en montant un rapport pied au plancher (levier en H ou séquentiel) |
+| `drift_assist` | 0 | 0 à 100 : contre-braquage ajouté par le mod quand l'arrière glisse (0 = désactivé). Le volant lui-même ne bouge pas |
 | `buttons` | vide | Bouton du volant vers bouton de manette, ex. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
 | `input_path` | auto | Comment le volant arrive au jeu. `auto` : VODKA garde SDL3 (toutes les manettes marchent, DualSense compris) ; le volant devient une manette SDL de plus pendant la conduite, et le stick gauche X, les gâchettes et l'axe vertical du stick gauche avec un vrai volant de vos manettes sont coupés pendant ce temps (sauf une manette PlayStation lue par VODKA lui-même, qui ne peut pas être coupée : n'y touchez pas en conduisant) ; si VODKA passe par XInput, les crochets XInput prennent le relais. `sdl` : la voie SDL3 seule. `xinput` : comme dans les premières versions, VODKA forcé sur XInput. Lu au démarrage seulement |
 | `keep_sdl` | — | Obsolète (phase 1) : `keep_sdl = 1` équivaut à `input_path = auto` ; `keep_sdl = 0` ne fait plus rien |
@@ -242,6 +251,15 @@ To start, only touch `probe`; everything else has defaults.
 | `default_mode` | hpattern | Mode at start: `automatic`, `sequential` or `hpattern` |
 | `require_clutch` | 0 | 1: no clutch, no gear |
 | `stall` | 1 | 1: H-pattern, the engine stalls if you let the clutch out without enough throttle or brake to a stop in gear. To restart: clutch (or neutral) and a touch of throttle |
+| `cruise_control` | 0 | 1: cruise control. `cruise_button` from 20 km/h holds the current speed; the same button, the brake, the clutch, neutral, leaving the seat, pause or the game's auto-drive cancel it. Fake wheel: key J |
+| `cruise_button` | 0 | Cruise control's wheel button (0 = none) |
+| `speed_limiter` | 0 | 1: speed limiter. `limiter_button` caps the throttle at the current speed (30 km/h at least); the same button or the brake turns it off (the throttle comes back gradually). Fake wheel: key K |
+| `limiter_button` | 0 | The speed limiter's wheel button (0 = none) |
+| `launch_control` | 0 | 1: launch control. Stopped, in a forward gear, hold `launch_button` and the throttle: the engine holds its revs without driving the wheels; let go of the button with the throttle down to launch. The brake cancels. Fake wheel: key L |
+| `launch_button` | 0 | Launch control's wheel button, held (0 = none) |
+| `auto_blip` | 0 | 1: automatic throttle blip on a downshift (H-pattern or sequential, over 15 km/h), drive cut for 0.2 s |
+| `ignition_cut` | 0 | 1: throttle cut for 0.12 s on an upshift with the pedal down (H-pattern or sequential) |
+| `drift_assist` | 0 | 0 to 100: counter-steer added by the mod when the rear slides (0 = off). The wheel itself does not move |
 | `buttons` | empty | Wheel button to pad button, e.g. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
 | `input_path` | auto | How the wheel reaches the game. `auto`: VODKA keeps SDL3 (every pad works, DualSense too); the wheel is one more SDL gamepad while you drive, and your pads' left stick X and triggers (and left stick Y with a real wheel) are muted then (except a PlayStation pad read by VODKA itself, which cannot be muted: leave it alone while driving); if VODKA ends up on XInput, the XInput hooks take over. `sdl`: the SDL3 way only. `xinput`: as in the first versions, VODKA forced onto XInput. Read at start only |
 | `keep_sdl` | — | Deprecated (phase 1): `keep_sdl = 1` is `input_path = auto`; `keep_sdl = 0` does nothing any more |

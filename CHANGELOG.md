@@ -5,6 +5,16 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+**Français**
+- Aides à la conduite, toutes désactivées par défaut (menu en jeu, section « Aides à la conduite ») : régulateur de
+  vitesse, limiteur de vitesse, départ lancé, coup de gaz au rétrogradage, coupure des gaz en montant un rapport, aide
+  au contre-braquage. Boutons à assigner dans l'ini (`cruise_button`, `limiter_button`, `launch_button`).
+
+**English**
+- Driving assists, all off by default (in-game menu, "Driving assists"): cruise control, speed limiter, launch control,
+  auto-blip on a downshift, throttle cut on an upshift, drift counter-steer. Bind their buttons in the ini
+  (`cruise_button`, `limiter_button`, `launch_button`).
+
 ## v0.7.0 — 2026-12-17
 
 **Français**

@@ -91,6 +91,17 @@ pub struct Settings {
     pub require_clutch: bool,
     /// H-pattern: letting the clutch out without enough throttle, or braking to a stop in gear, stalls the engine.
     pub stall: bool,
+    /// Driving assists (all off by default), and the wheel buttons of those that need one (0 = none).
+    pub cruise_control: bool,
+    pub cruise_button: u8,
+    pub speed_limiter: bool,
+    pub limiter_button: u8,
+    pub launch_control: bool,
+    pub launch_button: u8,
+    pub auto_blip: bool,
+    pub ignition_cut: bool,
+    /// Counter-steer added in a slide, 0..100.
+    pub drift_assist: u32,
     /// Wheel button -> XInput bit.
     pub buttons: Vec<(u8, u16)>,
     pub ffb: bool,
@@ -193,6 +204,15 @@ fn builtin() -> Settings {
         default_mode: GearMode::HPattern,
         require_clutch: false,
         stall: true,
+        cruise_control: false,
+        cruise_button: 0,
+        speed_limiter: false,
+        limiter_button: 0,
+        launch_control: false,
+        launch_button: 0,
+        auto_blip: false,
+        ignition_cut: false,
+        drift_assist: 0,
         buttons: Vec::new(),
         ffb: true,
         spring: 30,
@@ -413,6 +433,15 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "default_mode" => s.default_mode = parse_mode(v)?,
         "require_clutch" => s.require_clutch = parse_bool(v)?,
         "stall" => s.stall = parse_bool(v)?,
+        "cruise_control" => s.cruise_control = parse_bool(v)?,
+        "cruise_button" => s.cruise_button = parse_u8(v)?,
+        "speed_limiter" => s.speed_limiter = parse_bool(v)?,
+        "limiter_button" => s.limiter_button = parse_u8(v)?,
+        "launch_control" => s.launch_control = parse_bool(v)?,
+        "launch_button" => s.launch_button = parse_u8(v)?,
+        "auto_blip" => s.auto_blip = parse_bool(v)?,
+        "ignition_cut" => s.ignition_cut = parse_bool(v)?,
+        "drift_assist" => s.drift_assist = parse_pct(v)?,
         "buttons" => s.buttons = parse_buttons(v)?,
         "ffb" => s.ffb = parse_bool(v)?,
         "spring" => s.spring = parse_pct(v)?,
@@ -552,6 +581,26 @@ require_clutch = 0
 # stall = 1 (H-pattern only): the engine stalls if you let the clutch out without enough throttle or brake to a
 # stop in gear. To restart: clutch in (or neutral) and a touch of throttle.
 stall = 1
+
+[assists]
+# Driving assists, all off by default. They let go at once when you leave the seat, pause, leave the game window or
+# the game's auto-drive takes over; the brake cancels cruise control, the speed limiter and launch control.
+# cruise_control: press cruise_button from 20 km/h to hold the current speed; press again, brake or clutch to cancel.
+cruise_control = 0
+cruise_button = 0
+# speed_limiter: press limiter_button to cap the throttle at the current speed (at least 30 km/h); again or brake: off.
+speed_limiter = 0
+limiter_button = 0
+# launch_control: stopped in a forward gear, hold launch_button and the throttle: the drive is cut and the revs held;
+# let go of the button with the throttle down to launch.
+launch_control = 0
+launch_button = 0
+# auto_blip: a short throttle blip (drive cut meanwhile) on a downshift. ignition_cut: a short throttle cut on an
+# upshift under power. Manual modes only.
+auto_blip = 0
+ignition_cut = 0
+# 0..100 : counter-steer added by the mod when the rear slides (0 = off)
+drift_assist = 0
 
 [buttons]
 # Wheel button -> pad button, e.g. 1=A,2=B (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW)
@@ -1155,6 +1204,19 @@ mod tests {
         let (s, w) = Settings::parse("stall = 0");
         assert!(!s.stall && w.is_empty(), "{w:?}");
         assert!(Settings::DEFAULT_INI.contains("\nstall = 1\n"), "documented in the default ini");
+    }
+
+    #[test]
+    fn assists_are_off_by_default_and_parse() {
+        let d = Settings::default();
+        assert!(!crate::assists::any_enabled(&d));
+        assert_eq!((d.cruise_button, d.limiter_button, d.launch_button), (0, 0, 0));
+        let (s, w) = Settings::parse(
+            "cruise_control = 1\ncruise_button = 7\nspeed_limiter = 1\nlimiter_button = 8\nlaunch_control = 1\nlaunch_button = 9\nauto_blip = 1\nignition_cut = 1\ndrift_assist = 40",
+        );
+        assert!(w.is_empty(), "{w:?}");
+        assert!(s.cruise_control && s.speed_limiter && s.launch_control && s.auto_blip && s.ignition_cut);
+        assert_eq!((s.cruise_button, s.limiter_button, s.launch_button, s.drift_assist), (7, 8, 9, 40));
     }
 
     #[test]
