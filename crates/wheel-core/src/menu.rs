@@ -273,6 +273,23 @@ pub const ITEMS: [Item; 25] = [
         hint: ("Force maximale du suivi (part de la force du volant)", "The follow's largest force (share of full force)"),
     },
     Item {
+        key: "hud",
+        group: Group::Hud,
+        kind: Kind::Toggle,
+        label: ("Affichage de conduite", "Driving HUD"),
+        hint: (
+            "Rapport, vitesse, régime, pédales, force au volant et G, en bas à droite",
+            "Gear, speed, revs, pedals, wheel force and G, bottom right",
+        ),
+    },
+    Item {
+        key: "hud_mph",
+        group: Group::Hud,
+        kind: Kind::Toggle,
+        label: ("Vitesse en mph", "Speed in mph"),
+        hint: ("mph au lieu de km/h sur l'affichage", "mph instead of km/h on the HUD"),
+    },
+    Item {
         key: "default_mode",
         group: Group::Gearbox,
         kind: Kind::Mode,
@@ -295,23 +312,6 @@ pub const ITEMS: [Item; 25] = [
         kind: Kind::Toggle,
         label: ("Embrayage obligatoire", "Clutch required"),
         hint: ("Pas d'embrayage, pas de vitesse", "No clutch, no gear"),
-    },
-    Item {
-        key: "hud",
-        group: Group::Hud,
-        kind: Kind::Toggle,
-        label: ("Affichage de conduite", "Driving HUD"),
-        hint: (
-            "Rapport, vitesse, régime, pédales, force au volant et G, en bas à droite",
-            "Gear, speed, revs, pedals, wheel force and G, bottom right",
-        ),
-    },
-    Item {
-        key: "hud_mph",
-        group: Group::Hud,
-        kind: Kind::Toggle,
-        label: ("Vitesse en mph", "Speed in mph"),
-        hint: ("mph au lieu de km/h sur l'affichage", "mph instead of km/h on the HUD"),
     },
 ];
 
@@ -952,6 +952,8 @@ mod tests {
                 "autodrive",
                 "autodrive_follow",
                 "autodrive_follow_strength",
+                "hud",
+                "hud_mph",
                 "default_mode",
                 "stall",
                 "require_clutch"
@@ -962,7 +964,7 @@ mod tests {
         seen.dedup();
         assert_eq!(
             seen,
-            [Group::Ffb, Group::Impacts, Group::Tyres, Group::Steering, Group::Autodrive, Group::Gearbox],
+            [Group::Ffb, Group::Impacts, Group::Tyres, Group::Steering, Group::Autodrive, Group::Hud, Group::Gearbox],
             "contiguous groups"
         );
         assert_eq!(Group::Ffb.title(Lang::Fr), "Retour de force");
