@@ -114,7 +114,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 28] = [
+pub const ITEMS: [Item; 31] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -184,6 +184,27 @@ pub const ITEMS: [Item; 28] = [
         kind: Kind::Toggle,
         label: ("Saturation douce", "Soft clipping"),
         hint: ("Compresse les forces les plus fortes au lieu de les écrêter", "Compresses the strongest forces instead of clipping them"),
+    },
+    Item {
+        key: "abs_feel",
+        group: Group::Ffb,
+        kind: PCT,
+        label: ("ABS", "ABS"),
+        hint: ("Pulsation au freinage appuyé", "A pulse under hard braking"),
+    },
+    Item {
+        key: "shift_feel",
+        group: Group::Ffb,
+        kind: PCT,
+        label: ("Passage de vitesse", "Gear change"),
+        hint: ("Un coup bref quand une vitesse passe", "A short kick when a gear engages"),
+    },
+    Item {
+        key: "engine_feel",
+        group: Group::Ffb,
+        kind: PCT,
+        label: ("Vibration moteur", "Engine vibration"),
+        hint: ("Le moteur dans le volant, selon le régime", "The engine in the wheel, with the revs"),
     },
     Item {
         key: "impacts",
@@ -357,6 +378,9 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "ffb_invert" => Bool(s.ffb_invert),
         "min_force" => Num(s.min_force as f32),
         "soft_clip" => Bool(s.soft_clip),
+        "abs_feel" => Num(s.abs_feel as f32),
+        "shift_feel" => Num(s.shift_feel as f32),
+        "engine_feel" => Num(s.engine_feel as f32),
         "weight_by_mass" => Bool(s.weight_by_mass),
         "impacts" => Bool(s.impacts),
         "impact_strength" => Num(s.impact_strength),
@@ -989,6 +1013,9 @@ mod tests {
                 "ffb_invert",
                 "min_force",
                 "soft_clip",
+                "abs_feel",
+                "shift_feel",
+                "engine_feel",
                 "impacts",
                 "impact_strength",
                 "passenger_impacts",

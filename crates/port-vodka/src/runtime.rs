@@ -420,6 +420,7 @@ pub fn run(dir: &Path) {
     let mut boat_at = Instant::now();
     let mut boat_told = None;
     let mut safety = wheel_core::safety::Safety::default();
+    let mut car_feel = wheel_core::feel::Feel::default();
     // The clutch stall (`stall = 1`, H-pattern), and when it last ticked.
     let mut stall = wheel_core::stall::Stall::default();
     let mut stall_at = Instant::now();
@@ -1002,6 +1003,26 @@ pub fn run(dir: &Path) {
                 }
             }
         }
+        // The car's own effects (ABS, gear changes, the engine): computed in both modes, applied with a real wheel.
+        let feel_out = car_feel.tick(
+            &wheel_core::feel::FeelIn {
+                now_ms: started.elapsed().as_millis() as u64,
+                active: in_car && !autodrive && user_input.is_some() && game::game_in_play(),
+                car,
+                gas: user_input.map_or(0.0, |i| i.gas),
+                brake: user_input.map_or(0.0, |i| i.brake),
+                kmh: motion.map(|m| m.0),
+                stalled: stall.stalled(),
+            },
+            &s,
+        );
+        for what in &feel_out.started {
+            log::line(if user.fake_wheel {
+                format!("ffb: fake wheel (not applied): {what}")
+            } else {
+                format!("ffb: {what}")
+            });
+        }
         if !user.fake_wheel {
             let now = Instant::now();
             // A new jolt (each one once, only if fresh): played from when the game crate saw it.
@@ -1108,6 +1129,7 @@ pub fn run(dir: &Path) {
                 effects = wheel_core::boat::apply(effects, &b, &s);
             }
             let servo = matches!(mode, drive::FollowMode::Servo { .. } | drive::FollowMode::Hold);
+            effects = feel_out.apply(effects, jolt_now.is_some() && s.impacts, &s);
             let (effects, event) = safety.apply(
                 effects,
                 &wheel_core::safety::SafetyIn {

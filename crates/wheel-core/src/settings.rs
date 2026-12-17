@@ -108,6 +108,12 @@ pub struct Settings {
     pub min_force: u32,
     /// The strongest constant forces are compressed into the room left instead of clipped.
     pub soft_clip: bool,
+    /// ABS pulse under hard braking at speed, 0..100.
+    pub abs_feel: u32,
+    /// A short kick when a gear engages, 0..100.
+    pub shift_feel: u32,
+    /// The engine's vibration with the revs, 0..100.
+    pub engine_feel: u32,
     /// The spring and damper grow with the vehicle's mass (real wheel, once the mass is read); 0 = off (as before).
     pub weight_by_mass: bool,
     /// The largest mass weight factor (1..4).
@@ -214,6 +220,9 @@ fn builtin() -> Settings {
         ffb_invert: false,
         min_force: 0,
         soft_clip: false,
+        abs_feel: 40,
+        shift_feel: 40,
+        engine_feel: 0,
         weight_by_mass: true,
         weight_max: 2.0,
         impacts: true,
@@ -439,6 +448,9 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "ffb_invert" => s.ffb_invert = parse_bool(v)?,
         "min_force" => s.min_force = parse_f32(v, 0.0, 40.0)?.round() as u32,
         "soft_clip" => s.soft_clip = parse_bool(v)?,
+        "abs_feel" => s.abs_feel = parse_pct(v)?,
+        "shift_feel" => s.shift_feel = parse_pct(v)?,
+        "engine_feel" => s.engine_feel = parse_pct(v)?,
         "weight_by_mass" => s.weight_by_mass = parse_bool(v)?,
         "weight_max" => s.weight_max = parse_f32(v, 1.0, 4.0)?,
         "impacts" => s.impacts = parse_bool(v)?,
@@ -604,6 +616,11 @@ ffb_guard = 1
 ffb_invert = 0
 min_force = 0
 soft_clip = 0
+# Vibrations of the car itself, 0..100 each (0 = off). abs_feel: a pulse under hard braking above 30 km/h.
+# shift_feel: a short kick when a gear engages. engine_feel: the engine, faster with the revs.
+abs_feel = 40
+shift_feel = 40
+engine_feel = 0
 # Heavier wheel by vehicle mass (real wheel): spring and damper x (mass / 1400 kg)^0.5, at least 0.6 and at most
 # weight_max (1..4), still stronger when parked as above. Until the mass is read: x1. 0 = off.
 weight_by_mass = 1

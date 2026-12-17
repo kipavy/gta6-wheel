@@ -6,6 +6,8 @@ release notes (the release fails if the section is missing). French first, then 
 ## Unreleased
 
 **Français**
+- Retour de force : pulsation de l'ABS au freinage appuyé (`abs_feel`), coup bref au passage d'une vitesse (`shift_feel`),
+  et vibration du moteur selon le régime (`engine_feel`, désactivée par défaut).
 - Options de retour de force, désactivées par défaut : `ffb_invert` (volant qui joue les forces à l'envers), `min_force`
   (volants à courroie ou engrenages), `soft_clip` (forces les plus fortes compressées au lieu d'être écrêtées).
 - Sécurité du retour de force : les forces montent en une seconde quand on prend le volant (`ffb_fade_in`), et une garde
@@ -13,6 +15,8 @@ release notes (the release fails if the section is missing). French first, then 
   à l'écran.
 
 **English**
+- Force feedback: an ABS pulse under hard braking (`abs_feel`), a kick on gear changes (`shift_feel`), and the engine's
+  vibration with the revs (`engine_feel`, off by default).
 - Force-feedback options, off by default: `ffb_invert` (a wheel that plays the forces backwards), `min_force` (belt and
   gear wheels), `soft_clip` (the strongest forces compressed instead of clipped).
 - Force-feedback safety: the forces come in over a second when you take the wheel (`ffb_fade_in`), and a guard cuts for
