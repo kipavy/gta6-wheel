@@ -940,6 +940,7 @@ pub fn run(dir: &Path) {
                             gear,
                             clutch: input.clutch,
                             brake: input.brake,
+                            speed_kmh: matrix.map_or(0.0, |m| m.0),
                             dt_s: creep_dt,
                         });
                     }
@@ -1044,7 +1045,10 @@ pub fn run(dir: &Path) {
                 game::set_driver(d.game_lt, d.finder_rt, command, clutch, matrix.map(|m| m.0));
                 let mut pad = d.pad;
                 // Freewheel: with the drive cut and nobody braking, the trigger that keeps the game from braking.
-                let free = command == GearCommand::Hold(0) || (clutch_drive.cut && !stall.stalled());
+                // Creeping too: over the idle speed there is no idle throttle left, and the game would brake.
+                let free = command == GearCommand::Hold(0)
+                    || (clutch_drive.cut && !stall.stalled())
+                    || creep.gear().is_some();
                 if let Some(m) = matrix {
                     if user.freewheel
                         && free
@@ -1057,7 +1061,11 @@ pub fn run(dir: &Path) {
                         && !d.handbrake
                         && input.brake < 0.05
                     {
-                        let (lt, rt) = wheel_core::creep::coast_triggers(m.0);
+                        let (lt, rt) = wheel_core::creep::coast_triggers(match creep.gear() {
+                            // Stopped in reverse gear, backward is the way to go.
+                            Some(-1) if m.0 < 0.5 => -1.0,
+                            _ => m.0,
+                        });
                         (pad.lt, pad.rt) = (pad.lt.max(lt), pad.rt.max(rt));
                     }
                 }

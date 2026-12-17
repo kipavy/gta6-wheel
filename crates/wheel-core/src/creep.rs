@@ -24,6 +24,10 @@ const IDLE_KMH: f32 = 6.0;
 const BASE: f32 = 0.14;
 const GAIN: f32 = 0.06;
 const MAX: f32 = 0.40;
+/// More throttle for each second the car has not got going (the game holds a stopped car), and its ceiling.
+const PUSH_PER_S: f32 = 0.20;
+const PUSH_MAX: f32 = 0.35;
+const MOVING_KMH: f32 = 2.0;
 const BRAKING: f32 = 0.2;
 
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +37,8 @@ pub struct CreepIn {
     /// The clutch pedal, 1 = pressed to the floor.
     pub clutch: f32,
     pub brake: f32,
+    /// The car's own speed (km/h, either sign); 0 when not known.
+    pub speed_kmh: f32,
     pub dt_s: f32,
 }
 
@@ -50,19 +56,37 @@ enum State {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Creep {
     state: State,
+    push: f32,
 }
 
 impl Creep {
+    /// The gear the car is creeping in; None: not creeping.
+    pub fn gear(&self) -> Option<i32> {
+        match self.state {
+            State::Releasing(g, _) | State::Creeping(g) => Some(g),
+            _ => None,
+        }
+    }
+
     /// The engine idles the car along (or the clutch is still on its slow way out): no stall from a lack of gas.
     pub fn active(&self) -> bool {
         matches!(self.state, State::Releasing(..) | State::Creeping(_))
     }
 
     pub fn reset(&mut self) {
-        self.state = State::Off;
+        *self = Creep::default();
     }
 
     pub fn update(&mut self, i: &CreepIn) {
+        let stuck = self.active() && i.speed_kmh * (i.gear as f32) < MOVING_KMH;
+        let dt = i.dt_s.clamp(0.0, 0.05);
+        self.push = if !self.active() {
+            0.0
+        } else if stuck {
+            (self.push + PUSH_PER_S * dt).min(PUSH_MAX)
+        } else {
+            (self.push - 2.0 * PUSH_PER_S * dt).max(0.0)
+        };
         let low = i.gear == 1 || i.gear == -1;
         self.state = if !low || i.brake > BRAKING {
             // Braking to a stop in gear stalls as before; the next creep needs the clutch again.
@@ -102,7 +126,7 @@ impl Creep {
         if !along.is_finite() || along >= IDLE_KMH + 1.0 {
             return 0.0;
         }
-        (BASE + GAIN * (IDLE_KMH - along.max(0.0))).clamp(0.0, MAX)
+        (BASE + GAIN * (IDLE_KMH - along.max(0.0))).clamp(0.0, MAX) + self.push
     }
 }
 
@@ -112,7 +136,7 @@ mod tests {
 
     fn run(c: &mut Creep, gear: i32, clutch: f32, brake: f32, secs: f32) {
         for _ in 0..(secs * 100.0).round() as u32 {
-            c.update(&CreepIn { gear, clutch, brake, dt_s: 0.01 });
+            c.update(&CreepIn { gear, clutch, brake, speed_kmh: 4.0 * gear as f32, dt_s: 0.01 });
         }
     }
 
@@ -180,6 +204,17 @@ mod tests {
         let r = after_release(-1, 1.0);
         assert!(r.throttle(-5.0) < r.throttle(0.0));
         assert_eq!(r.throttle(-7.5), 0.0);
+    }
+
+    #[test]
+    fn a_car_that_does_not_get_going_gets_more_throttle() {
+        let mut c = after_release(1, 1.0);
+        let before = c.throttle(0.0);
+        for _ in 0..300 {
+            c.update(&CreepIn { gear: 1, clutch: 0.0, brake: 0.0, speed_kmh: 0.0, dt_s: 0.01 });
+        }
+        assert!(c.throttle(0.0) > before + 0.3);
+        assert!(c.throttle(0.0) <= MAX + PUSH_MAX);
     }
 
     #[test]
