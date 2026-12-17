@@ -28,10 +28,16 @@ impl Shifter {
     }
 
     pub fn update(&mut self, input: &WheelInput, s: &Settings) -> ShifterOut {
+        self.update_with(input, None, s)
+    }
+
+    /// As [`Shifter::update`]; `lever`: the buttons the H positions are read from when the shifter is a device of its
+    /// own (`None`: the wheel's buttons).
+    pub fn update_with(&mut self, input: &WheelInput, lever: Option<u128>, s: &Settings) -> ShifterOut {
         let b = input.buttons;
         let pressed = |n: u8| {
             let m = mask(n);
-            m != 0 && b & m != 0
+            m != 0 && lever.unwrap_or(b) & m != 0
         };
         let rose = |n: u8| {
             let m = mask(n);
@@ -96,8 +102,9 @@ impl Shifter {
             GearMode::HPattern => GearCommand::Hold(self.engaged),
         };
 
-        let consumed = s
-            .shifter
+        // A separate shifter's numbers are not wheel buttons: nothing of them is taken from the wheel.
+        let on_wheel: &[u8] = if lever.is_some() { &[] } else { &s.shifter };
+        let consumed = on_wheel
             .iter()
             .copied()
             .chain([s.paddle_up, s.paddle_down])
@@ -200,6 +207,16 @@ mod tests {
         assert_eq!(sh.update(&input(combo, 0.0), &s).mode, GearMode::Automatic);
         sh.update(&input(0, 0.0), &s);
         assert_eq!(sh.update(&input(combo, 0.0), &s).mode, GearMode::HPattern);
+    }
+
+    #[test]
+    fn a_separate_shifter_gives_the_gear_and_takes_no_wheel_button() {
+        let s = settings();
+        let mut sh = Shifter::new(GearMode::HPattern);
+        let out = sh.update_with(&input(bit(13), 0.0), Some(bit(9)), &s);
+        assert_eq!(out.command, GearCommand::Hold(2), "the lever's 9, not the wheel's 13");
+        assert_eq!(out.consumed, bit(5) | bit(6) | bit(1) | bit(2));
+        assert_eq!(sh.update_with(&input(bit(9), 0.0), Some(0), &s).command, GearCommand::Hold(0));
     }
 
     #[test]

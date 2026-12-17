@@ -102,6 +102,15 @@ pub(crate) struct DriveOut {
 /// The pad's A: the game's handbrake in a car (GTA VI; RB held in a stopped car is a gesture, not the handbrake).
 pub(crate) const XI_HANDBRAKE: u16 = 0x1000;
 
+/// The pad with the player's handbrake lever on it: pulled, the game's handbrake is pressed with whatever else is.
+pub(crate) fn with_handbrake(pad: PadOut, pulled: bool) -> PadOut {
+    if pulled {
+        PadOut { buttons: pad.buttons | XI_HANDBRAKE, ..pad }
+    } else {
+        pad
+    }
+}
+
 /// A value's changes for the log, at most one line per `every_ms`: a change back within that time is never told
 /// (run 5: the pedal source line flapped many times a second).
 pub(crate) struct Throttled<T> {
@@ -902,6 +911,13 @@ mod tests {
             held = now;
         }
         assert_eq!((flips, held), (1, true));
+    }
+
+    #[test]
+    fn the_handbrake_lever_adds_the_games_handbrake_and_nothing_else() {
+        let pad = PadOut { buttons: XI_B, lt: 3, rt: 4, lx: 5, ..PadOut::default() };
+        assert_eq!(with_handbrake(pad, false), pad);
+        assert_eq!(with_handbrake(pad, true), PadOut { buttons: XI_B | XI_A, ..pad });
     }
 
     #[test]
