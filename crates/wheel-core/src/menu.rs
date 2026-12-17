@@ -1183,6 +1183,8 @@ pub struct Menu {
     search_from: Page,
     bind_selected: usize,
     waiting: Option<Target>,
+    /// An assignment just ended: no input until the directions are let go.
+    settle: bool,
     up: Repeat,
     down: Repeat,
     left: Repeat,
@@ -1275,6 +1277,7 @@ impl Menu {
     /// The assignment under way is over (made, timed out or refused).
     pub fn bound(&mut self) {
         self.waiting = None;
+        self.settle = true;
     }
 
     /// Closes it (the overlay failed); whether it was open.
@@ -1388,6 +1391,13 @@ impl Menu {
         let left = self.left.update(nav.left, now_ms);
         let right = self.right.update(nav.right, now_ms);
         let erase = self.erase.update(nav.erase, now_ms);
+        if self.settle {
+            // A button just assigned may be a direction from now on, and it is still held: nothing until it is let go.
+            if nav.up || nav.down || nav.left || nav.right {
+                return Vec::new();
+            }
+            self.settle = false;
+        }
         if self.waiting.is_some() {
             // Waiting for a control: the menu key, B, Escape or Backspace gives up, nothing else does anything.
             if key || back || erase_press {
@@ -1867,6 +1877,19 @@ mod tests {
         assert_eq!(pad_nav(XI_VIEW), Nav::default());
         assert_eq!(pad_nav(XI_A | XI_DOWN), Nav { accept: true, down: true, ..Nav::default() });
         assert_eq!(pad_nav(XI_A).or(Nav { key: true, ..Nav::default() }), Nav { accept: true, key: true, ..Nav::default() });
+    }
+
+    #[test]
+    fn a_button_that_just_became_left_does_not_clear_its_own_assignment() {
+        let s = &mut Settings::default();
+        let mut m = Menu { open: true, page: Page::Bind, ..Menu::default() };
+        m.waiting = Some(Target::IndicatorLeft);
+        m.bound();
+        let held = Nav { left: true, ..Nav::default() };
+        assert!(m.update(&held, 1000, s).is_empty());
+        assert!(m.update(&held, 3000, s).is_empty());
+        assert!(m.update(&Nav::default(), 3100, s).is_empty());
+        assert!(matches!(m.update(&held, 3200, s).as_slice(), [Event::Clear(_)]));
     }
 
     #[test]

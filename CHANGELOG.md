@@ -5,6 +5,14 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+## v0.8.3 — 2026-12-17
+
+**Français**
+- Clignotants dans « Assigner les commandes » : mettez-les sur les boutons du volant que vous voulez.
+
+**English**
+- Turn signals in "Assign controls": put them on any buttons of your wheel.
+
 ## v0.8.2 — 2026-12-17
 
 **Français**

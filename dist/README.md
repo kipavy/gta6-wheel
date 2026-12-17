@@ -45,6 +45,8 @@ recherche, Échap et Retour arrière sont désactivés.
 
 ### Assigner les commandes
 
+Les deux dernières lignes sont les **clignotants** : le jeu les a sur croix gauche et droite, un bouton du volant assigné là est ajouté à `buttons` (le chapeau du volant fait déjà office de croix).
+
 Dans « Commandes et périphériques », dernière ligne « Assigner les commandes » (**A**) : choisissez une commande, **A**, puis bougez-la (volant vers
 la droite, pédale à fond, frein à main tiré, vitesse engagée, palette pressée). Le périphérique et l'axe ou le bouton
 sont écrits dans `gta6_wheel.ini`. **Gauche** efface l'assignation, **B** revient aux réglages ; pendant l'attente, la
@@ -250,6 +252,8 @@ pedals keep working. Neither do the keyboard keys (except Shift, Ctrl, Alt and F
 from the game (see the log), the search, Esc and Backspace are off.
 
 ### Assigning controls
+
+The last two rows are the **turn signals**: the game has them on D-pad left and right, so a wheel button assigned there is added to `buttons` (the wheel's hat already works as the D-pad).
 
 In "Controls & devices", last row "Assign controls" (**A**): pick a control, press **A**, then move it (wheel to the right, pedal
 fully down, handbrake pulled, gear selected, paddle pressed). The device and the axis or button are written to

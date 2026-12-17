@@ -19,10 +19,13 @@ pub enum Target {
     Gear(usize),
     PaddleUp,
     PaddleDown,
+    /// The turn signals: the game has them on the pad's D-pad, so these are entries of `buttons`.
+    IndicatorLeft,
+    IndicatorRight,
 }
 
 /// The bind page's rows, in order.
-pub const TARGETS: [Target; 14] = [
+pub const TARGETS: [Target; 16] = [
     Target::Steer,
     Target::Gas,
     Target::Brake,
@@ -37,6 +40,8 @@ pub const TARGETS: [Target; 14] = [
     Target::Gear(6),
     Target::PaddleUp,
     Target::PaddleDown,
+    Target::IndicatorLeft,
+    Target::IndicatorRight,
 ];
 
 impl Target {
@@ -56,6 +61,17 @@ impl Target {
             Target::Gear(_) => ("6e", "6th"),
             Target::PaddleUp => ("Palette +", "Upshift paddle"),
             Target::PaddleDown => ("Palette -", "Downshift paddle"),
+            Target::IndicatorLeft => ("Clignotant gauche", "Left indicator"),
+            Target::IndicatorRight => ("Clignotant droit", "Right indicator"),
+        }
+    }
+
+    /// The pad button a wheel button assigned here is sent to the game as.
+    fn pad_button(self) -> Option<(u16, &'static str)> {
+        match self {
+            Target::IndicatorLeft => Some((crate::shaping::DPAD_LEFT, "LEFT")),
+            Target::IndicatorRight => Some((crate::shaping::DPAD_RIGHT, "RIGHT")),
+            _ => None,
         }
     }
 
@@ -78,9 +94,9 @@ impl Target {
                 ("A : assigner, gauche : effacer", "A: assign, left: clear"),
                 ("Point mort, puis engagez cette vitesse...", "Neutral, then select this gear..."),
             ),
-            Target::PaddleUp | Target::PaddleDown => (
+            Target::PaddleUp | Target::PaddleDown | Target::IndicatorLeft | Target::IndicatorRight => (
                 ("A : assigner, gauche : effacer", "A: assign, left: clear"),
-                ("Appuyez sur la palette du volant...", "Press the paddle on the wheel..."),
+                ("Appuyez sur le bouton du volant...", "Press the button on the wheel..."),
             ),
         }
     }
@@ -98,12 +114,12 @@ impl Target {
     }
 
     fn takes_button(self) -> bool {
-        matches!(self, Target::Handbrake | Target::Gear(_) | Target::PaddleUp | Target::PaddleDown)
+        matches!(self, Target::Handbrake | Target::Gear(_) | Target::PaddleUp | Target::PaddleDown | Target::IndicatorLeft | Target::IndicatorRight)
     }
 
     /// Read from the wheel only (no device setting of its own).
     fn wheel_only(self) -> bool {
-        matches!(self, Target::Steer | Target::PaddleUp | Target::PaddleDown)
+        matches!(self, Target::Steer | Target::PaddleUp | Target::PaddleDown | Target::IndicatorLeft | Target::IndicatorRight)
     }
 }
 
@@ -252,6 +268,22 @@ pub fn device_text(found: &Found, sources: &[Source]) -> String {
     }
 }
 
+/// The `buttons` value without what sends `bit`, and with `add` (that wheel button, to that name) if given.
+fn buttons_text(s: &Settings, bit: u16, add: Option<(u8, &str)>) -> String {
+    const NAMES: [(u16, &str); 14] = [
+        (0x1000, "A"), (0x2000, "B"), (0x4000, "X"), (0x8000, "Y"), (0x0100, "LB"), (0x0200, "RB"), (0x0040, "L3"),
+        (0x0080, "R3"), (0x0001, "UP"), (0x0002, "DOWN"), (0x0004, "LEFT"), (0x0008, "RIGHT"), (0x0010, "MENU"), (0x0020, "VIEW"),
+    ];
+    let mut out: Vec<String> = s
+        .buttons
+        .iter()
+        .filter(|&&(n, b)| b != bit && add.is_none_or(|(new, _)| new != n))
+        .filter_map(|&(n, b)| NAMES.iter().find(|x| x.0 == b).map(|x| format!("{n}={}", x.1)))
+        .collect();
+    out.extend(add.map(|(n, name)| format!("{n}={name}")));
+    out.join(",")
+}
+
 fn join(list: &[u8; 7]) -> String {
     list.iter().map(u8::to_string).collect::<Vec<_>>().join(",")
 }
@@ -279,6 +311,10 @@ pub fn assign(target: Target, found: &Found, device: &str, s: &Settings) -> Vec<
         }
         (Target::PaddleUp, Control::Button(n)) => vec![("paddle_up", n.to_string())],
         (Target::PaddleDown, Control::Button(n)) => vec![("paddle_down", n.to_string())],
+        (Target::IndicatorLeft | Target::IndicatorRight, Control::Button(n)) => match target.pad_button() {
+            Some((bit, name)) => vec![("buttons", buttons_text(s, bit, Some((n, name))))],
+            None => Vec::new(),
+        },
         _ => Vec::new(),
     }
 }
@@ -301,7 +337,14 @@ pub fn clear(target: Target, s: &Settings) -> Vec<(&'static str, String)> {
         }
         Target::PaddleUp => vec![("paddle_up", zero())],
         Target::PaddleDown => vec![("paddle_down", zero())],
+        Target::IndicatorLeft | Target::IndicatorRight => {
+            t_clear(target, s)
+        }
     }
+}
+
+fn t_clear(target: Target, s: &Settings) -> Vec<(&'static str, String)> {
+    target.pad_button().map(|(bit, _)| vec![("buttons", buttons_text(s, bit, None))]).unwrap_or_default()
 }
 
 fn value_text(t: Target, s: &Settings, lang: Lang) -> String {
@@ -317,6 +360,10 @@ fn value_text(t: Target, s: &Settings, lang: Lang) -> String {
         Target::Gear(i) => (s.shifter.get(i).and_then(|&n| button(n)), s.shifter_device.as_str()),
         Target::PaddleUp => (button(s.paddle_up), ""),
         Target::PaddleDown => (button(s.paddle_down), ""),
+        Target::IndicatorLeft | Target::IndicatorRight => {
+            let bit = t.pad_button().map_or(0, |x| x.0);
+            (s.buttons.iter().find(|x| x.1 == bit).and_then(|x| button(x.0)), "")
+        }
     };
     match control {
         None => "-".to_owned(),
@@ -442,6 +489,21 @@ mod tests {
         p[1].raw.buttons = 1;
         assert_eq!(run(Target::PaddleDown, &rest(0), &p), None);
         assert_eq!(run(Target::Handbrake, &rest(0), &p).unwrap().control, Control::Button(1));
+    }
+
+    #[test]
+    fn an_indicator_is_an_entry_of_buttons_and_leaves_the_others_alone() {
+        let mut s = Settings::default();
+        s.set("buttons", "1=A,7=LEFT,9=B").unwrap();
+        let found = |n| Found { dev: rest(0)[0].dev.clone(), wheel: true, control: Control::Button(n) };
+        let e = assign(Target::IndicatorLeft, &found(5), "", &s);
+        assert_eq!(e, vec![("buttons", "1=A,9=B,5=LEFT".to_owned())]);
+        s.set("buttons", &e[0].1).unwrap();
+        let e = assign(Target::IndicatorRight, &found(9), "", &s);
+        assert_eq!(e, vec![("buttons", "1=A,5=LEFT,9=RIGHT".to_owned())], "a button does one thing");
+        s.set("buttons", &e[0].1).unwrap();
+        assert_eq!(value_text(Target::IndicatorRight, &s, Lang::En), "button 9");
+        assert_eq!(clear(Target::IndicatorLeft, &s), vec![("buttons", "1=A,9=RIGHT".to_owned())]);
     }
 
     #[test]
