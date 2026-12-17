@@ -5,6 +5,16 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+## v0.8.4 — 2026-12-17
+
+- **Roue libre** : au point mort ou embrayage enfoncé, la voiture roule librement, en pente aussi (avant, le jeu la freinait tout seul). Réglage `freewheel`.
+- **Ralenti en 1re** : embrayage relâché doucement en 1re ou en marche arrière, la voiture avance seule ; lâché d’un coup, ça cale. Réglage `creep`.
+
+---
+
+- **Freewheel**: in neutral or with the clutch pressed, the car rolls freely, down a slope too (the game used to brake it on its own). Setting `freewheel`.
+- **Idle creep**: let the clutch out slowly in 1st or reverse and the car creeps on its own; let it out at once and it stalls. Setting `creep`.
+
 ## v0.8.3 — 2026-12-17
 
 **Français**
