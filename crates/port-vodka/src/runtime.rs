@@ -416,7 +416,9 @@ pub fn run(dir: &Path) {
     // The road feel (`road_feel` > 0): the suspension's filters and each wheel's surface, fed every tick.
     let mut road_feel = wheel_core::road::RoadFeel::default();
     let mut next_tick = Instant::now();
-    let mut probe_at = Instant::now();
+    let mut boat_feel = wheel_core::boat::BoatFeel::default();
+    let mut boat_at = Instant::now();
+    let mut boat_told = None;
     // The clutch stall (`stall = 1`, H-pattern), and when it last ticked.
     let mut stall = wheel_core::stall::Stall::default();
     let mut stall_at = Instant::now();
@@ -891,16 +893,28 @@ pub fn run(dir: &Path) {
             note_sony_pad();
         }
 
-        // PROBE (temporary): the boat's motion, for calibrating the force feedback.
-        if in_boat && user.research && probe_at.elapsed() >= Duration::from_millis(25) {
-            probe_at = Instant::now();
-            if let Some([r, f, u, p]) = game::boat_frame() {
-                log::line(format!(
-                    "boat: x={:.2} y={:.2} z={:.3} fz={:+.3} rz={:+.3} uz={:.3} kmh={:.1} gas={:.2}",
-                    p[0], p[1], p[2], f[2], r[2], u[2],
-                    motion.map_or(f32::NAN, |m| m.0),
-                    user_input.map_or(0.0, |i| i.gas)
-                ));
+        // The boat's force feedback, from its motion (the fake wheel only logs it).
+        let boat_dt = boat_at.elapsed().as_secs_f32();
+        boat_at = Instant::now();
+        let boat_out = if in_boat {
+            boat_feel.tick(game::boat_frame(), motion.map_or(0.0, |m| m.0), boat_dt)
+        } else {
+            boat_feel.reset();
+            None
+        };
+        if user.fake_wheel {
+            let key = boat_out.map(|b| (b.aground, b.airborne));
+            if key != boat_told {
+                boat_told = key;
+                if let Some(b) = boat_out {
+                    log::line(format!(
+                        "boat: fake wheel (not applied): {:.0} km/h aground={} airborne={} vib={:?}",
+                        motion.map_or(0.0, |m| m.0),
+                        u8::from(b.aground),
+                        u8::from(b.airborne),
+                        b.vib
+                    ));
+                }
             }
         }
         // Directional impacts: the speed thread polls the matrix finely while driving, felt with a real wheel and
@@ -1016,6 +1030,13 @@ pub fn run(dir: &Path) {
             // Driving with no gearbox state (electric car, gearbox not acquired yet): the spring and damper as at
             // a standstill, so the wheel is not dead.
             let mut car_ffb = if in_car { Some(car.unwrap_or_default()) } else { None };
+            if in_boat {
+                car_ffb = Some(wheel_core::types::CarState {
+                    speed_fraction: boat_out.map_or(0.0, |b| b.speed_fraction),
+                    jolt: jolt_now,
+                    ..Default::default()
+                });
+            }
             if let Some(c) = car_ffb.as_mut() {
                 if c.refused {
                     refused_until = Some(now + REFUSED_SHAKE);
@@ -1052,7 +1073,7 @@ pub fn run(dir: &Path) {
             if !matches!(mode, drive::FollowMode::Servo { .. }) {
                 follow.clear_windows();
             }
-            let effects = match (riding, mode) {
+            let mut effects = match (riding, mode) {
                 (true, _) => ffb::compute_riding(jolt_now, &s),
                 (false, drive::FollowMode::Servo { target, pos }) => {
                     let out = follow.tick(target, pos, now_ms, &s);
@@ -1082,6 +1103,9 @@ pub fn run(dir: &Path) {
                 (false, drive::FollowMode::Hold) => ffb::compute_follow(car_ffb.as_ref(), rumble, 0, &s),
                 (false, drive::FollowMode::Normal) => ffb::compute(car_ffb.as_ref(), rumble, &s),
             };
+            if let Some(b) = boat_out {
+                effects = wheel_core::boat::apply(effects, &b, &s);
+            }
             wheel.apply(&effects);
         }
 

@@ -114,7 +114,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 22] = [
+pub const ITEMS: [Item; 23] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -213,6 +213,16 @@ pub const ITEMS: [Item; 22] = [
         hint: (
             "Volant plus léger sur route mouillée, ça tire et ça vibre dans les flaques et l'eau",
             "A lighter wheel on a wet road, a tug and a shake through puddles and water",
+        ),
+    },
+    Item {
+        key: "boat_feel",
+        group: Group::Tyres,
+        kind: PCT,
+        label: ("Ressenti en bateau", "Boat feel"),
+        hint: (
+            "Vagues dans la barre, claque à la retombée, grondement quand la coque racle",
+            "Waves in the helm, a slam when the hull lands, a rumble when it scrapes",
         ),
     },
     Item {
@@ -316,6 +326,7 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "damage_feel" => Num(s.damage_feel as f32),
         "road_feel" => Num(s.road_feel),
         "weather_feel" => Num(s.weather_feel as f32),
+        "boat_feel" => Num(s.boat_feel as f32),
         "steer_direct" => Bool(s.steer_direct),
         "steer_ratio" => Num(s.steer_ratio),
         "wheel_range_deg" => Num(s.wheel_range_deg),
@@ -913,6 +924,7 @@ mod tests {
                 "damage_feel",
                 "road_feel",
                 "weather_feel",
+                "boat_feel",
                 "steer_direct",
                 "steer_ratio",
                 "wheel_range_deg",
@@ -1048,7 +1060,7 @@ mod tests {
         assert_eq!(Group::Tyres.title(Lang::Fr), "Pneus et route");
         assert_eq!(Group::Tyres.title(Lang::En), "Tyres & road");
         let keys: Vec<&str> = ITEMS.iter().filter(|i| i.group == Group::Tyres).map(|i| i.key).collect();
-        assert_eq!(keys, ["tyre_feel", "surface_feel", "damage_feel", "road_feel", "weather_feel"]);
+        assert_eq!(keys, ["tyre_feel", "surface_feel", "damage_feel", "road_feel", "weather_feel", "boat_feel"]);
         // road_feel: 0..2 by 0.1, shown as a plain number (1 = 100%), in French with a comma.
         let it = ITEMS[idx("road_feel")];
         assert_eq!(it.label, ("Ressenti de la route", "Road feel"));
