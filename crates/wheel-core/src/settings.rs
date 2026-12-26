@@ -37,11 +37,15 @@ pub enum InputPath {
 /// The menu's language (`language`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
-    /// The Windows display language: French if it is French, else English.
+    /// The Windows display language: French or Russian if it is one of them, else English.
     Auto,
     Fr,
     En,
+    Ru,
 }
+
+/// `indicator_neutral = release`: a stalk with no button at its centre, only the side's button let go.
+pub const INDICATOR_RELEASE: u8 = 255;
 
 /// Value ranges shared by the parser and the in-game menu (one definition each).
 pub const WHEEL_RANGE_DEG: (f32, f32) = (90.0, 2520.0);
@@ -91,6 +95,13 @@ pub struct Settings {
     pub handbrake_threshold: f32,
     /// The handbrake's button on `handbrake_device` (0 = none).
     pub handbrake_button: u8,
+    /// The turn signals' stalk on a device of its own (empty = the wheel, whose left and right are in `buttons`), its
+    /// left and right buttons there (0 = none), and the button of its centre position: with one, the stalk stays in
+    /// place and moving it taps the game's signal on and off ([`crate::indicators`]). 0 = none: held as pressed.
+    pub indicator_device: String,
+    pub indicator_left: u8,
+    pub indicator_right: u8,
+    pub indicator_neutral: u8,
     pub pedal_deadzone: f32,
     pub clutch_threshold: f32,
     /// Buttons for R,1..6; 0 = none.
@@ -108,6 +119,9 @@ pub struct Settings {
     pub creep: bool,
     /// Picking up a gamepad pauses the wheel; touching the wheel takes over again.
     pub pad_takeover: bool,
+    /// The real pads' left stick and triggers are muted while the wheel drives; 0 = they reach the game too (pedals
+    /// merged into a virtual pad by another program), and no pad ever pauses the wheel.
+    pub pad_mute: bool,
     /// Driving assists (cruise, limiter and launch on but inert until a button is bound; the rest off), and the wheel buttons of those that need one (0 = none).
     pub cruise_control: bool,
     pub cruise_button: u8,
@@ -253,6 +267,10 @@ fn builtin() -> Settings {
         axis_handbrake: am(Axis::None),
         handbrake_threshold: 0.5,
         handbrake_button: 0,
+        indicator_device: String::new(),
+        indicator_left: 0,
+        indicator_right: 0,
+        indicator_neutral: 0,
         pedal_deadzone: 0.03,
         clutch_threshold: 0.6,
         shifter: [0; 7],
@@ -265,6 +283,7 @@ fn builtin() -> Settings {
         freewheel: true,
         creep: true,
         pad_takeover: true,
+        pad_mute: true,
         cruise_control: true,
         cruise_button: 0,
         speed_limiter: true,
@@ -467,8 +486,16 @@ fn parse_language(v: &str) -> Result<Language, String> {
         "auto" => Ok(Language::Auto),
         "fr" => Ok(Language::Fr),
         "en" => Ok(Language::En),
-        _ => Err("expected auto, fr or en".into()),
+        "ru" => Ok(Language::Ru),
+        _ => Err("expected auto, fr, en or ru".into()),
     }
+}
+
+fn parse_neutral(v: &str) -> Result<u8, String> {
+    if v.eq_ignore_ascii_case("release") {
+        return Ok(INDICATOR_RELEASE);
+    }
+    parse_u8(v).map_err(|_| "expected a button number, 0 or release".to_string())
 }
 
 fn parse_input_path(v: &str) -> Result<InputPath, String> {
@@ -510,6 +537,10 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "handbrake" => s.axis_handbrake = parse_axis(v)?,
         "handbrake_threshold" => s.handbrake_threshold = parse_f32(v, 0.1, 0.95)?,
         "handbrake_button" => s.handbrake_button = parse_u8(v)?,
+        "indicator_device" => s.indicator_device = v.to_string(),
+        "indicator_left" => s.indicator_left = parse_u8(v)?,
+        "indicator_right" => s.indicator_right = parse_u8(v)?,
+        "indicator_neutral" => s.indicator_neutral = parse_neutral(v)?,
         "pedal_deadzone" => s.pedal_deadzone = parse_f32(v, 0.0, 0.3)?,
         "clutch_threshold" => s.clutch_threshold = parse_f32(v, 0.1, 0.95)?,
         "shifter" => s.shifter = parse_shifter(v)?,
@@ -536,6 +567,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "gear_grind" => s.gear_grind = parse_bool(v)?,
         "buttons" => s.buttons = parse_buttons(v)?,
         "pad_takeover" => s.pad_takeover = parse_bool(v)?,
+        "pad_mute" => s.pad_mute = parse_bool(v)?,
         "ffb" => s.ffb = parse_bool(v)?,
         "spring" => s.spring = parse_pct(v)?,
         "spring_speed" => s.spring_speed = parse_pct(v)?,
@@ -691,6 +723,15 @@ handbrake_device =
 handbrake = None
 handbrake_threshold = 0.5
 handbrake_button = 0
+# A turn-signal stalk on its own USB port: its device (as above) and its left and right buttons there (0 = none).
+# Empty device = the wheel, whose signals are the LEFT and RIGHT of buttons= below.
+# indicator_neutral: for a stalk that stays in place, the button of its centre position, or release if it has none (the
+# side's button is just let go). Moving the stalk then taps the game's signal on, and off again at the centre.
+# 0 = a stalk that springs back: each push is a press.
+indicator_device =
+indicator_left = 0
+indicator_right = 0
+indicator_neutral = 0
 
 [gearbox]
 # Wheel buttons for R,1,2,3,4,5,6 (0 = none)
@@ -757,6 +798,10 @@ input_path = auto
 # you turn the wheel, press a pedal or a wheel button. 0 = the wheel keeps the car. A PlayStation pad read by VODKA
 # itself is not seen by the mod and never pauses the wheel.
 pad_takeover = 1
+# 1 = your pads' left stick and triggers are muted while the wheel drives. 0 = they reach the game too, and no pad ever
+# pauses the wheel (pad_takeover is ignored): for pedals merged into a virtual pad by another program. Assigning the
+# pedals in the mod (pedals_device) is better when it works: the gearbox, the clutch and the stall need to see them.
+pad_mute = 1
 
 [ffb]
 ffb = 1
@@ -877,7 +922,8 @@ research = 0
 # Escape: the game gets it too). Each change is written to this file and applied like any edit.
 menu_key = Home
 menu_combo =
-# The menu's language: auto (the Windows display language: French if it is French, else English) | fr | en
+# The menu's language: auto (the Windows display language: French or Russian if it is one of them,
+# else English) | fr | en | ru
 language = auto
 ";
 }
@@ -1107,6 +1153,18 @@ mod tests {
         let (s, w) = Settings::parse("handbrake = W\nhandbrake_threshold = 0\nhandbrake_button = x");
         assert_eq!(w.len(), 3, "{w:?}");
         assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn the_stalk_and_pad_mute_parse() {
+        let d = Settings::default();
+        assert!(d.pad_mute && d.indicator_device.is_empty());
+        assert_eq!((d.indicator_left, d.indicator_right, d.indicator_neutral), (0, 0, 0));
+        let (s, w) = Settings::parse("pad_mute = 0\nindicator_device = Stalk\nindicator_left = 3\nindicator_right = 4\nindicator_neutral = 5");
+        assert!(w.is_empty() && !s.pad_mute, "{w:?}");
+        assert_eq!((s.indicator_device.as_str(), s.indicator_left, s.indicator_right, s.indicator_neutral), ("Stalk", 3, 4, 5));
+        assert_eq!(Settings::parse("indicator_neutral = Release").0.indicator_neutral, INDICATOR_RELEASE);
+        assert_eq!(Settings::parse("indicator_neutral = centre").1.len(), 1);
     }
 
     #[test]
@@ -1503,6 +1561,7 @@ mod tests {
         assert!(w.is_empty(), "{w:?}");
         assert_eq!((s.menu_key, s.menu_combo.clone(), s.language), (0x23, vec![3, 4], Language::Fr));
         assert_eq!(Settings::parse("language = en").0.language, Language::En);
+        assert_eq!(Settings::parse("language = RU").0.language, Language::Ru);
         assert_eq!(Settings::parse("menu_combo = 7").0.menu_combo, vec![7]);
         assert_eq!(Settings::parse("menu_combo =").0.menu_combo, Vec::<u8>::new());
         for (name, vk) in [("F1", 0x70), ("f12", 0x7B), ("Insert", 0x2D), ("pause", 0x13)] {

@@ -356,6 +356,8 @@ pub fn run(dir: &Path) {
     let mut wheel = Wheel::new();
     // Pedals, shifter and handbrake on devices of their own (nothing without the device settings).
     let mut aux = Aux::new();
+    // The turn-signal stalk (nothing without the indicator settings).
+    let mut stalk = wheel_core::indicators::Stalk::default();
     // Every controller, read only while the menu waits for a control to assign.
     let mut scanner = Scanner::new();
     let mut handbrake_pulled = false;
@@ -602,7 +604,8 @@ pub fn run(dir: &Path) {
             had_input = raw.is_some();
             log::line(if had_input { "wheel input: on" } else { "wheel input: off (no wheel or not focused)" });
         }
-        let takeover_on = user.pad_takeover && !user.fake_wheel && !pilot.active();
+        // With pad_mute = 0 a pad is part of the wheel's set-up (pedals merged into it): using it is not picking it up.
+        let takeover_on = user.pad_takeover && user.pad_mute && !user.fake_wheel && !pilot.active();
         let helm = matches!(seated, drive::SeatState::Driving | drive::SeatState::Boat);
         let pads = if takeover_on && helm {
             let mut p = takeover::PadDrive::default();
@@ -707,6 +710,7 @@ pub fn run(dir: &Path) {
         }
         let user_input = raw.filter(|_| !paused).map(|r| {
             let mut i = devices::input(&r, &extra, &s);
+            i.buttons &= !wheel_core::indicators::owned(&s);
             mask.input(&mut i);
             if binding {
                 // The control being assigned drives nothing.
@@ -1109,6 +1113,18 @@ pub fn run(dir: &Path) {
         let pad = PadOut { buttons: mask.pad_buttons(pad.buttons), ..pad };
         // The player's own handbrake lever, after the menu's mask (its A is not a menu press).
         let pad = drive::with_handbrake(pad, handbrake_pulled && in_car && user_input.is_some() && !pilot.active());
+        // The turn-signal stalk. While the menu is open its moves wait (the D-pad is hidden from the game then).
+        // Same while the wheel is paused; out of the car the stalk starts over.
+        let signals = if !in_car || user.fake_wheel || pilot.active() {
+            stalk = wheel_core::indicators::Stalk::default();
+            0
+        } else if user_input.is_none() || menu.is_open() {
+            0
+        } else {
+            let held = wheel_core::indicators::buttons(raw.as_ref(), &extra, &s);
+            stalk.tick(held, &s, started.elapsed().as_millis() as u64)
+        };
+        let pad = PadOut { buttons: pad.buttons | signals, ..pad };
         if hooked {
             xinput_hook::set_menu_mask(mask.pad);
         }
@@ -1127,12 +1143,15 @@ pub fn run(dir: &Path) {
             // pushed furthest) are muted only then, and only once VODKA has our pad open. Otherwise untouched.
             let presented = at_helm && user_input.is_some();
             sdl_hook::set_virtual(presented.then_some(pad));
-            sdl_hook::set_mask(presented, presented && user.fake_wheel, presented && !user.fake_wheel);
+            let mute = presented && (user.pad_mute || user.fake_wheel);
+            sdl_hook::set_mask(mute, presented && user.fake_wheel, mute && !user.fake_wheel);
             if presented != was_presented {
                 was_presented = presented;
                 presented_since = presented.then(Instant::now);
                 if sdl_live {
-                    log::line(if presented {
+                    log::line(if presented && !mute {
+                        "sdl: wheel presented as an SDL gamepad; real pads not muted (pad_mute = 0)"
+                    } else if presented {
                         "sdl: wheel presented as an SDL gamepad; real pads muted once VODKA opens it"
                     } else {
                         "sdl: wheel's SDL gamepad removed; real pads untouched"

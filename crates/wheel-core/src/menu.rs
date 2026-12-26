@@ -5,6 +5,7 @@
 
 use crate::preset::{self, FeelPreset};
 use crate::bind::{Target, TARGETS};
+use crate::ru;
 use crate::settings::{self, Language, Settings};
 use crate::shaping::dpad;
 use crate::types::{GearMode, WheelInput};
@@ -35,23 +36,28 @@ pub const NAV_BUTTONS: u16 = XI_UP | XI_DOWN | XI_LEFT | XI_RIGHT | XI_A | XI_B 
 pub enum Lang {
     Fr,
     En,
+    Ru,
 }
 
 /// `language`; `auto` follows the Windows UI language id (`GetUserDefaultUILanguage`): French (primary language
-/// 0x0C, any country) gives fr, anything else en.
+/// 0x0C, any country) gives fr, Russian (0x19) ru, anything else en.
 pub fn resolve_language(setting: Language, ui_langid: u16) -> Lang {
     match setting {
         Language::Fr => Lang::Fr,
         Language::En => Lang::En,
+        Language::Ru => Lang::Ru,
         Language::Auto if ui_langid & 0x3ff == 0x0c => Lang::Fr,
+        Language::Auto if ui_langid & 0x3ff == 0x19 => Lang::Ru,
         Language::Auto => Lang::En,
     }
 }
 
-fn tr(lang: Lang, (fr, en): (&'static str, &'static str)) -> &'static str {
+/// A text in `lang`, given in French and English (the other languages go by the English).
+pub(crate) fn tr(lang: Lang, (fr, en): (&'static str, &'static str)) -> &'static str {
     match lang {
         Lang::Fr => fr,
         Lang::En => en,
+        Lang::Ru => ru::text(en).unwrap_or(en),
     }
 }
 
@@ -679,11 +685,11 @@ pub fn display(kind: Kind, v: Value, lang: Lang) -> String {
         Value::Bool(b) => tr(lang, if b { ("Activé", "On") } else { ("Désactivé", "Off") }).to_owned(),
         Value::Num(x) => {
             let mut t = number(x, decimals(kind));
-            if lang == Lang::Fr {
+            if lang != Lang::En {
                 t = t.replace('.', ",");
             }
             match (kind, lang) {
-                (Kind::Number { unit: Unit::Pct, .. }, Lang::Fr) => format!("{t} %"),
+                (Kind::Number { unit: Unit::Pct, .. }, Lang::Fr | Lang::Ru) => format!("{t} %"),
                 (Kind::Number { unit: Unit::Pct, .. }, Lang::En) => format!("{t}%"),
                 (Kind::Number { unit: Unit::Deg, .. }, _) => format!("{t}°"),
                 _ => t,
@@ -767,6 +773,7 @@ pub fn fold(text: &str) -> String {
             'ý' | 'ÿ' => out.push('y'),
             'œ' => out.push_str("oe"),
             'æ' => out.push_str("ae"),
+            'ё' => out.push('е'),
             '\u{300}'..='\u{36f}' => {}
             c if c.is_alphanumeric() => out.push(c),
             _ => out.push(' '),
@@ -776,7 +783,7 @@ pub fn fold(text: &str) -> String {
 }
 
 /// The indices in [`ITEMS`] of the items matching `query`: every word of it is found in the label or the hint, in
-/// French or in English. Items whose labels hold every word come first. An empty query matches nothing.
+/// any of the menu's languages. Items whose labels hold every word come first. An empty query matches nothing.
 pub fn search(query: &str) -> Vec<usize> {
     let q = fold(query);
     let words: Vec<&str> = q.split_whitespace().collect();
@@ -787,8 +794,9 @@ pub fn search(query: &str) -> Vec<usize> {
     for g in GROUPS {
         for n in group_items(g) {
             let Some(it) = ITEMS.get(n) else { continue };
-            let labels = fold(&format!("{} {}", it.label.0, it.label.1));
-            let all = format!("{labels} {}", fold(&format!("{} {}", it.hint.0, it.hint.1)));
+            let every = |t: (&'static str, &'static str)| fold(&format!("{} {} {}", t.0, t.1, tr(Lang::Ru, t)));
+            let labels = every(it.label);
+            let all = format!("{labels} {}", every(it.hint));
             if words.iter().all(|w| all.contains(w)) {
                 found.push((!words.iter().all(|w| labels.contains(w)), n));
             }
@@ -812,11 +820,13 @@ pub fn visible_rows(n: usize, selected: usize, budget: i32, row_h: i32) -> (usiz
 /// The footer of the page where the controls are assigned.
 pub fn bind_footer(lang: Lang, waiting: bool, menu_key: u8) -> String {
     let key = key_name(menu_key, lang);
-    match (lang, waiting) {
-        (Lang::Fr, false) => "A : assigner · ← : effacer · B : retour".to_owned(),
-        (Lang::En, false) => "A: assign · ←: clear · B: back".to_owned(),
-        (Lang::Fr, true) => format!("{key} ou B sur une manette : annuler"),
-        (Lang::En, true) => format!("{key} or B on a pad: cancel"),
+    if !waiting {
+        return tr(lang, ("A : assigner · ← : effacer · B : retour", "A: assign · ←: clear · B: back")).to_owned();
+    }
+    match lang {
+        Lang::Fr => format!("{key} ou B sur une manette : annuler"),
+        Lang::En => format!("{key} or B on a pad: cancel"),
+        Lang::Ru => format!("{key} или B на геймпаде: отмена"),
     }
 }
 
@@ -840,6 +850,7 @@ pub fn root_footer(lang: Lang, menu_key: u8) -> String {
     match lang {
         Lang::Fr => format!("↑↓ choisir · Entrée/A ouvrir · {key} : fermer"),
         Lang::En => format!("↑↓ select · Enter/A open · {key}: close"),
+        Lang::Ru => format!("↑↓ выбор · Enter/A открыть · {key}: закрыть"),
     }
 }
 
@@ -1835,10 +1846,46 @@ mod tests {
         assert_eq!(resolve_language(Language::Auto, 0x040c), Lang::Fr, "fr-FR");
         assert_eq!(resolve_language(Language::Auto, 0x0c0c), Lang::Fr, "fr-CA");
         assert_eq!(resolve_language(Language::Auto, 0x080c), Lang::Fr, "fr-BE");
+        assert_eq!(resolve_language(Language::Auto, 0x0419), Lang::Ru, "ru-RU");
+        assert_eq!(resolve_language(Language::Ru, 0x0409), Lang::Ru);
         assert_eq!(resolve_language(Language::Auto, 0x0409), Lang::En);
         assert_eq!(resolve_language(Language::Auto, 0x0407), Lang::En, "de: English");
         assert_eq!(resolve_language(Language::En, 0x040c), Lang::En);
         assert_eq!(resolve_language(Language::Fr, 0x0409), Lang::Fr);
+    }
+
+    #[test]
+    fn every_text_of_the_menu_is_in_russian() {
+        let mut texts = vec![RESTART_HINT.1, title(Lang::En), "button", "released"];
+        texts.extend(GROUPS.iter().flat_map(|g| [g.title(Lang::En), g.hint(Lang::En)]));
+        texts.extend(ITEMS.iter().flat_map(|i| [i.label.1, i.hint.1]));
+        texts.extend(preset::ALL.iter().map(|p| p.label().1));
+        texts.extend(TARGETS.iter().flat_map(|t| [t.label().1, t.hints().0 .1, t.hints().1 .1]));
+        for t in texts {
+            assert!(ru::text(t).is_some(), "no Russian for {t:?} (ru.rs)");
+        }
+        // What the pages add around them: nothing is left in English.
+        let s = Settings::default();
+        let pages = [Page::Root, Page::Search, Page::Bind, Page::Category(Group::Controls), Page::Category(Group::Gearbox)];
+        for page in pages {
+            for query in ["", "zzzz"] {
+                for waiting in [None, Some(Target::Gas)] {
+                    let m = Menu { open: true, page, query: query.into(), waiting, ..Menu::default() };
+                    let all = |lang| {
+                        let mut v: Vec<String> = m.rows(&s, lang, true).iter().flat_map(|r| [r.label.to_owned(), r.hint.to_owned()]).collect();
+                        v.extend([m.heading(lang), m.footer(lang, s.menu_key)]);
+                        v
+                    };
+                    for (en, ru) in all(Lang::En).iter().zip(all(Lang::Ru)) {
+                        assert!(en.is_empty() || *en != ru, "{page:?}: {en:?} is not translated");
+                    }
+                }
+            }
+        }
+        assert_eq!(display(PCT, Value::Num(35.0), Lang::Ru), "35 %");
+        assert_eq!(display(PCT, Value::Bool(true), Lang::Ru), "Вкл.");
+        assert_eq!(search("ПРУЖИНУ")[0], idx("tyre_feel"), "the search takes Russian too");
+        assert_eq!(search("ПОЛОЖЕНИЕ схватывания")[0], idx("clutch_bite_point"));
     }
 
     #[test]

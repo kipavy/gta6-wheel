@@ -7,7 +7,7 @@ pub const DPAD_DOWN: u16 = 0x2;
 pub const DPAD_LEFT: u16 = 0x4;
 pub const DPAD_RIGHT: u16 = 0x8;
 
-fn axis_index(a: Axis) -> Option<usize> {
+pub(crate) fn axis_index(a: Axis) -> Option<usize> {
     match a {
         Axis::X => Some(0),
         Axis::Y => Some(1),

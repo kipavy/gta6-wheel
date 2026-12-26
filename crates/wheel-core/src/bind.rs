@@ -3,8 +3,9 @@
 
 use crate::devices::pick_aux;
 use crate::dinput::Dev;
-use crate::menu::{Lang, Row, Tone};
-use crate::settings::{Axis, AxisMap, Settings};
+use crate::indicators;
+use crate::menu::{tr, Lang, Row, Tone};
+use crate::settings::{Axis, AxisMap, Settings, INDICATOR_RELEASE};
 use crate::types::RawWheel;
 
 /// What can be assigned.
@@ -19,13 +20,16 @@ pub enum Target {
     Gear(usize),
     PaddleUp,
     PaddleDown,
-    /// The turn signals: the game has them on the pad's D-pad, so these are entries of `buttons`.
+    /// The turn signals: the game has them on the pad's D-pad, so on the wheel these are entries of `buttons`; on
+    /// another device they are `indicator_left` and `indicator_right`.
     IndicatorLeft,
     IndicatorRight,
+    /// The centre of a stalk that stays in place (`indicator_neutral`).
+    IndicatorNeutral,
 }
 
 /// The bind page's rows, in order.
-pub const TARGETS: [Target; 16] = [
+pub const TARGETS: [Target; 17] = [
     Target::Steer,
     Target::Gas,
     Target::Brake,
@@ -42,10 +46,11 @@ pub const TARGETS: [Target; 16] = [
     Target::PaddleDown,
     Target::IndicatorLeft,
     Target::IndicatorRight,
+    Target::IndicatorNeutral,
 ];
 
 impl Target {
-    fn label(self) -> (&'static str, &'static str) {
+    pub(crate) fn label(self) -> (&'static str, &'static str) {
         match self {
             Target::Steer => ("Direction", "Steering"),
             Target::Gas => ("Accélérateur", "Throttle"),
@@ -63,6 +68,7 @@ impl Target {
             Target::PaddleDown => ("Palette -", "Downshift paddle"),
             Target::IndicatorLeft => ("Clignotant gauche", "Left indicator"),
             Target::IndicatorRight => ("Clignotant droit", "Right indicator"),
+            Target::IndicatorNeutral => ("Clignotant : centre", "Indicator centre"),
         }
     }
 
@@ -76,7 +82,7 @@ impl Target {
     }
 
     /// The hint while selected, and while waiting for the control.
-    fn hints(self) -> ((&'static str, &'static str), (&'static str, &'static str)) {
+    pub(crate) fn hints(self) -> ((&'static str, &'static str), (&'static str, &'static str)) {
         match self {
             Target::Steer => (
                 ("A : assigner l'axe de direction du volant", "A: assign the wheel's steering axis"),
@@ -94,9 +100,17 @@ impl Target {
                 ("A : assigner, gauche : effacer", "A: assign, left: clear"),
                 ("Point mort, puis engagez cette vitesse...", "Neutral, then select this gear..."),
             ),
-            Target::PaddleUp | Target::PaddleDown | Target::IndicatorLeft | Target::IndicatorRight => (
+            Target::PaddleUp | Target::PaddleDown => (
                 ("A : assigner, gauche : effacer", "A: assign, left: clear"),
                 ("Appuyez sur le bouton du volant...", "Press the button on the wheel..."),
+            ),
+            Target::IndicatorLeft | Target::IndicatorRight => (
+                ("A : assigner, gauche : effacer", "A: assign, left: clear"),
+                ("Appuyez sur le bouton ou poussez le comodo...", "Press the button or push the stalk..."),
+            ),
+            Target::IndicatorNeutral => (
+                ("Seulement pour un comodo qui reste en place, après gauche et droite", "Only for a stalk that stays in place, after left and right"),
+                ("Poussez le comodo d'un côté, puis ramenez-le au centre...", "Push the stalk to one side, then back to the centre..."),
             ),
         }
     }
@@ -114,12 +128,12 @@ impl Target {
     }
 
     fn takes_button(self) -> bool {
-        matches!(self, Target::Handbrake | Target::Gear(_) | Target::PaddleUp | Target::PaddleDown | Target::IndicatorLeft | Target::IndicatorRight)
+        self.axis_travel().is_none() || self == Target::Handbrake
     }
 
     /// Read from the wheel only (no device setting of its own).
     fn wheel_only(self) -> bool {
-        matches!(self, Target::Steer | Target::PaddleUp | Target::PaddleDown | Target::IndicatorLeft | Target::IndicatorRight)
+        matches!(self, Target::Steer | Target::PaddleUp | Target::PaddleDown)
     }
 }
 
@@ -154,6 +168,9 @@ pub const AXIS_HOLD_MS: u64 = 150;
 /// An assignment nobody completes is given up after this long.
 pub const TIMEOUT_MS: u64 = 20_000;
 
+/// How long after the stalk left its side a button may still say it is at the centre; past it, the stalk has none.
+const CENTRE_MS: u64 = 300;
+
 const AXES: [Axis; 8] = [Axis::X, Axis::Y, Axis::Z, Axis::Rx, Axis::Ry, Axis::Rz, Axis::Slider0, Axis::Slider1];
 
 fn axis_name(a: Axis) -> &'static str {
@@ -183,11 +200,14 @@ pub struct Capture {
     base: Vec<Source>,
     /// The axis past its travel: device, axis index, since when.
     candidate: Option<(Dev, usize, u64)>,
+    /// [`Target::IndicatorNeutral`]: the stalk was pushed to a side, and since when it is back from it.
+    tilted: bool,
+    back: Option<u64>,
 }
 
 impl Capture {
     pub fn new(target: Target, now_ms: u64) -> Capture {
-        Capture { target, started_ms: now_ms, base: Vec::new(), candidate: None }
+        Capture { target, started_ms: now_ms, base: Vec::new(), candidate: None, tilted: false, back: None }
     }
 
     pub fn timed_out(&self, now_ms: u64) -> bool {
@@ -202,17 +222,32 @@ impl Capture {
         let t = self.target;
         let mut best: Option<(i64, &Source, usize, bool)> = None;
         let mut new = Vec::new();
-        for src in sources.iter().filter(|x| x.wheel || !t.wheel_only()) {
+        let neutral = t == Target::IndicatorNeutral;
+        // The centre is told apart from the sides: those have to be known.
+        let (left, right) = indicators::sides(&Settings { indicator_neutral: INDICATOR_RELEASE, ..s.clone() });
+        let sides = left | right;
+        if neutral && sides == 0 {
+            return None;
+        }
+        for src in sources.iter().filter(|x| if neutral { is_stalk(x, s) } else { x.wheel || !t.wheel_only() }) {
             let Some(b) = self.base.iter_mut().find(|b| b.dev == src.dev) else {
                 new.push(src.clone());
                 continue;
             };
             if t.takes_button() {
-                let rose = src.raw.buttons & !b.raw.buttons;
+                let rose = src.raw.buttons & !b.raw.buttons & if neutral { !sides } else { u128::MAX };
                 if rose != 0 {
                     if let Ok(n) = u8::try_from(rose.trailing_zeros() + 1) {
                         return Some(Found { dev: src.dev.clone(), wheel: src.wheel, control: Control::Button(n) });
                     }
+                }
+            }
+            if neutral {
+                if src.raw.buttons & sides != 0 {
+                    (self.tilted, self.back) = (true, None);
+                } else if self.tilted && now_ms.saturating_sub(*self.back.get_or_insert(now_ms)) >= CENTRE_MS {
+                    let control = Control::Button(INDICATOR_RELEASE);
+                    return Some(Found { dev: src.dev.clone(), wheel: src.wheel, control });
                 }
             }
             // A button held at the start and let go counts when pressed again.
@@ -246,6 +281,15 @@ impl Capture {
         }
         let axis = AXES.get(i).copied()?;
         Some(Found { dev: src.dev.clone(), wheel: src.wheel, control: Control::Axis(AxisMap { axis, invert: down }) })
+    }
+}
+
+/// Whether the stalk is on this device.
+fn is_stalk(src: &Source, s: &Settings) -> bool {
+    if s.indicator_device.trim().is_empty() {
+        src.wheel
+    } else {
+        pick_aux(std::slice::from_ref(&src.dev), &s.indicator_device, None).is_some()
     }
 }
 
@@ -311,10 +355,26 @@ pub fn assign(target: Target, found: &Found, device: &str, s: &Settings) -> Vec<
         }
         (Target::PaddleUp, Control::Button(n)) => vec![("paddle_up", n.to_string())],
         (Target::PaddleDown, Control::Button(n)) => vec![("paddle_down", n.to_string())],
-        (Target::IndicatorLeft | Target::IndicatorRight, Control::Button(n)) => match target.pad_button() {
-            Some((bit, name)) => vec![("buttons", buttons_text(s, bit, Some((n, name))))],
-            None => Vec::new(),
-        },
+        (Target::IndicatorLeft | Target::IndicatorRight, Control::Button(n)) => {
+            let Some((bit, name)) = target.pad_button() else { return Vec::new() };
+            let (own, other) = own_keys(target);
+            // Another device: the other numbers were the old one's.
+            let moved = s.indicator_device != d;
+            let mut edits = Vec::new();
+            if moved {
+                edits.extend([("indicator_device", d.clone()), (other, "0".to_owned()), ("indicator_neutral", "0".to_owned())]);
+            }
+            if d.is_empty() {
+                if moved || own_button(target, s) != 0 {
+                    edits.push((own, "0".to_owned()));
+                }
+                edits.push(("buttons", buttons_text(s, bit, Some((n, name)))));
+            } else {
+                edits.push((own, n.to_string()));
+            }
+            edits
+        }
+        (Target::IndicatorNeutral, Control::Button(n)) => vec![("indicator_neutral", neutral_text(n))],
         _ => Vec::new(),
     }
 }
@@ -338,19 +398,33 @@ pub fn clear(target: Target, s: &Settings) -> Vec<(&'static str, String)> {
         Target::PaddleUp => vec![("paddle_up", zero())],
         Target::PaddleDown => vec![("paddle_down", zero())],
         Target::IndicatorLeft | Target::IndicatorRight => {
-            t_clear(target, s)
+            let mut edits = Vec::new();
+            if own_button(target, s) != 0 {
+                edits.push((own_keys(target).0, zero()));
+            }
+            edits.extend(target.pad_button().map(|(bit, _)| ("buttons", buttons_text(s, bit, None))));
+            edits
         }
+        Target::IndicatorNeutral => vec![("indicator_neutral", zero())],
     }
 }
 
-fn t_clear(target: Target, s: &Settings) -> Vec<(&'static str, String)> {
-    target.pad_button().map(|(bit, _)| vec![("buttons", buttons_text(s, bit, None))]).unwrap_or_default()
+/// The key of an indicator's own button, and the other side's.
+fn own_keys(target: Target) -> (&'static str, &'static str) {
+    if target == Target::IndicatorLeft { ("indicator_left", "indicator_right") } else { ("indicator_right", "indicator_left") }
+}
+
+fn own_button(target: Target, s: &Settings) -> u8 {
+    if target == Target::IndicatorLeft { s.indicator_left } else { s.indicator_right }
+}
+
+fn neutral_text(n: u8) -> String {
+    if n == INDICATOR_RELEASE { "release".to_owned() } else { n.to_string() }
 }
 
 fn value_text(t: Target, s: &Settings, lang: Lang) -> String {
-    let fr = lang == Lang::Fr;
     let axis = |m: AxisMap| if m.axis == Axis::None { None } else { Some(axis_text(m)) };
-    let button = |n: u8| (n != 0).then(|| format!("{} {n}", if fr { "bouton" } else { "button" }));
+    let button = |n: u8| (n != 0).then(|| format!("{} {n}", tr(lang, ("bouton", "button"))));
     let (control, device) = match t {
         Target::Steer => (axis(s.axis_steer), ""),
         Target::Gas => (axis(s.axis_gas), s.pedals_device.as_str()),
@@ -360,6 +434,13 @@ fn value_text(t: Target, s: &Settings, lang: Lang) -> String {
         Target::Gear(i) => (s.shifter.get(i).and_then(|&n| button(n)), s.shifter_device.as_str()),
         Target::PaddleUp => (button(s.paddle_up), ""),
         Target::PaddleDown => (button(s.paddle_down), ""),
+        Target::IndicatorLeft | Target::IndicatorRight if own_button(t, s) != 0 => {
+            (button(own_button(t, s)), s.indicator_device.as_str())
+        }
+        Target::IndicatorNeutral if s.indicator_neutral == INDICATOR_RELEASE => {
+            (Some(tr(lang, ("relâché", "released")).to_owned()), s.indicator_device.as_str())
+        }
+        Target::IndicatorNeutral => (button(s.indicator_neutral), s.indicator_device.as_str()),
         Target::IndicatorLeft | Target::IndicatorRight => {
             let bit = t.pad_button().map_or(0, |x| x.0);
             (s.buttons.iter().find(|x| x.1 == bit).and_then(|x| button(x.0)), "")
@@ -377,7 +458,6 @@ fn value_text(t: Target, s: &Settings, lang: Lang) -> String {
 
 /// The bind page's rows. `waiting`: the target an assignment is under way for.
 pub fn rows(s: &Settings, lang: Lang, waiting: Option<Target>) -> Vec<Row> {
-    let tr = |(fr, en): (&'static str, &'static str)| if lang == Lang::Fr { fr } else { en };
     TARGETS
         .iter()
         .map(|&t| {
@@ -385,9 +465,9 @@ pub fn rows(s: &Settings, lang: Lang, waiting: Option<Target>) -> Vec<Row> {
             let on = waiting == Some(t);
             Row {
                 sub: None,
-                label: tr(t.label()),
+                label: tr(lang, t.label()),
                 value: if on { "...".to_owned() } else { value_text(t, s, lang) },
-                hint: tr(if on { busy } else { idle }),
+                hint: tr(lang, if on { busy } else { idle }),
                 tone: if on { Tone::On } else { Tone::Plain },
             }
         })
@@ -504,6 +584,62 @@ mod tests {
         s.set("buttons", &e[0].1).unwrap();
         assert_eq!(value_text(Target::IndicatorRight, &s, Lang::En), "button 9");
         assert_eq!(clear(Target::IndicatorLeft, &s), vec![("buttons", "1=A,9=RIGHT".to_owned())]);
+    }
+
+    #[test]
+    fn a_stalk_on_another_device_is_found_and_written_with_its_device() {
+        let mut p = rest(0);
+        p[1].raw.buttons = 0b100;
+        let f = run(Target::IndicatorLeft, &rest(0), &p).unwrap();
+        assert_eq!((f.dev.name.as_str(), f.control), ("Pedals", Control::Button(3)));
+        let mut s = Settings::default();
+        s.set("buttons", "7=LEFT").unwrap();
+        let mut put = |edits: Vec<(&'static str, String)>| {
+            edits.iter().for_each(|(k, v)| s.set(k, v).unwrap());
+            s.clone()
+        };
+        let one = put(assign(Target::IndicatorLeft, &f, "Stalk", &Settings::default()));
+        assert_eq!((one.indicator_device.as_str(), one.indicator_left), ("Stalk", 3));
+        let two = put(assign(Target::IndicatorRight, &Found { control: Control::Button(4), ..f.clone() }, "Stalk", &one));
+        assert_eq!((two.indicator_left, two.indicator_right), (3, 4), "the same device keeps the other side");
+        assert_eq!(value_text(Target::IndicatorLeft, &two, Lang::En), "button 3 · Stalk");
+        // On the wheel again: an entry of buttons, and the stalk's numbers are gone.
+        let wheel = Found { dev: rest(0)[0].dev.clone(), wheel: true, control: Control::Button(9) };
+        let three = put(assign(Target::IndicatorRight, &wheel, "", &two));
+        assert_eq!((three.indicator_device.as_str(), three.indicator_left, three.indicator_right), ("", 0, 0));
+        assert_eq!(value_text(Target::IndicatorRight, &three, Lang::En), "button 9");
+        let gone = put(clear(Target::IndicatorLeft, &two));
+        assert_eq!((gone.indicator_left, value_text(Target::IndicatorLeft, &gone, Lang::En).as_str()), (0, "-"));
+    }
+
+    #[test]
+    fn the_centre_of_a_stalk_is_its_button_or_the_side_let_go() {
+        let (s, w) = Settings::parse("indicator_device = Pedals\nindicator_left = 3\nindicator_right = 4");
+        assert!(w.is_empty());
+        let at = |b: u128| {
+            let mut p = rest(0);
+            p[1].raw.buttons = b;
+            p
+        };
+        // The stalk's positions, half a second each.
+        let play = |s: &Settings, steps: &[u128]| {
+            let mut c = Capture::new(Target::IndicatorNeutral, 0);
+            c.update(&at(steps[0]), s, SETTLE_MS);
+            (1..steps.len() as u64 * 125).find_map(|k| c.update(&at(steps[(k / 125) as usize]), s, SETTLE_MS + k * 4)).map(|f| f.control)
+        };
+        assert_eq!(play(&s, &[0b10000, 0b100, 0b10000]), Some(Control::Button(5)), "its own button");
+        assert_eq!(play(&s, &[0b100, 0b10000]), Some(Control::Button(5)), "already pushed when asked");
+        assert_eq!(play(&s, &[0, 0b1000, 0]), Some(Control::Button(INDICATOR_RELEASE)), "no button at the centre");
+        assert_eq!(play(&s, &[0, 0b100, 0b1000]), None, "the other side is not the centre");
+        assert_eq!(play(&Settings::default(), &[0, 0b100, 0]), None, "left and right first");
+        let f = Found { dev: rest(0)[1].dev.clone(), wheel: false, control: Control::Button(INDICATOR_RELEASE) };
+        assert_eq!(assign(Target::IndicatorNeutral, &f, "Pedals", &s), vec![("indicator_neutral", "release".to_owned())]);
+        // On the wheel, the sides are those of buttons.
+        let mut s = Settings::default();
+        s.set("buttons", "3=LEFT,4=RIGHT").unwrap();
+        let mut c = Capture::new(Target::IndicatorNeutral, 0);
+        c.update(&rest(0b100), &s, SETTLE_MS);
+        assert_eq!(c.update(&rest(0b10000), &s, 600).unwrap().control, Control::Button(5));
     }
 
     #[test]

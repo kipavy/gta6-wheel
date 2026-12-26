@@ -5,6 +5,22 @@ release notes (the release fails if the section is missing). French first, then 
 
 ## Unreleased
 
+**Français**
+- **Pédales sans effet à côté d'un autre mod** : quand un autre mod (un `dxgi.dll` par exemple) passe lui aussi par SDL, le volant est maintenant présenté au jeu. Avant, seule la direction marchait. (#35)
+- Un pédalier branché à part ne compte plus comme à moitié enfoncé tant que vous n'y avez pas touché.
+- **Hors VODKA** (LarpMoreBetter) : en conduisant, vos manettes donnent aussi les valeurs du volant, quel que soit l'emplacement que le jeu suit. Pas encore essayé en jeu. (#38)
+- `pad_mute = 0` : vos manettes ne sont plus coupées pendant que le volant conduit, pour un pédalier fusionné dans une manette virtuelle. (#38)
+- **Comodo de clignotants** branché à part, à assigner dans le menu, y compris ceux qui restent en place (gauche, droite, centre). Réglages `indicator_*`. (#37)
+- Menu en **russe** : automatique si Windows est en russe, ou `language = ru`. (#36)
+
+**English**
+- **Pedals with no effect next to another mod**: when another mod (a `dxgi.dll` for instance) goes through SDL too, the wheel is now presented to the game. Only the steering worked before. (#35)
+- Pedals on their own USB port no longer count as half pressed until you first touch them.
+- **Not on VODKA** (LarpMoreBetter): while you drive, your pads also give the wheel's values, whichever slot the game follows. Not tried in game yet. (#38)
+- `pad_mute = 0`: your pads are no longer muted while the wheel drives, for pedals merged into a virtual pad. (#38)
+- **Turn-signal stalk** on its own USB port, assigned in the menu, including one that stays in place (left, right, centre). Settings `indicator_*`. (#37)
+- Menu in **Russian**: automatic when Windows is in Russian, or `language = ru`. (#36)
+
 ## v0.8.4 — 2026-12-17
 
 - **Roue libre** : au point mort ou embrayage enfoncé, la voiture roule librement, en pente aussi (avant, le jeu la freinait tout seul). Réglage `freewheel`.
