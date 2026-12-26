@@ -550,3 +550,41 @@ fn health_in_auto_stays_quiet_when_xinput_is_called_or_sdl_is_used() {
     assert_eq!(h.update(2, 0, ms(t0, 0), true, true), Some(HealthNews::Sdl(2)));
     assert_eq!(h.update(2, 0, ms(t0, 40_000), true, true), None);
 }
+
+unsafe extern "system" fn f_gpa(_module: HMODULE, name: *const u8) -> usize {
+    // SAFETY: the terminated names `wrap_export` asks for.
+    match unsafe { CStr::from_ptr(name.cast()) }.to_bytes() {
+        b"SDL_malloc" => f_malloc as MallocFn as usize,
+        b"SDL_free" => f_free as FreeFn as usize,
+        _ => 0,
+    }
+}
+
+/// Issue #35: another mod's `dxgi.dll` hooked GetProcAddress first and answered SDL_GetGamepadButton / Axis with its own
+/// functions. Those two were left unwrapped, so the wheel was never presented and its pedals never reached the game.
+#[test]
+fn functions_another_mod_answers_for_are_wrapped_too() {
+    // An "SDL3.dll" at an address no module has: every function below is then inside another module.
+    let sdl = 0x5D3_0000usize;
+    SDL_MODULE.store(sdl, Relaxed);
+    let real: [usize; 8] = [
+        f_list as ListFn as usize,
+        f_open as OpenFn as usize,
+        f_close as CloseFn as usize,
+        f_connected as ConnectedFn as usize,
+        f_name as NameFn as usize,
+        f_button as ButtonFn as usize,
+        f_axis as AxisFn as usize,
+        f_rumble as RumbleFn as usize,
+    ];
+    for (i, (name, f)) in WRAPPED.iter().zip(real).enumerate() {
+        let c = std::ffi::CString::new(*name).unwrap();
+        // SAFETY: a terminated name and a fake GetProcAddress of the right type.
+        let got = unsafe { wrap_export(sdl as HMODULE, c.as_ptr().cast(), f, f_gpa as GpaFn as usize) };
+        assert_eq!(got, wrapper(i), "{name}: VODKA gets our wrapper");
+        assert_eq!(WRAP.f(i), f, "{name}: which calls the other mod's");
+    }
+    let s = bound_summary();
+    assert!(s.starts_with("8 of 8 SDL functions wrapped"), "{s}");
+    assert!(!s.contains("not presented") && !s.contains("not found"), "the wheel can be presented: {s}");
+}
