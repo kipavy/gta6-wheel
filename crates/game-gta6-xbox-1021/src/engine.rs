@@ -1,9 +1,9 @@
 //! Stopping and restarting the player's engine for the clutch stall (`stall = 1`). Addresses and calls from
 //! docs/research/research-engine-state.md, confirmed in game.
 //!
-//! Two hooks, installed on the first use of the option (nothing is patched with `stall = 0`) and only when all three
-//! prologues match: the GET_GAME_TIMER handler, which the game's scripts call every frame, to make the engine call on
-//! a game thread; and the engine-start function, skipped for the stalled car (the game restarts an engine as soon as
+//! Two hooks, installed on the first use of the option (it patches nothing with `stall = 0`) and only when all three
+//! prologues match: the game-thread tick ([`crate::tick`]), to make the engine call on a game thread; and the
+//! engine-start function, skipped for the stalled car (the game restarts an engine as soon as
 //! its driver presses the throttle).
 
 /// What the runtime wants of the engine of `vehicle`.
@@ -33,18 +33,18 @@ pub fn set_stalled(_enabled: bool, _stalled: bool) -> bool {
 }
 
 #[cfg(windows)]
+pub(crate) use imp::on_tick;
+#[cfg(windows)]
 pub use imp::set_stalled;
 
 #[cfg(windows)]
 mod imp {
     use super::{request_for, Request};
-    use crate::gearbox::hook::{hook_entry, hook_gate, Regs};
+    use crate::gearbox::hook::{hook_gate, Regs};
     use crate::player::{ptr_ok, Mem};
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
     use std::sync::Mutex;
 
-    const TICK: usize = 0x3e8_5810;
-    const TICK_PROLOGUE: [u8; 12] = [0x56, 0x48, 0x83, 0xec, 0x20, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce];
     const START: usize = 0x76_7660;
     const START_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57];
     const SET_ENGINE: usize = 0x1b8_a940;
@@ -62,7 +62,7 @@ mod imp {
 
     type SetEngine = unsafe extern "win64" fn(u64, u8, u8, f32, u8);
 
-    unsafe extern "C" fn game_tick(_regs: *mut Regs) {
+    pub(crate) fn on_tick() {
         if REQUEST.load(SeqCst) == 0 {
             return;
         }
@@ -94,25 +94,13 @@ mod imp {
     }
 
     fn install() -> Result<usize, String> {
-        // As the gearbox hook found it: the image is recognised by bytes that hook has replaced since.
-        let base = crate::gearbox::image_base();
-        if base == 0 {
-            return Err("the gearbox is not hooked".to_owned());
-        }
-        for (rva, want) in
-            [(SET_ENGINE, &SET_ENGINE_PROLOGUE[..]), (START, &START_PROLOGUE[..]), (TICK, &TICK_PROLOGUE[..])]
-        {
-            let mut found = vec![0u8; want.len()];
-            if !crate::image::read_into(base + rva, &mut found) || found != want {
-                return Err(format!("bytes at base+{rva:#x} are {found:02x?}, expected {want:02x?}"));
-            }
-        }
+        let base = crate::tick::image()?;
+        crate::tick::check(base, SET_ENGINE, &SET_ENGINE_PROLOGUE)?;
+        crate::tick::check(base, START, &START_PROLOGUE)?;
         BASE.store(base as u64, SeqCst);
-        // SAFETY: the image's code, every prologue just checked; installed once.
-        unsafe {
-            hook_gate(base + START, &START_PROLOGUE, start_entered).map_err(|e| e.to_string())?;
-            hook_entry(base + TICK, &TICK_PROLOGUE, game_tick).map_err(|e| e.to_string())?;
-        }
+        crate::tick::install(base)?;
+        // SAFETY: the image's code, its prologue just checked; installed once.
+        unsafe { hook_gate(base + START, &START_PROLOGUE, start_entered) }.map_err(|e| e.to_string())?;
         Ok(base)
     }
 

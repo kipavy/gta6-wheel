@@ -97,12 +97,14 @@ pub struct Settings {
     pub handbrake_button: u8,
     /// The turn signals' stalk on a device of its own (empty = the wheel, whose left and right are in `buttons`), its
     /// left and right buttons there (0 = none), and the button of its centre position: with one, the stalk stays in
-    /// place and moving it taps the game's signal on and off ([`crate::indicators`]). 0 = none: held as pressed.
+    /// place and moving it turns the game's signal on and off ([`crate::indicators`]). 0 = none: held as pressed.
     pub indicator_device: String,
     pub indicator_left: u8,
     pub indicator_right: u8,
     pub indicator_neutral: u8,
     pub pedal_deadzone: f32,
+    /// The throttle pedal's travel that counts as full throttle, %.
+    pub full_throttle: u32,
     pub clutch_threshold: f32,
     /// Buttons for R,1..6; 0 = none.
     pub shifter: [u8; 7],
@@ -272,6 +274,7 @@ fn builtin() -> Settings {
         indicator_right: 0,
         indicator_neutral: 0,
         pedal_deadzone: 0.03,
+        full_throttle: 90,
         clutch_threshold: 0.6,
         shifter: [0; 7],
         paddle_up: 0,
@@ -542,6 +545,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "indicator_right" => s.indicator_right = parse_u8(v)?,
         "indicator_neutral" => s.indicator_neutral = parse_neutral(v)?,
         "pedal_deadzone" => s.pedal_deadzone = parse_f32(v, 0.0, 0.3)?,
+        "full_throttle" => s.full_throttle = parse_f32(v, 50.0, 100.0)?.round() as u32,
         "clutch_threshold" => s.clutch_threshold = parse_f32(v, 0.1, 0.95)?,
         "shifter" => s.shifter = parse_shifter(v)?,
         "paddle_up" => s.paddle_up = parse_u8(v)?,
@@ -707,6 +711,9 @@ clutch = Slider0
 wheel_profile = 1
 # 0..0.3
 pedal_deadzone = 0.03
+# 50..100: the throttle pedal's travel (%) that counts as full throttle. The game's turbos build boost only at exactly
+# full throttle, and many pedals stop just short of it. 100 = the whole travel.
+full_throttle = 90
 # 0.1..0.95
 clutch_threshold = 0.6
 
@@ -726,7 +733,7 @@ handbrake_button = 0
 # A turn-signal stalk on its own USB port: its device (as above) and its left and right buttons there (0 = none).
 # Empty device = the wheel, whose signals are the LEFT and RIGHT of buttons= below.
 # indicator_neutral: for a stalk that stays in place, the button of its centre position, or release if it has none (the
-# side's button is just let go). Moving the stalk then taps the game's signal on, and off again at the centre.
+# side's button is just let go). Moving the stalk then turns the game's signal on, and off again at the centre.
 # 0 = a stalk that springs back: each push is a press.
 indicator_device =
 indicator_left = 0

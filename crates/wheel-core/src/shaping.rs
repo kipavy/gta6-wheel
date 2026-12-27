@@ -39,6 +39,13 @@ pub(crate) fn pedal(raw: &RawWheel, m: AxisMap, deadzone: f32) -> f32 {
     }
 }
 
+/// The throttle pedal: full from `full_throttle` % of its travel (the game's turbos build boost only at exactly full
+/// throttle, and few pedals hold their very last percent).
+pub(crate) fn throttle(raw: &RawWheel, s: &Settings) -> f32 {
+    let full = (s.full_throttle as f32 / 100.0).clamp(0.5, 1.0);
+    (pedal(raw, s.axis_gas, s.pedal_deadzone) / full).min(1.0)
+}
+
 fn steer(raw: &RawWheel, m: AxisMap) -> f32 {
     let Some(v) = raw_value(raw, m) else { return 0.0 };
     let s = ((v as f32 - 32767.5) / 32767.5).clamp(-1.0, 1.0);
@@ -52,7 +59,7 @@ fn steer(raw: &RawWheel, m: AxisMap) -> f32 {
 pub fn to_input(raw: &RawWheel, s: &Settings) -> WheelInput {
     WheelInput {
         steer: steer(raw, s.axis_steer),
-        gas: pedal(raw, s.axis_gas, s.pedal_deadzone),
+        gas: throttle(raw, s),
         brake: pedal(raw, s.axis_brake, s.pedal_deadzone),
         clutch: pedal(raw, s.axis_clutch, s.pedal_deadzone),
         buttons: raw.buttons,
@@ -249,6 +256,7 @@ mod tests {
         s.anti_deadzone = 0.2;
         s.center_deadband_deg = 0.5;
         s.pedal_deadzone = 0.03;
+        s.full_throttle = 100;
         s.axis_steer = AxisMap { axis: Axis::X, invert: false };
         s.axis_gas = AxisMap { axis: Axis::Y, invert: false };
         s.axis_brake = AxisMap { axis: Axis::Rz, invert: true };
@@ -279,6 +287,23 @@ mod tests {
         let s = settings();
         let i = to_input(&raw_with(1, (0.515 * 65535.0) as i32), &s);
         assert!((i.gas - 0.5).abs() < 0.01, "gas = {}", i.gas);
+    }
+
+    #[test]
+    fn a_throttle_that_stops_short_is_still_full() {
+        let mut s = settings();
+        s.pedal_deadzone = 0.0;
+        s.full_throttle = 90;
+        let rt = |v: f32, s: &Settings| {
+            let i = to_input(&raw_with(1, (v * 65535.0) as i32), s);
+            to_pad(&i, s, true, 0, None).rt
+        };
+        assert_eq!((rt(0.91, &s), rt(1.0, &s), rt(0.0, &s)), (255, 255, 0));
+        assert!((127..=128).contains(&rt(0.45, &s)), "even below it, no step");
+        s.full_throttle = 100;
+        assert!(rt(0.97, &s) < 255);
+        let brake = to_input(&raw_with(5, (0.09 * 65535.0) as i32), &s).brake;
+        assert!((brake - 0.91).abs() < 0.01, "the brake keeps its whole travel: {brake}");
     }
 
     #[test]

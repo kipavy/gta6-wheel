@@ -3,6 +3,18 @@
 The single source of the release notes: each `v*` tag publishes the section of the same name below as its GitHub
 release notes (the release fails if the section is missing). French first, then English.
 
+## Unreleased
+
+**Français**
+- **Turbos** : la pédale de gaz compte comme plein gaz dès 90 % de sa course. Le turbo du jeu ne monte en pression qu'à exactement plein gaz, et beaucoup de pédales s'arrêtent juste avant. Réglage `full_throttle` (100 = toute la course).
+- **Comodo de clignotants qui reste en place** : sa position règle directement le clignotant du jeu. Si le jeu l'a déjà coupé après un virage, revenir au centre ne le rallume plus. Pas encore essayé en jeu. (#37)
+- Un frein à main branché à part ne compte plus comme à moitié tiré tant que vous n'y avez pas touché.
+
+**English**
+- **Turbos**: the throttle pedal counts as full from 90% of its travel. The game's turbos build boost only at exactly full throttle, and many pedals stop just short of it. Setting `full_throttle` (100 = the whole travel).
+- **Turn-signal stalk that stays in place**: its position now sets the game's signal directly. If the game already turned it off after a corner, bringing the stalk back to the centre no longer turns it on again. Not tried in game yet. (#37)
+- A handbrake on its own USB port no longer counts as half pulled until you first touch it.
+
 ## v0.9.0 — 2026-12-27
 
 **Français**
