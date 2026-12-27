@@ -3,7 +3,7 @@
 The single source of the release notes: each `v*` tag publishes the section of the same name below as its GitHub
 release notes (the release fails if the section is missing). French first, then English.
 
-## Unreleased
+## v0.9.1 — 2026-12-27
 
 **Français**
 - **Turbos** : la pédale de gaz compte comme plein gaz dès 90 % de sa course. Le turbo du jeu ne monte en pression qu'à exactement plein gaz, et beaucoup de pédales s'arrêtent juste avant. Réglage `full_throttle` (100 = toute la course).
