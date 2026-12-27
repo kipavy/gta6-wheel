@@ -550,3 +550,85 @@ fn health_in_auto_stays_quiet_when_xinput_is_called_or_sdl_is_used() {
     assert_eq!(h.update(2, 0, ms(t0, 0), true, true), Some(HealthNews::Sdl(2)));
     assert_eq!(h.update(2, 0, ms(t0, 40_000), true, true), None);
 }
+
+unsafe extern "system" fn f_gpa(_module: HMODULE, name: *const u8) -> usize {
+    // SAFETY: the terminated names `wrap_export` asks for.
+    match unsafe { CStr::from_ptr(name.cast()) }.to_bytes() {
+        b"SDL_malloc" => f_malloc as MallocFn as usize,
+        b"SDL_free" => f_free as FreeFn as usize,
+        _ => 0,
+    }
+}
+
+/// Issue #35: another mod's `dxgi.dll` hooked GetProcAddress first and answered SDL_GetGamepadButton / Axis with its own
+/// functions. Those two were left unwrapped, so the wheel was never presented and its pedals never reached the game.
+#[test]
+fn functions_another_mod_answers_for_are_wrapped_too() {
+    // An "SDL3.dll" at an address no module has: every function below is then inside another module.
+    let sdl = 0x5D3_0000usize;
+    SDL_MODULE.store(sdl, Relaxed);
+    let real: [usize; 8] = [
+        f_list as ListFn as usize,
+        f_open as OpenFn as usize,
+        f_close as CloseFn as usize,
+        f_connected as ConnectedFn as usize,
+        f_name as NameFn as usize,
+        f_button as ButtonFn as usize,
+        f_axis as AxisFn as usize,
+        f_rumble as RumbleFn as usize,
+    ];
+    for (i, (name, f)) in WRAPPED.iter().zip(real).enumerate() {
+        let c = std::ffi::CString::new(*name).unwrap();
+        // SAFETY: a terminated name and a fake GetProcAddress of the right type.
+        let got = unsafe { wrap_export(sdl as HMODULE, c.as_ptr().cast(), f, f_gpa as GpaFn as usize) };
+        assert_eq!(got, wrapper(i), "{name}: VODKA gets our wrapper");
+        assert_eq!(WRAP.f(i), f, "{name}: which calls the other mod's");
+    }
+    let s = bound_summary();
+    assert!(s.starts_with("8 of 8 SDL functions wrapped"), "{s}");
+    assert!(s.contains("another mod's, wrapped around it: SDL_GetGamepads, "), "said in the log: {s}");
+    assert!(!s.contains("not presented") && !s.contains("not found"), "the wheel can be presented: {s}");
+}
+
+/// Issue #38: LarpMoreBetter gives the title each pad slot as a device of its own; with a real pad in slot 0 the wheel
+/// was in slot 1 and slot 0 was only muted.
+#[test]
+fn where_pads_are_not_merged_the_real_pads_read_as_the_wheel_too() {
+    reset(vec![3]);
+    // B held, left stick, right stick, the right trigger half way.
+    fake(|f| (f.buttons, f.axes) = (1 << 1, [12000, -5000, 700, -800, 0, 16000]));
+    let w = bound();
+    let wheel = PadOut { buttons: XI_A, lt: 0, rt: 255, lx: -9000, ..PadOut::default() };
+    // SAFETY: the wrapper's functions, as VODKA calls them.
+    unsafe {
+        let gp = w.open(3);
+        let read = |w: &Wrap| (std::array::from_fn::<i16, 6, _>(|a| w.axis(gp, a as c_int)), w.button(gp, 0), w.button(gp, 1));
+        w.set_overlay(true);
+        w.set_virtual(Some(wheel));
+        w.set_mask(true, false, true);
+        assert_eq!(read(&w), ([12000, -5000, 700, -800, 0, 16000], false, true), "our pad not open yet: untouched");
+        w.open(VIRTUAL_ID);
+        assert_eq!(read(&w), ([-9000, 0, 700, -800, 0, 32767], true, true), "the wheel's steering, pedals and buttons");
+        assert_eq!(w.real_pad().map(|p| (p.lx, p.rt)), Some((12000, trigger_from_sdl(16000))), "still known raw");
+        // pad_mute = 0: the pad's own values count when pushed further.
+        w.set_mask(false, false, false);
+        assert_eq!(read(&w).0, [12000, -5000, 700, -800, 0, 32767]);
+        w.set_virtual(Some(PadOut { rt: 0, ..wheel }));
+        assert_eq!(read(&w).0[5], 16000, "pedals merged into the pad reach the game");
+        // VODKA itself: muted, as before.
+        w.set_overlay(false);
+        w.set_mask(true, false, true);
+        assert_eq!(read(&w), ([0, 0, 700, -800, 0, 0], false, true));
+        // Out of the car: untouched.
+        w.set_overlay(true);
+        w.set_virtual(None);
+        assert_eq!(read(&w), ([12000, -5000, 700, -800, 0, 16000], false, true));
+    }
+}
+
+#[test]
+fn only_vodka_is_known_to_merge_the_pads() {
+    let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    assert!(!separate_pads(&w(r"E:\vodka\VODKA.exe")) && !separate_pads(&[]));
+    assert!(separate_pads(&w(r"C:\LarpMoreBetter\bin\larp.exe")) && separate_pads(&w(r"C:\vodka.exe\larp.exe")));
+}

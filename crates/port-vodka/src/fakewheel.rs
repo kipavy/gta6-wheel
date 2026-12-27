@@ -134,6 +134,8 @@ pub fn settings(user: &Settings) -> Settings {
     s.handbrake_device = String::new();
     s.axis_handbrake = am(Axis::None);
     s.handbrake_button = 0;
+    s.indicator_device = String::new();
+    (s.indicator_left, s.indicator_right, s.indicator_neutral) = (0, 0, 0);
     s.shifter = [
         BTN_REVERSE,
         BTN_GEAR0 + 1,

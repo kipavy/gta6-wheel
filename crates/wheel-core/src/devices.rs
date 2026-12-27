@@ -1,10 +1,10 @@
-//! Controls on separate USB devices: pedals, an H-shifter and a handbrake may each be read from their own
-//! DirectInput device (`pedals_device`, `shifter_device`, `handbrake_device`; empty = the wheel). Pure: which device
-//! a name means, and how the reads combine. The devices themselves are opened by `dinput::Aux`.
+//! Controls on separate USB devices: pedals, an H-shifter, a handbrake and a turn-signal stalk may each be read from
+//! their own DirectInput device (`pedals_device`, `shifter_device`, `handbrake_device`, `indicator_device`; empty =
+//! the wheel). Pure: which device a name means, and how the reads combine. The devices themselves are opened by `dinput::Aux`.
 
 use crate::dinput::{pick, Dev};
 use crate::settings::Settings;
-use crate::shaping::{pedal, to_input};
+use crate::shaping::{axis_index, pedal, to_input};
 use crate::types::{RawWheel, WheelInput};
 
 /// The reads for the roles this tick. A role whose device setting is empty is the wheel's read; a role whose device
@@ -14,6 +14,7 @@ pub struct Extra {
     pub pedals: Option<RawWheel>,
     pub shifter: Option<RawWheel>,
     pub handbrake: Option<RawWheel>,
+    pub indicator: Option<RawWheel>,
 }
 
 /// The device a role's setting means: as [`pick`], but a name that matches the wheel and another device means the
@@ -29,6 +30,25 @@ pub fn pick_aux(devs: &[Dev], wanted: &str, wheel: Option<usize>) -> Option<usiz
         Some(j) => others.get(j).copied(),
         None => pick(devs, wanted),
     }
+}
+
+/// Marks in `moved` the axes of `raw` that have reported: DirectInput gives the middle of the range for an axis the
+/// device has said nothing about yet.
+pub fn note_moved(raw: &RawWheel, moved: &mut [bool; 8]) {
+    for (m, v) in moved.iter_mut().zip(raw.axes) {
+        *m |= !(32767..=32768).contains(&v);
+    }
+}
+
+/// `raw` with the pedals that have not reported yet released, not half pressed.
+pub fn rest_unmoved(mut raw: RawWheel, moved: &[bool; 8], s: &Settings) -> RawWheel {
+    for m in [s.axis_gas, s.axis_brake, s.axis_clutch] {
+        let Some(i) = axis_index(m.axis) else { continue };
+        if let (Some(v), Some(false)) = (raw.axes.get_mut(i), moved.get(i)) {
+            *v = if m.invert { 65535 } else { 0 };
+        }
+    }
+    raw
 }
 
 /// The driver's input: steering, buttons and hat from the wheel, the three pedals from `pedals_device` when it is
@@ -103,7 +123,7 @@ mod tests {
     fn without_device_settings_the_input_is_the_wheels_exactly() {
         let s = Settings::default();
         let w = raw([40000, 50000, 3, 4, 5, 20000, 60000, 8], 0b1011);
-        let extra = Extra { pedals: Some(raw([0; 8], 7)), shifter: Some(raw([0; 8], 9)), handbrake: Some(raw([65535; 8], 1)) };
+        let extra = Extra { pedals: Some(raw([0; 8], 7)), shifter: Some(raw([0; 8], 9)), handbrake: Some(raw([65535; 8], 1)), indicator: None };
         assert_eq!(input(&w, &extra, &s), to_input(&w, &s));
         assert_eq!(input(&w, &Extra::default(), &s), to_input(&w, &s));
         assert_eq!(lever_buttons(&extra, &s), None);
@@ -121,6 +141,22 @@ mod tests {
         assert_eq!(i.steer, to_input(&w, &s).steer, "the steering stays the wheel's");
         let gone = input(&w, &Extra::default(), &s);
         assert_eq!((gone.gas, gone.brake, gone.clutch), (0.0, 0.0, 0.0), "an inverted brake is not full while unplugged");
+    }
+
+    #[test]
+    fn a_pedal_that_has_not_reported_yet_is_released() {
+        let s = ini("pedals_device = pedals\ngas = X\nbrake = Y-\nclutch = Z");
+        let mut moved = [false; 8];
+        let get = |r: RawWheel, moved: &mut [bool; 8]| {
+            note_moved(&r, moved);
+            let e = Extra { pedals: Some(rest_unmoved(r, moved, &s)), ..Extra::default() };
+            let i = input(&raw([0; 8], 0), &e, &s);
+            (i.gas, i.brake, i.clutch)
+        };
+        assert_eq!(get(raw([32768, 32767, 32768, 0, 0, 0, 0, 0], 0), &mut moved), (0.0, 0.0, 0.0), "as first read");
+        assert_eq!(get(raw([65535, 32767, 32768, 0, 0, 0, 0, 0], 0), &mut moved), (1.0, 0.0, 0.0), "one pressed");
+        let (gas, brake, _) = get(raw([32768, 32767, 32768, 0, 0, 0, 0, 0], 0), &mut moved);
+        assert!(gas > 0.4 && brake == 0.0, "half way is half way once it has moved");
     }
 
     #[test]

@@ -16,7 +16,7 @@ three pedals, H-shifter with clutch. One DLL, no VODKA fork.
 - **Driving assists**: cruise control, speed limiter, launch control, auto-blip, drift counter-steer.
 - **HUD** (optional): gear, speed, revs, pedals, force feedback, G-meter.
 - **Boats**: steering, waves in the helm, slams, scraping the bottom.
-- **In-game menu** (Home) with categories and search, in English and French, or a `.ini` re-read while you play.
+- **In-game menu** (Home) with categories and search, in English, French and Russian, or a `.ini` re-read while you play.
 - Stays out of the way on foot, as a passenger, on bikes and in aircraft, and pauses when you pick up a pad.
 
 ## Install

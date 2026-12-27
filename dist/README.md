@@ -34,7 +34,7 @@ page). Dans une catégorie, gauche/droite changent le réglage (maintenir pour r
 menu se rouvre sur la dernière catégorie utilisée.
 
 **Recherche** : menu ouvert, tapez au clavier (« frein », « grass »...) pour filtrer tous les réglages par nom et
-description, en français ou en anglais, sans tenir compte des accents ni des majuscules. Retour arrière efface, Échap
+description, en français, en anglais ou en russe, sans tenir compte des accents ni des majuscules. Retour arrière efface, Échap
 quitte la recherche. À la manette ou au volant seuls, passez par les catégories.
 
 Chaque changement est écrit dans `gta6_wheel.ini` et appliqué en moins d'une
@@ -45,7 +45,7 @@ recherche, Échap et Retour arrière sont désactivés.
 
 ### Assigner les commandes
 
-Les deux dernières lignes sont les **clignotants** : le jeu les a sur croix gauche et droite, un bouton du volant assigné là est ajouté à `buttons` (le chapeau du volant fait déjà office de croix).
+Les trois dernières lignes sont les **clignotants** : le jeu les a sur croix gauche et droite, un bouton du volant assigné là est ajouté à `buttons` (le chapeau du volant fait déjà office de croix). Un comodo branché à part marche aussi (`indicator_device`). S'il reste en place une fois poussé, assignez gauche, droite, puis « Clignotant : centre » : poussez-le d'un côté et ramenez-le au centre.
 
 Dans « Commandes et périphériques », dernière ligne « Assigner les commandes » (**A**) : choisissez une commande, **A**, puis bougez-la (volant vers
 la droite, pédale à fond, frein à main tiré, vitesse engagée, palette pressée). Le périphérique et l'axe ou le bouton
@@ -107,6 +107,10 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `handbrake` | None | Axe d'un frein à main analogique (mêmes noms que `steer`, `-` inverse) ; `None` = pas d'axe. Tiré au-delà de `handbrake_threshold`, il serre le frein à main du jeu (tout ou rien) |
 | `handbrake_threshold` | 0.5 | 0.1 à 0.95 : course à partir de laquelle le frein à main est serré |
 | `handbrake_button` | 0 | Bouton d'un frein à main numérique sur `handbrake_device` (0 = aucun) |
+| `indicator_device` | vide | Comodo de clignotants branché à part (même écriture) : `indicator_left`, `indicator_right` et `indicator_neutral` y sont lus. Vide = le volant |
+| `indicator_left` | 0 | Bouton du comodo pour le clignotant gauche (0 = aucun ; sur le volant, le bouton `LEFT` de `buttons` suffit) |
+| `indicator_right` | 0 | Bouton du comodo pour le clignotant droit (0 = aucun ; sur le volant, le bouton `RIGHT` de `buttons` suffit) |
+| `indicator_neutral` | 0 | Pour un comodo qui reste en place : le bouton de sa position centrale, ou `release` s'il n'en a pas (le bouton du côté est simplement relâché). Le pousser allume le clignotant du jeu, le ramener au centre l'éteint. 0 = comodo à rappel : chaque poussée est un appui |
 | `wheel_profile` | 1 | 1 : un volant connu (Logitech G920) reçoit ses axes `gas`, `brake` et `clutch` (`Y-`, `Rz-`, `Slider0-`), écrits dans le `.ini` la première fois qu'il est trouvé, seulement si `steer`, `gas`, `brake` et `clutch` sont encore ceux par défaut et `pedals_device` vide ; la clé passe ensuite à 0. 0 = jamais. Après un changement de volant, réassigner les pédales |
 | `pedal_deadzone` | 0.03 | 0 à 0.3 : zone morte au repos des pédales (bruit des capteurs à effet Hall) |
 | `clutch_threshold` | 0.6 | 0.1 à 0.95 : enfoncement de l'embrayage à partir duquel le moteur est libéré |
@@ -135,6 +139,7 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `buttons` | vide | Bouton du volant vers bouton de manette, ex. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
 | `input_path` | auto | Comment le volant arrive au jeu. `auto` : VODKA garde SDL3 (toutes les manettes marchent, DualSense compris) ; le volant devient une manette SDL de plus pendant la conduite, et le stick gauche X, les gâchettes et l'axe vertical du stick gauche avec un vrai volant de vos manettes sont coupés pendant ce temps (sauf une manette PlayStation lue par VODKA lui-même, qui ne peut pas être coupée : n'y touchez pas en conduisant) ; si VODKA passe par XInput, les crochets XInput prennent le relais. `sdl` : la voie SDL3 seule. `xinput` : comme dans les premières versions, VODKA forcé sur XInput. Lu au démarrage seulement |
 | `pad_takeover` | 1 | 1 : relais manette. En conduisant, prendre une manette (gâchette au-delà de 30 % ou stick gauche à mi-course) met le volant en pause : ni direction, ni pédales, ni forces. Tourner le volant de 20°, appuyer sur une pédale ou sur un bouton du volant le reprend. Sans effet en `fake_wheel`. Une manette PlayStation est par défaut lue par VODKA lui-même, hors de vue du mod : elle ne met pas le volant en pause et ses entrées s'ajoutent à celles du volant (réglage du lanceur « PlayStation : SDL » pour qu'elle soit vue). 0 = le volant garde la voiture |
+| `pad_mute` | 1 | 1 : le stick gauche et les gâchettes de vos manettes sont coupés pendant que le volant conduit. 0 : ils arrivent aussi au jeu et aucune manette ne met le volant en pause (`pad_takeover` ignoré), pour un pédalier fusionné dans une manette virtuelle par un autre programme. Assigner les pédales dans le mod (`pedals_device`) est préférable quand ça marche : la boîte, l'embrayage et le calage ont besoin de les voir |
 | `keep_sdl` | — | Obsolète (phase 1) : `keep_sdl = 1` équivaut à `input_path = auto` ; `keep_sdl = 0` ne fait plus rien |
 | `ffb` | 1 | 1 : retour de force activé |
 | `spring` | 30 | 0 à 100 : force de rappel au centre |
@@ -181,7 +186,7 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `research` | 0 | 1 : build de découverte (développement) : journalise des données du jeu par véhicule (verrou de direction, direction et angle des roues toutes les 250 ms, vitesse, recherche de la masse à chaque entrée) en conduisant une voiture dont la boîte est liée. Recherche aussi l'échelle de temps du jeu dans ses données (ralentis), sur son propre thread et avec un budget limité. La ligne de direction donne aussi ce que le mod envoie au jeu (`cmd_steer`, `cmd_gas`, `cmd_brake`). Recherche enfin l'état de la conduite automatique (lignes « autodrive-scan: », toutes les 100 ms au volant d'une voiture ; chaque changement et les commandes du mod toutes les 250 ms vont aussi dans `gta6_wheel-autodrive.csv` à côté du journal, plafonné à 20 Mio) ; protocole : conduire 20 s, caméra cinématique 10 s sans conduite auto, maintenir Carré (PS) / X (Xbox) après la caméra cinématique pour la conduite auto 15 s (la même pression longue l'arrête), reprendre la main au stick ou à l'accélérateur, refaire deux fois, couper la caméra, quitter le jeu. Données des pneus par roue dans `gta6_wheel-tyres.log` (plafonné à 50 Mio) ; `mark_key` (End par défaut, mêmes noms de touches que `menu_key`) ou Affichage + croix haut maintenus 0,5 s sur une manette écrit un repère d’étape `mark: <n>` dans les deux journaux. Suspension des roues (route) échantillonnée à chaque mise à jour du jeu dans `gta6_wheel-road.csv` et `gta6_wheel-road-raw.log` (chacun plafonné à 200 Mio, repères compris), y compris pour une voiture non liée. Lecture seule |
 | `menu_key` | Home | Touche qui ouvre et ferme le menu en jeu (Origine ; mêmes noms que `fake_mode_key`). Évitez F7 : c'est la vue à la première personne de VODKA |
 | `menu_combo` | vide | Boutons du volant pressés ensemble pour ouvrir et fermer le menu, comme `mode_combo` (ex. `5,6` ; vide = aucun) |
-| `language` | auto | Langue du menu : `auto` (langue d'affichage de Windows : français si Windows est en français, sinon anglais), `fr` ou `en` |
+| `language` | auto | Langue du menu : `auto` (langue d'affichage de Windows : français ou russe si Windows l'est, sinon anglais), `fr`, `en` ou `ru` |
 
 Faux volant : la manette est transmise au jeu (stick gauche X = direction, gâchettes = pédales, LB = embrayage) ; les
 vitesses se passent au clavier, touches du haut ou pavé numérique (verrouillage numérique actif) : 1 à 6, 0 point mort,
@@ -244,7 +249,7 @@ HUD & LEDs, controls & devices). Up/down (arrows, D-pad or the wheel's hat) choo
 setting (hold to repeat), **A** or **Enter** toggles. The menu reopens on the category last used.
 
 **Search**: with the menu open, type on the keyboard ("brake", "herbe"...) to filter every setting by name and
-description, in French or English, ignoring accents and case. Backspace deletes, Esc leaves the search. With only a
+description, in French, English or Russian, ignoring accents and case. Backspace deletes, Esc leaves the search. With only a
 pad or a wheel, use the categories.
 
 Each change is
@@ -255,7 +260,7 @@ from the game (see the log), the search, Esc and Backspace are off.
 
 ### Assigning controls
 
-The last two rows are the **turn signals**: the game has them on D-pad left and right, so a wheel button assigned there is added to `buttons` (the wheel's hat already works as the D-pad).
+The last three rows are the **turn signals**: the game has them on D-pad left and right, so a wheel button assigned there is added to `buttons` (the wheel's hat already works as the D-pad). A stalk on its own USB port works too (`indicator_device`). If it stays in place once pushed, assign left, right, then "Indicator centre": push it to one side and bring it back to the centre.
 
 In "Controls & devices", last row "Assign controls" (**A**): pick a control, press **A**, then move it (wheel to the right, pedal
 fully down, handbrake pulled, gear selected, paddle pressed). The device and the axis or button are written to
@@ -315,6 +320,10 @@ To start, only touch `probe`; everything else has defaults.
 | `handbrake` | None | Axis of an analog handbrake (same names as `steer`, `-` inverts); `None` = no axis. Pulled past `handbrake_threshold` it applies the game's handbrake (on/off) |
 | `handbrake_threshold` | 0.5 | 0.1 to 0.95: how far the lever must be pulled |
 | `handbrake_button` | 0 | Button of a digital handbrake on `handbrake_device` (0 = none) |
+| `indicator_device` | empty | Turn-signal stalk on its own USB port (same syntax): `indicator_left`, `indicator_right` and `indicator_neutral` are read from it. Empty = the wheel |
+| `indicator_left` | 0 | The stalk's button for the left signal (0 = none; on the wheel, the `LEFT` button of `buttons` is enough) |
+| `indicator_right` | 0 | The stalk's button for the right signal (0 = none; on the wheel, the `RIGHT` button of `buttons` is enough) |
+| `indicator_neutral` | 0 | For a stalk that stays in place: the button of its centre position, or `release` if it has none (the side's button is just let go). Pushing it turns the game's signal on, bringing it back to the centre turns it off. 0 = a stalk that springs back: each push is a press |
 | `wheel_profile` | 1 | 1: a known wheel (Logitech G920) gets its own `gas`, `brake` and `clutch` axes (`Y-`, `Rz-`, `Slider0-`), written to the `.ini` the first time it is found, only while `steer`, `gas`, `brake` and `clutch` are still the defaults and `pedals_device` is empty; the key then turns to 0. 0 = never. After changing wheels, assign the pedals again |
 | `pedal_deadzone` | 0.03 | 0 to 0.3: resting dead zone of the pedals (Hall-sensor noise) |
 | `clutch_threshold` | 0.6 | 0.1 to 0.95: how far the clutch must be pressed to free the engine |
@@ -343,6 +352,7 @@ To start, only touch `probe`; everything else has defaults.
 | `buttons` | empty | Wheel button to pad button, e.g. `1=A,2=B` (A B X Y LB RB L3 R3 UP DOWN LEFT RIGHT MENU VIEW) |
 | `input_path` | auto | How the wheel reaches the game. `auto`: VODKA keeps SDL3 (every pad works, DualSense too); the wheel is one more SDL gamepad while you drive, and your pads' left stick X and triggers (and left stick Y with a real wheel) are muted then (except a PlayStation pad read by VODKA itself, which cannot be muted: leave it alone while driving); if VODKA ends up on XInput, the XInput hooks take over. `sdl`: the SDL3 way only. `xinput`: as in the first versions, VODKA forced onto XInput. Read at start only |
 | `pad_takeover` | 1 | 1: gamepad takeover. While driving, picking up a gamepad (a trigger past 30% or the left stick past half) pauses the wheel: no steering, pedals or forces. Turning the wheel 20°, pressing a pedal or a wheel button takes over again. No effect with `fake_wheel`. A PlayStation pad is by default read by VODKA itself, out of the mod's sight: it does not pause the wheel and its input adds to the wheel's (set the launcher's PlayStation input to "SDL" for the mod to see it). 0 = the wheel keeps the car |
+| `pad_mute` | 1 | 1: your pads' left stick and triggers are muted while the wheel drives. 0: they reach the game too and no pad pauses the wheel (`pad_takeover` is ignored), for pedals merged into a virtual pad by another program. Assigning the pedals in the mod (`pedals_device`) is better when it works: the gearbox, the clutch and the stall need to see them |
 | `keep_sdl` | — | Deprecated (phase 1): `keep_sdl = 1` is `input_path = auto`; `keep_sdl = 0` does nothing any more |
 | `ffb` | 1 | 1: force feedback on |
 | `spring` | 30 | 0 to 100: centring spring strength |
@@ -389,7 +399,7 @@ To start, only touch `probe`; everything else has defaults.
 | `research` | 0 | 1: discovery build (development): logs per-vehicle game data (steering lock, steering and wheel angles every 250 ms, velocity, a mass scan at each entry) while driving a car whose gearbox is linked. Also scans the game's data for its time scale (slow motion), on its own thread and within a budget. The steering line also gives what the mod sends the game (`cmd_steer`, `cmd_gas`, `cmd_brake`). It also looks for the auto-drive state ("autodrive-scan:" lines, every 100 ms while driving a car; every change, and the mod's commands every 250 ms, also go to `gta6_wheel-autodrive.csv` next to the log, capped at 20 MiB); protocol: drive 20 s, cinematic camera on for 10 s without auto-drive, hold Square (PS) / X (Xbox) after the cinematic camera for auto-drive 15 s (the same long press stops it), take over with the stick or throttle, twice more, camera off, quit the game. Per-wheel tyre data goes to `gta6_wheel-tyres.log` (capped at 50 MiB); `mark_key` (End by default, same key names as `menu_key`) or View + D-pad Up held 0.5 s writes a step marker `mark: <n>` to both logs. The wheels' suspension (road) is sampled at every game update to `gta6_wheel-road.csv` and `gta6_wheel-road-raw.log` (each capped at 200 MiB, markers included), unlinked cars too. Reads only |
 | `menu_key` | Home | Key that opens and closes the in-game menu (same names as `fake_mode_key`). Avoid F7: it is VODKA's first-person view |
 | `menu_combo` | empty | Wheel buttons pressed together to open and close the menu, as `mode_combo` (e.g. `5,6`; empty = none) |
-| `language` | auto | The menu's language: `auto` (Windows display language: French if it is French, else English), `fr` or `en` |
+| `language` | auto | The menu's language: `auto` (Windows display language: French or Russian if it is one of them, else English), `fr`, `en` or `ru` |
 
 Fake wheel: the pad is passed through to the game (left stick X steers, triggers are the pedals, LB is the clutch);
 gears are keyboard keys, top row or numpad (NumLock on): 1 to 6, 0 neutral, 9 reverse. The H-pattern mode drives as an

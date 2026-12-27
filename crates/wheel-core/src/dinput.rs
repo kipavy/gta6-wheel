@@ -180,7 +180,7 @@ pub use win::{Aux, Scanner, Wheel, HWND};
 mod win {
     use super::{choose, is_xbox_pad, pick, Choice, Dev, Probe};
     use crate::bind::Source;
-    use crate::devices::{pick_aux, Extra};
+    use crate::devices::{note_moved, pick_aux, rest_unmoved, Extra};
     use crate::ffb::{shake_period, Paced, DEFAULT_SHAKE_PERIOD_US};
     use crate::log;
     use crate::settings::{Axis, Settings};
@@ -1105,9 +1105,11 @@ mod win {
         raw: Option<RawWheel>,
         /// "Not connected" was logged.
         told: bool,
+        /// The axes that have reported since it was opened ([`note_moved`]).
+        moved: [bool; 8],
     }
 
-    /// The pedals, shifter and handbrake devices that are not the wheel: opened shared, input only, and looked for
+    /// The pedals, shifter, handbrake and stalk devices that are not the wheel: opened shared, input only, and looked for
     /// again every 3 s while one is missing. With no device setting it does nothing at all. Same thread as [`Wheel`].
     #[derive(Default)]
     pub struct Aux {
@@ -1125,7 +1127,7 @@ mod win {
 
         /// One tick, after `wheel.poll` (`wheel_raw` is what it returned): the reads for each role.
         pub fn poll(&mut self, s: &Settings, hwnd: Option<HWND>, focused: bool, wheel: &Wheel, wheel_raw: Option<&RawWheel>) -> Extra {
-            let roles = [&s.pedals_device, &s.shifter_device, &s.handbrake_device].map(|r| r.trim().to_owned());
+            let roles = [&s.pedals_device, &s.shifter_device, &s.handbrake_device, &s.indicator_device].map(|r| r.trim().to_owned());
             let mut wanted: Vec<String> = Vec::new();
             for r in &roles {
                 if !r.is_empty() && !wanted.contains(r) {
@@ -1138,7 +1140,7 @@ mod win {
                 self.wheel = wheel.instance();
                 self.slots = wanted
                     .into_iter()
-                    .map(|wanted| Slot { wanted, open: None, is_wheel: false, raw: None, told: false })
+                    .map(|wanted| Slot { wanted, open: None, is_wheel: false, raw: None, told: false, moved: [false; 8] })
                     .collect();
                 self.next_scan = None;
             }
@@ -1161,6 +1163,12 @@ mod win {
             }
             for slot in &mut self.slots {
                 slot.raw = if slot.is_wheel { wheel_raw.copied() } else { read_slot(slot, s) };
+                if slot.open.is_none() {
+                    slot.moved = [false; 8];
+                }
+                if let Some(r) = &slot.raw {
+                    note_moved(r, &mut slot.moved);
+                }
             }
             let get = |r: &String| {
                 if r.is_empty() {
@@ -1169,8 +1177,12 @@ mod win {
                     self.slots.iter().find(|x| &x.wanted == r).and_then(|x| x.raw)
                 }
             };
-            let [p, sh, hb] = &roles;
-            Extra { pedals: get(p), shifter: get(sh), handbrake: get(hb) }
+            let [p, sh, hb, ind] = &roles;
+            let pedals = match self.slots.iter().find(|x| &x.wanted == p && !x.is_wheel) {
+                Some(slot) => slot.raw.map(|r| rest_unmoved(r, &slot.moved, s)),
+                None => get(p),
+            };
+            Extra { pedals, shifter: get(sh), handbrake: get(hb), indicator: get(ind) }
         }
 
         fn discover(&mut self, s: &Settings, hwnd: HWND) {
@@ -1276,7 +1288,7 @@ mod win {
                         }
                         match open(&di, &f, hwnd, s, true) {
                             Ok(o) => {
-                                let slot = Slot { wanted: String::new(), open: Some(o), is_wheel: false, raw: None, told: false };
+                                let slot = Slot { wanted: String::new(), open: Some(o), is_wheel: false, raw: None, told: false, moved: [false; 8] };
                                 self.slots.push((f.dev.clone(), slot));
                             }
                             Err(e) => log::line(format!("bind: cannot read {} ({e})", f.dev.name)),

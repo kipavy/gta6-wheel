@@ -16,6 +16,10 @@
 //! - keep the `SDL_RumbleGamepad` speeds of every pad, whichever pad VODKA sends them to (it routes rumble to the
 //!   last pad used): the force feedback's rumble input is the strongest request still running.
 //!
+//! VODKA merges its pads into one for the title. A build that gives the title each pad on its own (LarpMoreBetter; any
+//! exe but `vodka.exe`) may have it follow another pad than ours: there the real pads also read as the wheel's pad
+//! ([`Wrap::over`]), which on a merging build would change nothing.
+//!
 //! Real pads are never hidden. A PlayStation pad read by VODKA's own HID reader never goes through SDL: it cannot be
 //! masked (the runtime says so once).
 
@@ -188,10 +192,21 @@ pub(crate) fn is_playstation_name(name: &[u8]) -> bool {
     [&b"dualsense"[..], &b"dualshock"[..], &b"playstation"[..], &b"ps5"[..], &b"ps4"[..], &b"sony"[..]].iter().any(|w| has(w))
 }
 
+/// Whether a path names the file `file` (lower case), any case, any folder.
+fn names_file(path: &[u16], file: &[u8]) -> bool {
+    let name = path.rsplit(|&c| c == u16::from(b'\\') || c == u16::from(b'/')).next().unwrap_or(&[]);
+    name.len() == file.len() && name.iter().zip(file).all(|(&c, &b)| u8::try_from(c).is_ok_and(|c| c.to_ascii_lowercase() == b))
+}
+
 /// Whether a module path names `SDL3.dll` (any case, any folder).
 pub(crate) fn is_sdl3_path(path: &[u16]) -> bool {
-    let name = path.rsplit(|&c| c == u16::from(b'\\') || c == u16::from(b'/')).next().unwrap_or(&[]);
-    name.len() == 8 && name.iter().zip(b"sdl3.dll").all(|(&c, &b)| u8::try_from(c).is_ok_and(|c| c.to_ascii_lowercase() == b))
+    names_file(path, b"sdl3.dll")
+}
+
+/// Whether the build running the game may give the title each pad on its own: any exe but `vodka.exe`, which merges
+/// them (an unreadable path counts as VODKA).
+pub(crate) fn separate_pads(exe: &[u16]) -> bool {
+    !exe.is_empty() && !names_file(exe, b"vodka.exe")
 }
 
 /// The index of a wrapped SDL function by its exact name.
@@ -301,6 +316,8 @@ pub(crate) struct Wrap {
     events: AtomicU32,
     /// VODKA has our pad open (set by `SDL_OpenGamepad` of it, cleared by `SDL_CloseGamepad`).
     opened: AtomicBool,
+    /// The real pads also read as the wheel's pad ([`Wrap::over`]).
+    overlay: AtomicBool,
     /// Its address is the virtual pad's handle.
     marker: AtomicU8,
 }
@@ -318,6 +335,7 @@ impl Wrap {
             calls: AtomicU64::new(0),
             events: AtomicU32::new(0),
             opened: AtomicBool::new(false),
+            overlay: AtomicBool::new(false),
             marker: AtomicU8::new(0),
         }
     }
@@ -401,6 +419,21 @@ impl Wrap {
             self.mask.load(Relaxed)
         } else {
             0
+        }
+    }
+
+    /// Whether the real pads also read as the wheel's pad (a build that does not merge the pads for the title).
+    pub(crate) fn set_overlay(&self, on: bool) {
+        self.overlay.store(on, Relaxed);
+    }
+
+    /// The wheel's pad, to be read on the real pads too: only with [`Wrap::set_overlay`] and while our pad is in the
+    /// game.
+    fn over(&self) -> Option<XInputState> {
+        if self.overlay.load(Relaxed) && self.virtual_open() {
+            self.pad.load()
+        } else {
+            None
         }
     }
 
@@ -596,7 +629,8 @@ impl Wrap {
                 e.buttons.store(new, Relaxed);
             }
         }
-        raw && !masked_button(self.mask(), button) && (self.menu.load(Relaxed) as u16) & xi_bit(button) == 0
+        (raw && !masked_button(self.mask(), button) && (self.menu.load(Relaxed) as u16) & xi_bit(button) == 0)
+            || self.over().is_some_and(|st| virtual_button(st.buttons, button))
     }
 
     /// `SDL_GetGamepadAxis`.
@@ -616,10 +650,11 @@ impl Wrap {
         if let Some(a) = self.claim(gp).and_then(|e| usize::try_from(axis).ok().and_then(|i| e.axes.get(i))) {
             a.store(u32::from(raw as u16), Relaxed);
         }
-        if masked_axis(self.mask(), axis) {
-            0
-        } else {
-            raw
+        let own = if masked_axis(self.mask(), axis) { 0 } else { raw };
+        // The left stick and the triggers: the wheel's or the pad's own, whichever is pushed further.
+        match self.over().filter(|_| matches!(axis, 0 | 1 | 4 | 5)).map(|st| virtual_axis(&st, axis)) {
+            Some(v) if v.unsigned_abs() >= own.unsigned_abs() => v,
+            _ => own,
         }
     }
 
@@ -666,9 +701,9 @@ static GPA: [Hook; GPA_SLOTS] =
 /// The `SDL3.dll` module (0: not seen yet) and the last other module asked an `SDL_` name (not looked up again).
 static SDL_MODULE: AtomicUsize = AtomicUsize::new(0);
 static OTHER_MODULE: AtomicUsize = AtomicUsize::new(0);
-/// Bit i: `WRAPPED[i]` wrapped; refused (the export is not inside SDL3.dll, left unwrapped).
+/// Bit i: `WRAPPED[i]` wrapped; and wrapped around another module's function (a mod that hooked GetProcAddress too).
 static BOUND: AtomicU32 = AtomicU32::new(0);
-static REFUSED: AtomicU32 = AtomicU32::new(0);
+static FOREIGN: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static GPA_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -737,18 +772,13 @@ fn is_sdl3(module: HMODULE) -> bool {
     yes
 }
 
-/// `name` resolved with the real `GetProcAddress` in `module`, kept only if the export is inside that module.
+/// `name` resolved in `module` as VODKA's own call would be (0: not found), whichever module answers for it.
 ///
 /// # Safety
 /// `gpa` is the real `GetProcAddress`.
 unsafe fn resolve(gpa: usize, module: HMODULE, name: &CStr) -> usize {
     // SAFETY: the real GetProcAddress, a loaded module and a terminated name.
-    let p = unsafe { core::mem::transmute::<usize, GpaFn>(gpa)(module, name.as_ptr().cast()) };
-    if p != 0 && module_of(p) == module as usize {
-        p
-    } else {
-        0
-    }
+    unsafe { core::mem::transmute::<usize, GpaFn>(gpa)(module, name.as_ptr().cast()) }
 }
 
 fn wrapper(i: usize) -> usize {
@@ -766,7 +796,9 @@ fn wrapper(i: usize) -> usize {
 }
 
 /// What our `GetProcAddress` returns for an export the real one resolved to `real`: our wrapper for a wrapped SDL3
-/// function, else `real`.
+/// function, else `real`. `real` may belong to another mod that hooked `GetProcAddress` before us and wraps SDL as we
+/// do: ours goes around it (VODKA would have called it all the same), and our pad's handle stops at ours, so neither it
+/// nor SDL ever sees it.
 ///
 /// # Safety
 /// `name` as `GetProcAddress` takes it (an ordinal or a terminated string); `gpa` the real `GetProcAddress`.
@@ -788,9 +820,11 @@ unsafe fn wrap_export(module: HMODULE, name: *const u8, real: usize, gpa: usize)
         return real;
     }
     let ours = wrapper(i);
-    if ours == 0 || module_of(real) != module as usize {
-        REFUSED.fetch_or(1 << i, Relaxed);
+    if ours == 0 {
         return real;
+    }
+    if module_of(real) != module as usize {
+        FOREIGN.fetch_or(1 << i, Relaxed);
     }
     if WRAP.f(MALLOC) == 0 {
         // SAFETY: the real GetProcAddress.
@@ -920,7 +954,12 @@ pub fn install() -> Result<String, String> {
     if done.is_empty() {
         return Err(format!("no GetProcAddress import hooked{skipped}"));
     }
-    Ok(format!("sdl: GetProcAddress hooked ({}){skipped}", done.join(", ")))
+    let mut buf = [0u16; 1024];
+    let n = module_path(0, &mut buf);
+    let apart = separate_pads(buf.get(..n).unwrap_or(&[]));
+    WRAP.set_overlay(apart);
+    let apart = if apart { "; not vodka.exe: while you drive, your pads read as the wheel too" } else { "" };
+    Ok(format!("sdl: GetProcAddress hooked ({}){skipped}{apart}", done.join(", ")))
 }
 
 /// The virtual pad while the wheel (or fake wheel) drives (`None`: not listed). Runtime thread.
@@ -980,17 +1019,17 @@ pub fn sdl3_loaded() -> bool {
     !unsafe { GetModuleHandleW(name.as_ptr()) }.is_null()
 }
 
-/// What was bound: wrapped, refused and missing functions, `SDL_malloc` / `SDL_free`.
+/// What was bound: wrapped and missing functions, those of another module, `SDL_malloc` / `SDL_free`.
 pub fn bound_summary() -> String {
-    let (b, r) = (BOUND.load(Relaxed), REFUSED.load(Relaxed));
+    let (b, r) = (BOUND.load(Relaxed), FOREIGN.load(Relaxed));
     let pick = |mask: u32| -> Vec<&str> {
         WRAPPED.iter().enumerate().filter(|&(i, _)| mask & (1 << i) != 0).map(|(_, n)| *n).collect()
     };
     let all = (1u32 << WRAPPED.len()) - 1;
-    let missing = pick(all & !b & !r);
+    let missing = pick(all & !b);
     let mut s = format!("{} of {} SDL functions wrapped", pick(b).len(), WRAPPED.len());
     if r != 0 {
-        s += &format!("; outside SDL3.dll, left unwrapped: {}", pick(r).join(", "));
+        s += &format!("; another mod's, wrapped around it: {}", pick(r).join(", "));
     }
     if !missing.is_empty() {
         s += &format!("; never asked: {}", missing.join(", "));
