@@ -1,6 +1,6 @@
 # gta6-wheel
 
-Steering wheel support for **GTA VI story mode** on **[VODKA](https://github.com/skuza-oss/vodka)**: force feedback,
+Steering wheel support for **GTA VI story mode** on **VODKA**: force feedback,
 three pedals, H-shifter with clutch. One DLL, no VODKA fork.
 
 [Download](https://github.com/kipavy/gta6-wheel/releases/latest) · [Changelog](CHANGELOG.md) · [All settings](dist/README.md) · [Français](#français)
@@ -44,9 +44,10 @@ Build, layout and the in-game test pilot: [docs/development.md](docs/development
 
 - [Manual-6](https://github.com/jackonick/Manual-6) by jackonick: gearbox hook and game research (GPL-3.0).
 - [wheel-support](https://github.com/ChuangHoward902/wheel-support) by ChuangHoward902: DirectInput force feedback (GPL-3.0).
-- [VODKA](https://github.com/skuza-oss/vodka) and the VIctory family of runtimes; seat detection ported from VODKA (GPL-3.0).
+- VODKA (its GitHub repository is no longer online) and the VIctory family of runtimes; seat detection ported from VODKA (GPL-3.0).
 - ikt, *Manual Transmission & Steering Wheel Support* for GTA V, as the model for force feedback.
-- [Wheel Bridge](https://github.com/maruyamajin/wheel-bridge) by maruyamajin (GPL-3.0): inspiration for several features (safety, effects, presets, HUD) and the MOZA shift-light protocol.
+- [Wheel Bridge](https://github.com/maruyamajin/wheel-bridge) by maruyamajin (GPL-3.0): inspiration for several features (safety, effects, presets, HUD) and the MOZA shift-light protocol; how turbos need exactly full throttle.
+- [VISE](https://github.com/letilav0/VISE) by letilav0 (MIT): the address of the game's turn-signal function.
 - [WheelFFB](https://github.com/gorys4121/Larp-FFB-mod) by gorys4121: inspiration for several features (ABS pulse, driving assists, clutch bite point, HUD).
 
 ## Support

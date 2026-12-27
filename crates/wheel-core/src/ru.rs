@@ -7,7 +7,7 @@ pub fn text(en: &str) -> Option<&'static str> {
     TEXTS.iter().find(|t| t.0 == en).map(|t| t.1)
 }
 
-const TEXTS: [(&str, &str); 167] = [
+const TEXTS: [(&str, &str); 169] = [
     ("GTA VI Wheel", "Руль GTA VI"),
     ("Force feedback", "Обратная связь"),
     ("Road & tyres", "Дорога и шины"),
@@ -117,6 +117,8 @@ const TEXTS: [(&str, &str); 167] = [
     ("Clutch let out slowly in 1st or reverse: the car creeps on its own", "Плавно отпустите сцепление на 1-й или задней: машина поедет сама"),
     ("Clutch bite point", "Точка схватывания"),
     ("The clutch slips progressively instead of switching", "Сцепление схватывает постепенно, а не сразу"),
+    ("Full throttle at", "Полный газ при"),
+    ("Pedal travel that counts as full throttle (turbos need it)", "Ход педали, который считается полным газом (нужно турбине)"),
     ("Bite position", "Положение схватывания"),
     ("Middle of the slip zone, % of the pedal's travel", "Середина зоны схватывания, % хода педали"),
     ("Gear grinding", "Хруст передач"),

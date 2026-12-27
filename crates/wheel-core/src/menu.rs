@@ -158,7 +158,7 @@ const PCT: Kind = Kind::Number { range: (0.0, settings::PCT_MAX as f32), step: 5
 pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "restart the game to apply");
 
 /// The items, in order.
-pub const ITEMS: [Item; 49] = [
+pub const ITEMS: [Item; 50] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -529,6 +529,13 @@ pub const ITEMS: [Item; 49] = [
         label: ("Embrayage obligatoire", "Clutch required"),
         hint: ("Pas d'embrayage, pas de vitesse", "No clutch, no gear"),
     },
+    Item {
+        key: "full_throttle",
+        group: Group::Gearbox,
+        kind: Kind::Number { range: (50.0, 100.0), step: 5.0, unit: Unit::Pct },
+        label: ("Plein gaz à", "Full throttle at"),
+        hint: ("Course de la pédale qui compte comme plein gaz (le turbo en a besoin)", "Pedal travel that counts as full throttle (turbos need it)"),
+    },
 ];
 
 /// The item for an ini key.
@@ -594,6 +601,7 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "creep" => Bool(s.creep),
         "clutch_bite" => Bool(s.clutch_bite),
         "clutch_bite_point" => Num(s.clutch_bite_point as f32),
+        "full_throttle" => Num(s.full_throttle as f32),
         "gear_grind" => Bool(s.gear_grind),
         "hud" => Bool(s.hud),
         "hud_mph" => Bool(s.hud_mph),
@@ -1649,7 +1657,8 @@ mod tests {
                 "clutch_bite",
                 "clutch_bite_point",
                 "gear_grind",
-                "require_clutch"
+                "require_clutch",
+                "full_throttle"
             ]
         );
         let mut listed: Vec<usize> = GROUPS.iter().flat_map(|&g| group_items(g)).collect();

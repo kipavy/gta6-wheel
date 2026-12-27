@@ -3,8 +3,8 @@
 //! the wheel). Pure: which device a name means, and how the reads combine. The devices themselves are opened by `dinput::Aux`.
 
 use crate::dinput::{pick, Dev};
-use crate::settings::Settings;
-use crate::shaping::{axis_index, pedal, to_input};
+use crate::settings::{AxisMap, Settings};
+use crate::shaping::{axis_index, pedal, throttle, to_input};
 use crate::types::{RawWheel, WheelInput};
 
 /// The reads for the roles this tick. A role whose device setting is empty is the wheel's read; a role whose device
@@ -40,9 +40,9 @@ pub fn note_moved(raw: &RawWheel, moved: &mut [bool; 8]) {
     }
 }
 
-/// `raw` with the pedals that have not reported yet released, not half pressed.
-pub fn rest_unmoved(mut raw: RawWheel, moved: &[bool; 8], s: &Settings) -> RawWheel {
-    for m in [s.axis_gas, s.axis_brake, s.axis_clutch] {
+/// `raw` with the axes of `maps` (the pedals, the handbrake) that have not reported yet released, not half pressed.
+pub fn rest_unmoved(mut raw: RawWheel, moved: &[bool; 8], maps: &[AxisMap]) -> RawWheel {
+    for m in maps {
         let Some(i) = axis_index(m.axis) else { continue };
         if let (Some(v), Some(false)) = (raw.axes.get_mut(i), moved.get(i)) {
             *v = if m.invert { 65535 } else { 0 };
@@ -57,7 +57,8 @@ pub fn input(wheel: &RawWheel, extra: &Extra, s: &Settings) -> WheelInput {
     let mut i = to_input(wheel, s);
     if !s.pedals_device.trim().is_empty() {
         let p = |m| extra.pedals.as_ref().map_or(0.0, |r| pedal(r, m, s.pedal_deadzone));
-        (i.gas, i.brake, i.clutch) = (p(s.axis_gas), p(s.axis_brake), p(s.axis_clutch));
+        let gas = extra.pedals.as_ref().map_or(0.0, |r| throttle(r, s));
+        (i.gas, i.brake, i.clutch) = (gas, p(s.axis_brake), p(s.axis_clutch));
     }
     i
 }
@@ -132,7 +133,7 @@ mod tests {
 
     #[test]
     fn pedals_come_from_their_device_and_are_released_without_it() {
-        let s = ini("pedals_device = pedals\ngas = X\nbrake = Y-\nclutch = Z\npedal_deadzone = 0");
+        let s = ini("pedals_device = pedals\ngas = X\nbrake = Y-\nclutch = Z\npedal_deadzone = 0\nfull_throttle = 100");
         let w = raw([65535, 0, 65535, 0, 0, 0, 0, 0], 0);
         let p = raw([13107, 0, 0, 0, 0, 0, 0, 0], 0);
         let i = input(&w, &Extra { pedals: Some(p), ..Extra::default() }, &s);
@@ -149,7 +150,7 @@ mod tests {
         let mut moved = [false; 8];
         let get = |r: RawWheel, moved: &mut [bool; 8]| {
             note_moved(&r, moved);
-            let e = Extra { pedals: Some(rest_unmoved(r, moved, &s)), ..Extra::default() };
+            let e = Extra { pedals: Some(rest_unmoved(r, moved, &[s.axis_gas, s.axis_brake, s.axis_clutch])), ..Extra::default() };
             let i = input(&raw([0; 8], 0), &e, &s);
             (i.gas, i.brake, i.clutch)
         };
@@ -157,6 +158,24 @@ mod tests {
         assert_eq!(get(raw([65535, 32767, 32768, 0, 0, 0, 0, 0], 0), &mut moved), (1.0, 0.0, 0.0), "one pressed");
         let (gas, brake, _) = get(raw([32768, 32767, 32768, 0, 0, 0, 0, 0], 0), &mut moved);
         assert!(gas > 0.4 && brake == 0.0, "half way is half way once it has moved");
+    }
+
+    #[test]
+    fn a_handbrake_that_has_not_reported_yet_is_released() {
+        for (map, pulled) in [("X", 65535), ("X-", 0)] {
+            let s = ini(&format!("handbrake_device = hb\nhandbrake = {map}\nhandbrake_threshold = 0.3"));
+            let mut moved = [false; 8];
+            let mut get = |x: i32| {
+                let r = raw([x, 0, 0, 0, 0, 0, 0, 0], 0);
+                note_moved(&r, &mut moved);
+                let e = Extra { handbrake: Some(rest_unmoved(r, &moved, &[s.axis_handbrake])), ..Extra::default() };
+                handbrake(&raw([0; 8], 0), &e, &s, false)
+            };
+            assert!(!get(32767), "{map}: as first read");
+            assert!(get(pulled), "{map}: pulled");
+            assert!(get(32767), "{map}: half way is half way once it has moved");
+            assert!(!get(65535 - pulled), "{map}: let go");
+        }
     }
 
     #[test]

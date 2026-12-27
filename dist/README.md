@@ -113,6 +113,7 @@ Pour commencer, ne touchez qu'à `probe` ; le reste a des valeurs par défaut.
 | `indicator_neutral` | 0 | Pour un comodo qui reste en place : le bouton de sa position centrale, ou `release` s'il n'en a pas (le bouton du côté est simplement relâché). Le pousser allume le clignotant du jeu, le ramener au centre l'éteint. 0 = comodo à rappel : chaque poussée est un appui |
 | `wheel_profile` | 1 | 1 : un volant connu (Logitech G920) reçoit ses axes `gas`, `brake` et `clutch` (`Y-`, `Rz-`, `Slider0-`), écrits dans le `.ini` la première fois qu'il est trouvé, seulement si `steer`, `gas`, `brake` et `clutch` sont encore ceux par défaut et `pedals_device` vide ; la clé passe ensuite à 0. 0 = jamais. Après un changement de volant, réassigner les pédales |
 | `pedal_deadzone` | 0.03 | 0 à 0.3 : zone morte au repos des pédales (bruit des capteurs à effet Hall) |
+| `full_throttle` | 90 | 50 à 100 : course de la pédale de gaz (en %) qui compte comme plein gaz. Dans le jeu, un turbo ne monte en pression qu'à exactement plein gaz, et beaucoup de pédales s'arrêtent juste avant. 100 = toute la course |
 | `clutch_threshold` | 0.6 | 0.1 à 0.95 : enfoncement de l'embrayage à partir duquel le moteur est libéré |
 | `shifter` | 0,0,0,0,0,0,0 | Boutons du volant pour R,1,2,3,4,5,6 (0 = aucun) |
 | `paddle_up` | 0 | Bouton de la palette « monter » (0 = aucun) |
@@ -209,7 +210,8 @@ vitesses se passent au clavier, touches du haut ou pavé numérique (verrouillag
 ## Crédits et licence
 
 - Manual-6 par jackonick (crochet de boîte de vitesses et recherches) ; wheel-support par ChuangHoward902 (retour de
-  force DirectInput) ; VODKA (détection du siège) ; le mod GTA V d'ikt (*Manual Transmission & Steering Wheel
+  force DirectInput) ; VODKA (détection du siège) ; Wheel Bridge par maruyamajin (plein gaz des turbos, frein à main
+  silencieux) ; VISE par letilav0 (fonction des clignotants du jeu, MIT) ; le mod GTA V d'ikt (*Manual Transmission & Steering Wheel
   Support*) comme modèle de conception.
 - Licence GPL-3.0-or-later.
 
@@ -326,6 +328,7 @@ To start, only touch `probe`; everything else has defaults.
 | `indicator_neutral` | 0 | For a stalk that stays in place: the button of its centre position, or `release` if it has none (the side's button is just let go). Pushing it turns the game's signal on, bringing it back to the centre turns it off. 0 = a stalk that springs back: each push is a press |
 | `wheel_profile` | 1 | 1: a known wheel (Logitech G920) gets its own `gas`, `brake` and `clutch` axes (`Y-`, `Rz-`, `Slider0-`), written to the `.ini` the first time it is found, only while `steer`, `gas`, `brake` and `clutch` are still the defaults and `pedals_device` is empty; the key then turns to 0. 0 = never. After changing wheels, assign the pedals again |
 | `pedal_deadzone` | 0.03 | 0 to 0.3: resting dead zone of the pedals (Hall-sensor noise) |
+| `full_throttle` | 90 | 50 to 100: the throttle pedal's travel (%) that counts as full throttle. In the game a turbo builds boost only at exactly full throttle, and many pedals stop just short of it. 100 = the whole travel |
 | `clutch_threshold` | 0.6 | 0.1 to 0.95: how far the clutch must be pressed to free the engine |
 | `shifter` | 0,0,0,0,0,0,0 | Wheel buttons for R,1,2,3,4,5,6 (0 = none) |
 | `paddle_up` | 0 | Upshift paddle button (0 = none) |
@@ -421,7 +424,8 @@ automatic until you press a gear key (after the test pilot: neutral, as it leave
 ## Credits and license
 
 - Manual-6 by jackonick (gearbox hook and game research); wheel-support by ChuangHoward902 (DirectInput force
-  feedback); VODKA (seat detection); ikt's GTA V *Manual Transmission & Steering Wheel Support* mod as the design
+  feedback); VODKA (seat detection); Wheel Bridge by maruyamajin (full throttle for turbos, silent handbrakes); VISE by
+  letilav0 (the game's turn-signal function, MIT); ikt's GTA V *Manual Transmission & Steering Wheel Support* mod as the design
   reference.
 - GPL-3.0-or-later.
 

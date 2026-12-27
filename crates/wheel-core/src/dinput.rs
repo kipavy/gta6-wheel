@@ -183,7 +183,7 @@ mod win {
     use crate::devices::{note_moved, pick_aux, rest_unmoved, Extra};
     use crate::ffb::{shake_period, Paced, DEFAULT_SHAKE_PERIOD_US};
     use crate::log;
-    use crate::settings::{Axis, Settings};
+    use crate::settings::{Axis, AxisMap, Settings};
     use crate::types::{Effects, RawWheel};
     use std::ffi::c_void;
     use std::mem::{offset_of, size_of};
@@ -1178,11 +1178,13 @@ mod win {
                 }
             };
             let [p, sh, hb, ind] = &roles;
-            let pedals = match self.slots.iter().find(|x| &x.wanted == p && !x.is_wheel) {
-                Some(slot) => slot.raw.map(|r| rest_unmoved(r, &slot.moved, s)),
-                None => get(p),
+            // An axis that has said nothing yet reads half way: released.
+            let rested = |role: &String, maps: &[AxisMap]| match self.slots.iter().find(|x| &x.wanted == role && !x.is_wheel) {
+                Some(slot) => slot.raw.map(|r| rest_unmoved(r, &slot.moved, maps)),
+                None => get(role),
             };
-            Extra { pedals, shifter: get(sh), handbrake: get(hb), indicator: get(ind) }
+            let pedals = rested(p, &[s.axis_gas, s.axis_brake, s.axis_clutch]);
+            Extra { pedals, shifter: get(sh), handbrake: rested(hb, &[s.axis_handbrake]), indicator: get(ind) }
         }
 
         fn discover(&mut self, s: &Settings, hwnd: HWND) {

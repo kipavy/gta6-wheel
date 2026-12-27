@@ -1122,7 +1122,13 @@ pub fn run(dir: &Path) {
             0
         } else {
             let held = wheel_core::indicators::buttons(raw.as_ref(), &extra, &s);
-            stalk.tick(held, &s, started.elapsed().as_millis() as u64)
+            let direct = wheel_core::indicators::stays(&s) && game::signals_ready();
+            let out = stalk.tick(held, &s, direct, started.elapsed().as_millis() as u64);
+            if let Some(side) = out.set {
+                use wheel_core::shaping::{DPAD_LEFT, DPAD_RIGHT};
+                game::set_signals(side == DPAD_LEFT, side == DPAD_RIGHT);
+            }
+            out.pad
         };
         let pad = PadOut { buttons: pad.buttons | signals, ..pad };
         if hooked {
