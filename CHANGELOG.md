@@ -3,7 +3,7 @@
 The single source of the release notes: each `v*` tag publishes the section of the same name below as its GitHub
 release notes (the release fails if the section is missing). French first, then English.
 
-## Unreleased
+## v0.9.0 — 2026-12-27
 
 **Français**
 - **Pédales sans effet à côté d'un autre mod** : quand un autre mod (un `dxgi.dll` par exemple) passe lui aussi par SDL, le volant est maintenant présenté au jeu. Avant, seule la direction marchait. (#35)
